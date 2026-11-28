@@ -1378,6 +1378,27 @@ namespace wi::physics
 				const XMMATRIX scaleMatrix = XMMatrixScaling(scale, scale, scale);
 				this->scale = scale;
 				presentation_only = humanoid.ragdoll_partial_physics_available;
+				Vec3 elbow_forward = -Vec3::sAxisZ() * facing;
+				if (presentation_only)
+				{
+					using Bone = HumanoidComponent::HumanoidBone;
+					const auto foot_forward = [&](Bone foot, Bone toes) {
+						Entity foot_entity = humanoid.bones[size_t(foot)];
+						Entity toe_entity = humanoid.bones[size_t(toes)];
+						if (foot_entity == INVALID_ENTITY || toe_entity == INVALID_ENTITY)
+							return Vec3::sZero();
+						const XMVECTOR delta = scene.GetRestPose(toe_entity).r[3] - scene.GetRestPose(foot_entity).r[3];
+						const Vec3 horizontal(XMVectorGetX(delta), 0, XMVectorGetZ(delta));
+						const float length_sq = horizontal.LengthSq();
+						return std::isfinite(length_sq) && length_sq > 1e-6f ? horizontal.Normalized() : Vec3::sZero();
+					};
+					// Shoulder order can flip independently of anatomical facing when
+					// a skeleton's left/right axes are corrected at export.
+					const Vec3 forward = foot_forward(Bone::LeftFoot, Bone::LeftToes) +
+						foot_forward(Bone::RightFoot, Bone::RightToes);
+					if (forward.LengthSq() > 1e-6f)
+						elbow_forward = forward.Normalized();
+				}
 
 				// Calculate the bone lengths and radiuses in armature local space and create rigid bodies for bones:
 				for (int c = 0; c < BODYPART_COUNT; ++c)
@@ -1778,42 +1799,18 @@ namespace wi::physics
 						}
 						part.mToParent = constraint;
 					}
-					else if (p == BODYPART_LEFT_LOWER_ARM)
+					else if (p == BODYPART_LEFT_LOWER_ARM || p == BODYPART_RIGHT_LOWER_ARM)
 					{
 						Ref<HingeConstraintSettings> constraint = new HingeConstraintSettings;
 						constraint->mDrawConstraintSize = constraint_dbg;
 						constraint->mPoint1 = constraint->mPoint2 = constraint_positions[p];
-						constraint->mHingeAxis1 = constraint->mHingeAxis2 = Vec3::sAxisY();
+						const Vec3 stock_axis = p == BODYPART_LEFT_LOWER_ARM ? Vec3::sAxisY() : -Vec3::sAxisY();
+						constraint->mHingeAxis1 = constraint->mHingeAxis2 = stock_axis;
 						constraint->mNormalAxis1 = constraint->mNormalAxis2 = (constraint_positions[p] - constraint_positions[p - 1]).Normalized();
 						if (presentation_only)
 						{
-							// default_facing=+1 faces -Z in Wicked, not +Z. Positive
-							// hinge angles must flex towards the front, never behind
-							// the torso. Cross the actual A-pose arm axis with front.
-							constraint->mHingeAxis1 = constraint->mHingeAxis2 = constraint->mNormalAxis1.Cross(-Vec3::sAxisZ() * facing).NormalizedOr(-Vec3::sAxisY());
-							constraint->mMaxFrictionTorque = 0.1f;
-						}
-						if (fixpose)
-						{
-							constraint->mLimitsMin = constraint->mLimitsMax = 0;
-						}
-						else
-						{
-							constraint->mLimitsMin = 0;
-							constraint->mLimitsMax = JPH_PI * 0.6f;
-						}
-						part.mToParent = constraint;
-					}
-					else if (p == BODYPART_RIGHT_LOWER_ARM)
-					{
-						Ref<HingeConstraintSettings> constraint = new HingeConstraintSettings;
-						constraint->mDrawConstraintSize = constraint_dbg;
-						constraint->mPoint1 = constraint->mPoint2 = constraint_positions[p];
-						constraint->mHingeAxis1 = constraint->mHingeAxis2 = -Vec3::sAxisY();
-						constraint->mNormalAxis1 = constraint->mNormalAxis2 = (constraint_positions[p] - constraint_positions[p - 1]).Normalized();
-						if (presentation_only)
-						{
-							constraint->mHingeAxis1 = constraint->mHingeAxis2 = constraint->mNormalAxis1.Cross(-Vec3::sAxisZ() * facing).NormalizedOr(Vec3::sAxisY());
+							// Positive hinge angles flex the actual A-pose towards the front.
+							constraint->mHingeAxis1 = constraint->mHingeAxis2 = constraint->mNormalAxis1.Cross(elbow_forward).NormalizedOr(-stock_axis);
 							constraint->mMaxFrictionTorque = 0.1f;
 						}
 						if (fixpose)
