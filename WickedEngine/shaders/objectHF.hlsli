@@ -850,6 +850,9 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	{
 		surface.dmo_paint = half4(1, (half)asfloat(material.userdata.z), 0.26, 0);
 	}
+	// DMO fork: figure lights. A light whose layer mask is only bit 22 (the client's character rim/fill rig) reaches
+	// painted figures and nothing else, without tagging every world object.
+	surface.layerMask = surface.dmo_paint.x > 0 ? (surface.layerMask | (1u << 22u)) : (surface.layerMask & ~(1u << 22u));
 #endif // PREPASS
 
 

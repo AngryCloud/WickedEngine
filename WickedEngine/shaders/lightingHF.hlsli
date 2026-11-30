@@ -68,13 +68,25 @@ inline void DmoPaintedApplyLighting(in Surface surface, in Lighting lighting, in
 		return;
 	}
 	const half3 lum = half3(0.2126, 0.7152, 0.0722);
-	const half3 direct = lighting.direct.diffuse / PI;
-	const half3 ambient = lighting.indirect.diffuse * GetGIBoost() * surface.occlusion + surface.ssgi;
+	// Painted value range: flesh in full sun keeps its colour instead of bleaching, and a bright open sky does not
+	// flatten the shadow family. Both lights pass a soft knee on their value (linear below k0, approaching kmax),
+	// scaled as a whole so the hue stays. Torch-lit interiors sit below the knees and are unchanged.
+	const half3 directRaw = lighting.direct.diffuse / PI;
+	const half3 ambientRaw = lighting.indirect.diffuse * GetGIBoost() * surface.occlusion + surface.ssgi;
+	const half directValue = dot(directRaw, lum);
+	const half ambientValue = dot(ambientRaw, lum);
+	const half directKnee = (half)0.7, directMax = (half)1.15, ambientKnee = (half)0.18, ambientMax = (half)0.32;
+	const half directOver = max(directValue - directKnee, (half)0);
+	const half ambientOver = max(ambientValue - ambientKnee, (half)0);
+	const half3 direct = directRaw * (directOver > 0 ?
+		(directKnee + directOver / (1 + directOver / (directMax - directKnee))) / directValue : (half)1);
+	const half3 ambient = ambientRaw * (ambientOver > 0 ?
+		(ambientKnee + ambientOver / (1 + ambientOver / (ambientMax - ambientKnee))) / ambientValue : (half)1);
 	const half albedoLum = max(dot(surface.albedo, lum), (half)0.02);
 	const half3 slate = half3(0.30, 0.38, 0.52);
 	const half3 olive = half3(0.40, 0.42, 0.26);
 	const half3 cool = lerp(olive, slate, saturate((half)0.5 + (half)0.6 * (half)surface.N.y));
-	const half3 shadowAlbedo = lerp(surface.albedo, cool * (albedoLum / dot(cool, lum)), (half)0.5) * (half)0.85;
+	const half3 shadowAlbedo = lerp(surface.albedo, cool * (albedoLum / dot(cool, lum)), (half)0.62) * (half)0.85;
 	const half ambientLum = dot(ambient, lum);
 	const half3 reflected = max(lerp((half3)ambientLum, ambient, (half)1.6), (half3)0);
 	const half directLum = dot(direct, lum);
