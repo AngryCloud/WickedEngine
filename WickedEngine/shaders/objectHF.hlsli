@@ -752,6 +752,48 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 		}
 	}
 #endif // TERRAINBLENDED
+
+#ifndef PREPASS
+	// DMO fork (WICKED-APPEARANCE-05 skin stage): morph-weighted body skin. A body material opts in with
+	// userdata.w == 'DMOS' and carries the body-slider weight (0..1) as asfloat(userdata.x) and a detail-normal
+	// strength as asfloat(userdata.y). Detail maps use slots a skin material never samples otherwise:
+	// SHEENCOLORMAP = end-stop albedo (lerp), CLEARCOATNORMALMAP = detail normal (whiteout, XY scaled by
+	// weight * strength), CLEARCOATMAP.r = cavity (multiplied into albedo by weight), CLEARCOATROUGHNESSMAP.g =
+	// end-stop roughness (lerp). Works under every shader type, including the toon (cartoon) shading.
+	[branch]
+	if (material.userdata.w == 0x534F4D44u)
+	{
+		const half skinWeight = (half)saturate(asfloat(material.userdata.x));
+		[branch]
+		if (material.textures[SHEENCOLORMAP].IsValid())
+		{
+			surface.baseColor.rgb = lerp(surface.baseColor.rgb, (half3)material.textures[SHEENCOLORMAP].Sample(sampler_objectshader, uvsets).rgb, skinWeight);
+		}
+		[branch]
+		if (material.textures[CLEARCOATMAP].IsValid())
+		{
+			surface.baseColor.rgb *= lerp((half)1, (half)material.textures[CLEARCOATMAP].Sample(sampler_objectshader, uvsets).r, skinWeight);
+		}
+#ifndef WATER
+#ifdef OBJECTSHADER_USE_TANGENT
+		[branch]
+		if (material.textures[CLEARCOATNORMALMAP].IsValid())
+		{
+			half2 detail = (half2)material.textures[CLEARCOATNORMALMAP].Sample(sampler_objectshader, uvsets).rg * 2 - 1;
+			detail *= skinWeight * (half)asfloat(material.userdata.y);
+			const half3 base = any(surface.bumpColor) ? surface.bumpColor : half3(0, 0, 1);
+			// Whiteout blend: add the XY slopes, multiply Z (normalized with the TBN below).
+			surface.bumpColor = half3(base.xy + detail, base.z * sqrt(saturate(1 - dot(detail, detail))));
+		}
+#endif // OBJECTSHADER_USE_TANGENT
+#endif // WATER
+		[branch]
+		if (material.textures[CLEARCOATROUGHNESSMAP].IsValid())
+		{
+			surfaceMap.g = lerp(surfaceMap.g, (half)material.textures[CLEARCOATROUGHNESSMAP].Sample(sampler_objectshader, uvsets).g, skinWeight);
+		}
+	}
+#endif // PREPASS
 #endif // OBJECTSHADER_USE_UVSETS
 
 	[branch]
