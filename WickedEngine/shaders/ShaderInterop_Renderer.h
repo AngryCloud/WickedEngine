@@ -1239,6 +1239,19 @@ enum FRAME_OPTIONS
 
 // ---------- Common Constant buffers: -----------------
 
+// World-space diffuse probe lookup. Zero probe_count disables the feature.
+struct alignas(16) ShaderSplatProbeGrid
+{
+	float3 origin;
+	float inverse_cell_size;
+	uint3 dimensions;
+	uint probe_count;
+	int probe_buffer;
+	int cell_buffer;
+	float blend;
+	uint padding;
+};
+
 struct alignas(16) FrameCB
 {
 	uint		options;					// wi::renderer bool options packed into bitmask (OPTION_BIT_ values)
@@ -1302,6 +1315,9 @@ struct alignas(16) FrameCB
 	ShaderEntity entityArray[SHADER_ENTITY_COUNT];
 	float4x4 matrixArray[SHADER_ENTITY_COUNT];
 	ShaderSphere entityCullingArray[SHADER_ENTITY_COUNT];
+
+	// Appended to keep the preceding shader constant offsets stable.
+	ShaderSplatProbeGrid splat_probe_grid;
 };
 #ifdef __cplusplus
 static_assert(sizeof(FrameCB) <= 64 * 1024); // constant buffer can be max 64k sized

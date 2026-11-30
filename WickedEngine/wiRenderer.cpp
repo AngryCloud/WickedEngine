@@ -4339,6 +4339,7 @@ void UpdatePerFrameData(
 	}
 
 	frameCB.scene = vis.scene->shaderscene;
+	frameCB.splat_probe_grid = {}; // Views must opt in after building their frame data.
 
 	frameCB.texture_random64x64_index = device->GetDescriptorIndex(wi::texturehelper::getRandom64x64(), SubresourceType::SRV);
 	frameCB.texture_bluenoise_index = device->GetDescriptorIndex(wi::texturehelper::getBlueNoise(), SubresourceType::SRV);

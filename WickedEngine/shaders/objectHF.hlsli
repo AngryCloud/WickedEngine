@@ -906,6 +906,9 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	surface.update();
 
 	half3 ambient = GetAmbient(surface.N);
+#if !defined(ENVMAPRENDERING) && !defined(WATER) && !defined(UNLIT) && !defined(PREPASS)
+	ambient = SplatProbeAmbient(surface.P, surface.N, ambient);
+#endif
 	ambient = lerp(ambient, ambient * surface.sss.rgb, saturate(surface.sss.a));
 
 	Lighting lighting;
