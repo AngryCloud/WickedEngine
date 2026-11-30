@@ -55,6 +55,38 @@ inline void ApplyLighting(in Surface surface, in Lighting lighting, inout half4 
 	color.rgb = saturateMediump(color.rgb);
 }
 
+// DMO fork: painted-skin composition (surface.dmo_paint.x > 0, set for 'DMOS' body materials in objectHF).
+// Frazetta's flesh: earthy lights (the albedo under the light), and a shadow family carved in cool pigment
+// (slate blue on planes facing up or sideways, olive green on planes facing down) rather than darker brown, lit
+// by the surroundings' own colour, which is kept and strengthened, not neutralised. The edge of the form darkens
+// where it turns away in shadow, like a painted contour.
+inline void DmoPaintedApplyLighting(in Surface surface, in Lighting lighting, inout half4 color)
+{
+	if (GetFrame().options & OPTION_BIT_FORCE_UNLIT)
+	{
+		color.rgb = surface.albedo;
+		return;
+	}
+	const half3 lum = half3(0.2126, 0.7152, 0.0722);
+	const half3 direct = lighting.direct.diffuse / PI;
+	const half3 ambient = lighting.indirect.diffuse * GetGIBoost() * surface.occlusion + surface.ssgi;
+	const half albedoLum = max(dot(surface.albedo, lum), (half)0.02);
+	const half3 slate = half3(0.30, 0.38, 0.52);
+	const half3 olive = half3(0.40, 0.42, 0.26);
+	const half3 cool = lerp(olive, slate, saturate((half)0.5 + (half)0.6 * (half)surface.N.y));
+	const half3 shadowAlbedo = lerp(surface.albedo, cool * (albedoLum / dot(cool, lum)), (half)0.5) * (half)0.85;
+	const half ambientLum = dot(ambient, lum);
+	const half3 reflected = max(lerp((half3)ambientLum, ambient, (half)1.6), (half3)0);
+	const half directLum = dot(direct, lum);
+	const half litFraction = directLum / (directLum + ambientLum + (half)1e-4);
+	const half contour = smoothstep((half)0.32, (half)0.02, surface.NdotV) * (1 - saturate(litFraction * 2));
+	half3 diffuse = surface.albedo * direct + shadowAlbedo * reflected;
+	diffuse *= 1 - (half)0.55 * contour;
+	const half3 specular = lighting.direct.specular + lighting.indirect.specular * surface.occlusion * (half)0.3;
+	color.rgb = diffuse + specular + surface.emissiveColor;
+	color.rgb = saturateMediump(color.rgb);
+}
+
 //#define CASCADE_DITHERING
 inline void light_directional(in ShaderEntity light, in Surface surface, inout Lighting lighting, in half shadow_mask = 1)
 {

@@ -841,8 +841,18 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 
 
 	surface.create(material, surface.baseColor, surfaceMap, specularMap);
-	
-	
+
+#ifndef PREPASS
+	// DMO fork: painted-skin lighting for 'DMOS' body materials that ask for it (userdata.z != 0):
+	// asfloat(userdata.z) = highlight strength; the terminator band strength is fixed here for now.
+	[branch]
+	if (material.userdata.w == 0x534F4D44u && material.userdata.z != 0)
+	{
+		surface.dmo_paint = half4(1, (half)asfloat(material.userdata.z), 0.26, 0);
+	}
+#endif // PREPASS
+
+
 
 #ifdef OBJECTSHADER_USE_COMMON
 	half wet = input.ao_wet.y;
@@ -1120,7 +1130,15 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	}
 #endif // WATER
 
-	ApplyLighting(surface, lighting, color);
+	[branch]
+	if (surface.dmo_paint.x > 0)
+	{
+		DmoPaintedApplyLighting(surface, lighting, color);
+	}
+	else
+	{
+		ApplyLighting(surface, lighting, color);
+	}
 
 
 #ifdef OBJECTSHADER_USE_INSTANCEINDEX

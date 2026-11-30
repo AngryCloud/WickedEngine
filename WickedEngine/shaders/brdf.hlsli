@@ -131,6 +131,26 @@ struct SurfaceToLight
 		BdotH = dot(surface.aniso.B, H);
 #endif // ANISOTROPIC
 
+#ifndef CARTOON
+		[branch]
+		if (surface.dmo_paint.x > 0)
+		{
+			// DMO fork: painted skin in the Renaissance / 1980s fantasy-painting manner (Frazetta, Elmore), not a cel
+			// or anime ramp. Two or three massed value steps, blended rather than banded: a wrapped terminator with
+			// a short soft transition, a compressed gradation inside the light family (planes turning away darken
+			// only a little), and a deep crimson / burnt-sienna glow where the form turns into shadow. The cool
+			// shadow family is composed in DmoPaintedApplyLighting.
+			const half wrap = 0.04;
+			const half edge = 0.12;
+			const half n = (NdotL + wrap) / (1 + wrap);
+			const half lit = smoothstep(-edge, edge, n);
+			const half turn = lerp((half)0.62, (half)1, saturate(n * 1.3));
+			const half band = saturate(lit * (1 - lit) * 4);
+			NdotL = lit * turn;
+			NdotL_sss = NdotL + band * surface.dmo_paint.z * half3(1.0, 0.26, 0.14);
+		}
+#endif // CARTOON
+
 #ifdef CARTOON
 		// SSS is handled differently in cartoon shader:
 		//	1) The diffuse wraparound is monochrome at first to avoid banding with smoothstep()
@@ -155,6 +175,17 @@ struct SurfaceToLight
 
 half3 BRDF_GetSpecular(in Surface surface, in SurfaceToLight surface_to_light)
 {
+#ifndef CARTOON
+	[branch]
+	if (surface.dmo_paint.x > 0)
+	{
+		// DMO fork: painted skin highlight, a small warm-white / pale-yellow touch reserved for the peaks of the
+		// forms facing the light (brow, nose bridge, shoulder tops), no microfacet tail. The caller multiplies by
+		// the light colour.
+		const half dab = smoothstep((half)0.972, (half)0.997, (half)surface_to_light.NdotH);
+		return dab * surface.dmo_paint.y * surface_to_light.NdotL * half3(1.0, 0.96, 0.82);
+	}
+#endif // CARTOON
 #ifdef ANISOTROPIC
 	half D = D_GGX_Anisotropic(surface.aniso.at, surface.aniso.ab, surface_to_light.TdotH, surface_to_light.BdotH, surface_to_light.NdotH);
 	half Vis = V_SmithGGXCorrelated_Anisotropic(surface.aniso.at, surface.aniso.ab, surface.aniso.TdotV, surface.aniso.BdotV,
