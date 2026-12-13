@@ -103,7 +103,8 @@ struct Surface
 	half3 dominant_lightdir;
 	half3 dominant_lightcolor;
 	// DMO fork: painted-skin lighting (objectHF 'DMOS' materials). x > 0 turns it on; see SurfaceToLight::create,
-	// BRDF_GetSpecular and DmoPaintedApplyLighting. Zero everywhere else, so other shaders are unchanged.
+	// BRDF_GetSpecular and DmoPaintedApplyLighting. w is the stage light (DmoStageLight). Zero everywhere else, so
+	// other shaders are unchanged.
 	half4 dmo_paint;
 
 	// It's good to use bools instead of flags in shaders, because bools of all lanes can be combined into one SGPR

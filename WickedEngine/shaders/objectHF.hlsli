@@ -755,10 +755,9 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 
 #ifndef PREPASS
 	// DMO fork (WICKED-APPEARANCE-05 skin stage): morph-weighted body skin. A body material opts in with
-	// userdata.w == 'DMOS' and carries the body-slider weight (0..1) as asfloat(userdata.x) and a detail-normal
-	// strength as asfloat(userdata.y). Detail maps use slots a skin material never samples otherwise:
-	// SHEENCOLORMAP = end-stop albedo (lerp), CLEARCOATNORMALMAP = detail normal (whiteout, XY scaled by
-	// weight * strength), CLEARCOATMAP.r = cavity (multiplied into albedo by weight), CLEARCOATROUGHNESSMAP.g =
+	// userdata.w == 'DMOS' and carries the body-slider weight (0..1) as asfloat(userdata.x). Detail maps use slots a
+	// skin material never samples otherwise: SHEENCOLORMAP = end-stop albedo (lerp), CLEARCOATNORMALMAP = detail
+	// normal (whiteout, XY scaled by weight), CLEARCOATMAP.r = cavity (multiplied into albedo by weight), CLEARCOATROUGHNESSMAP.g =
 	// end-stop roughness (lerp). Works under every shader type, including the toon (cartoon) shading.
 	[branch]
 	if (material.userdata.w == 0x534F4D44u)
@@ -780,7 +779,7 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 		if (material.textures[CLEARCOATNORMALMAP].IsValid())
 		{
 			half2 detail = (half2)material.textures[CLEARCOATNORMALMAP].Sample(sampler_objectshader, uvsets).rg * 2 - 1;
-			detail *= skinWeight * (half)asfloat(material.userdata.y);
+			detail *= skinWeight;
 			const half3 base = any(surface.bumpColor) ? surface.bumpColor : half3(0, 0, 1);
 			// Whiteout blend: add the XY slopes, multiply Z (normalized with the TBN below).
 			surface.bumpColor = half3(base.xy + detail, base.z * sqrt(saturate(1 - dot(detail, detail))));
@@ -850,9 +849,13 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	{
 		surface.dmo_paint = half4(1, (half)asfloat(material.userdata.z), 0.26, 0);
 	}
-	// DMO fork: figure lights. A light whose layer mask is only bit 22 (the client's character rim/fill rig) reaches
-	// painted figures and nothing else, without tagging every world object.
-	surface.layerMask = surface.dmo_paint.x > 0 ? (surface.layerMask | (1u << 22u)) : (surface.layerMask & ~(1u << 22u));
+	// DMO fork: stage light. Every material of a character ('DMOS' skin and eyes, 'DMOF' anything else) and of a
+	// marker coin carries its strength as asfloat(userdata.y); see DmoStageLight.
+	[branch]
+	if (material.userdata.w == 0x534F4D44u || material.userdata.w == 0x464F4D44u)
+	{
+		surface.dmo_paint.w = (half)asfloat(material.userdata.y);
+	}
 #endif // PREPASS
 
 
@@ -1132,6 +1135,12 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 		color.a = 1;
 	}
 #endif // WATER
+
+	[branch]
+	if (surface.dmo_paint.w != 0)
+	{
+		DmoStageLight(surface, lighting);
+	}
 
 	[branch]
 	if (surface.dmo_paint.x > 0)

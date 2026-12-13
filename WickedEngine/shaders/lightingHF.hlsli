@@ -99,6 +99,53 @@ inline void DmoPaintedApplyLighting(in Surface surface, in Lighting lighting, in
 	color.rgb = saturateMediump(color.rgb);
 }
 
+// DMO fork: the stage light. A character must stand out from a realistic world the way a figure does in a Larry
+// Elmore painting or on the lit sets of "Legend" (owner, 2026-12-11), not sink into it with the sun. Each carries an
+// orange key from the viewer's upper left, a faint blue fill on the right and a blue rim from behind, set by
+// the camera's heading. The less sun or lamplight falls on it, the more it has, so in full sun it is only a touch. No
+// scene lights: every character has it, at no cost to the world, and it lights nothing else.
+// surface.dmo_paint.w: the strength, or minus the strength for a surface that has no other light (a marker coin).
+inline void DmoStageLight(in Surface surface, inout Lighting lighting)
+{
+	half amount = abs(surface.dmo_paint.w);
+	if (surface.dmo_paint.w < 0)
+	{
+		lighting.direct.diffuse = 0;
+		lighting.direct.specular = 0;
+		lighting.indirect.diffuse = 0;
+		lighting.indirect.specular = 0;
+	}
+	else
+	{
+		// Sun and lamplight give it form of their own; the sky's even light does not.
+		const half3 lum = half3(0.2126, 0.7152, 0.0722);
+		amount *= (half)0.6 / ((half)0.6 + dot(lighting.direct.diffuse / PI, lum));
+		// A painter lifts the darks: black leather and fur get up to three times as much, or they stay a hole at night.
+		if (surface.dmo_paint.x <= 0)
+		{
+			amount *= 1 + (half)2 * saturate(1 - 8 * dot(surface.albedo, lum));
+		}
+	}
+	// The camera's heading, also when it looks straight up or down.
+	const float3 forward = GetCamera().forward;
+	const float2 heading = normalize(forward.xz - GetCamera().up.xz * forward.y + float2(0, 1e-4));
+	const half3 ahead = half3(heading.x, 0, heading.y);
+	const half3 right = half3(heading.y, 0, -heading.x);
+	const half3 up = half3(0, 1, 0);
+	SurfaceToLight key, fill, rim;
+	key.create(surface, (half3)normalize(up * 0.75 - ahead * 0.65 - right * 0.8));
+	fill.create(surface, (half3)normalize(right - up * 0.15 - ahead * 0.1));
+	rim.create(surface, (half3)normalize(up * 0.55 + ahead * 0.85 + right * 0.45));
+	const half3 keyColor = half3(1.0, 0.62, 0.32) * (1.45 * amount * surface.occlusion);
+	const half3 fillColor = half3(0.20, 0.36, 0.90) * (0.9 * amount * surface.occlusion);
+	const half3 rimColor = half3(0.28, 0.52, 1.0) * (3.4 * amount * surface.occlusion);
+	lighting.direct.diffuse += keyColor * BRDF_GetDiffuse(surface, key) + fillColor * BRDF_GetDiffuse(surface, fill)
+		+ rimColor * BRDF_GetDiffuse(surface, rim);
+	// Half the highlights: the lights are soft, and full ones sparkle on hair and leather.
+	lighting.direct.specular += 0.5 * (keyColor * BRDF_GetSpecular(surface, key) + fillColor * BRDF_GetSpecular(surface, fill)
+		+ rimColor * BRDF_GetSpecular(surface, rim));
+}
+
 //#define CASCADE_DITHERING
 inline void light_directional(in ShaderEntity light, in Surface surface, inout Lighting lighting, in half shadow_mask = 1)
 {
