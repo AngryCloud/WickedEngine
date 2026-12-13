@@ -8,6 +8,8 @@
 #include "wiTimer.h"
 #include "wiSpinLock.h"
 
+#include <algorithm>
+
 #include <Jolt/Jolt.h>
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
@@ -1959,6 +1961,24 @@ namespace wi::physics
 				}
 			}
 
+			void ClearPoseMotors()
+			{
+				for (int p = 1; p < BODYPART_COUNT; ++p)
+				{
+					const int index = settings.GetConstraintIndexForBodyIndex(p);
+					if (index < 0) continue;
+					TwoBodyConstraint* constraint = ragdoll->GetConstraint(index);
+					if (constraint->GetSubType() == EConstraintSubType::SwingTwist)
+					{
+						auto* joint = static_cast<SwingTwistConstraint*>(constraint);
+						joint->SetSwingMotorState(EMotorState::Off);
+						joint->SetTwistMotorState(EMotorState::Off);
+					}
+					else if (constraint->GetSubType() == EConstraintSubType::Hinge)
+						static_cast<HingeConstraint*>(constraint)->SetMotorState(EMotorState::Off);
+				}
+			}
+
 			// Disables dynamic ragdoll and reattaches loose parts as they were:
 			void Deactivate(
 				Scene& scene
@@ -1968,6 +1988,7 @@ namespace wi::physics
 					return;
 				state_active = false;
 				partial_active = false;
+				ClearPoseMotors();
 
 				PhysicsSystem& physics_system = ((PhysicsScene*)physics_scene.get())->physics_system;
 				BodyInterface& body_interface = physics_system.GetBodyInterface(); // locking version because this is called from job system!
@@ -1997,21 +2018,13 @@ namespace wi::physics
 				partial_active = true;
 				PhysicsSystem& physics_system = ((PhysicsScene*)physics_scene.get())->physics_system;
 				BodyInterface& bodies = physics_system.GetBodyInterface();
-				// Do not inherit motor targets from a previous full-body takeover.
-				for (int p = 1; p < BODYPART_COUNT; ++p)
-				{
-					const int index = settings.GetConstraintIndexForBodyIndex(p);
-					if (index < 0) continue;
-					TwoBodyConstraint* constraint = ragdoll->GetConstraint(index);
-					if (constraint->GetSubType() == EConstraintSubType::SwingTwist)
-					{
-						auto* joint = static_cast<SwingTwistConstraint*>(constraint);
-						joint->SetSwingMotorState(EMotorState::Off);
-						joint->SetTwistMotorState(EMotorState::Off);
-					}
-					else if (constraint->GetSubType() == EConstraintSubType::Hinge)
-						static_cast<HingeConstraint*>(constraint)->SetMotorState(EMotorState::Off);
-				}
+				const bool drive_pose = std::any_of(rigidbodies, rigidbodies + BODYPART_COUNT, [&](const RigidBody& rb) {
+					const size_t bone = size_t(rb.humanoid_bone);
+					const float weight = humanoid.ragdoll_partial_pose_motor_weights[bone];
+					return humanoid.ragdoll_partial_dynamic_bones[bone] && std::isfinite(weight) && weight > 0.0001f;
+				});
+				if (!drive_pose)
+					ClearPoseMotors();
 				for (auto& rb : rigidbodies)
 				{
 					const TransformComponent* transform = scene.transforms.GetComponent(rb.entity);
@@ -2039,9 +2052,11 @@ namespace wi::physics
 					}
 					bodies.MoveKinematic(rb.bodyID, target.GetTranslation(), target.GetQuaternion().Normalized(), dt);
 				}
+				if (drive_pose)
+					DriveToAuthoredPose(scene, humanoid, true);
 			}
 
-			void DriveToAuthoredPose(Scene& scene, const HumanoidComponent& humanoid)
+			void DriveToAuthoredPose(Scene& scene, const HumanoidComponent& humanoid, bool partial = false)
 			{
 				Mat44 desiredWorld[BODYPART_COUNT] = {};
 				for (int bodypart = 0; bodypart < BODYPART_COUNT; ++bodypart)
@@ -2057,9 +2072,10 @@ namespace wi::physics
 					desiredWorld[bodypart] = desiredWorld[bodypart] * rb.additionalTransform;
 				}
 
-				const float globalStiffness = clamp(humanoid.ragdoll_pose_motor_stiffness, 0.0f, 1.0f);
-				const float damping = max(0.0f, humanoid.ragdoll_pose_motor_damping);
-				const float maximumTorque = max(0.0f, humanoid.ragdoll_pose_motor_max_torque);
+				const float globalStiffness = partial ? 1.0f : clamp(humanoid.ragdoll_pose_motor_stiffness, 0.0f, 1.0f);
+				const float damping = partial ? 1.0f : max(0.0f, humanoid.ragdoll_pose_motor_damping);
+				const float maximumTorque = partial ? 350.0f : max(0.0f, humanoid.ragdoll_pose_motor_max_torque);
+				const float frequencyRange = partial ? 32.0f : 11.5f;
 				for (int bodypart = 1; bodypart < BODYPART_COUNT; ++bodypart)
 				{
 					const int constraintIndex = settings.GetConstraintIndexForBodyIndex(bodypart);
@@ -2073,10 +2089,11 @@ namespace wi::physics
 					const Quat childRotation = desiredWorld[bodypart].GetQuaternion().Normalized();
 					const Quat target = (parentRotation.Conjugated() * childRotation).Normalized();
 
-					const auto humanoidBone = rigidbodies[bodypart].humanoid_bone;
-					const float boneWeight = clamp(
-						humanoid.ragdoll_pose_motor_bone_weights[size_t(humanoidBone)], 0.0f, 1.0f);
-					const float strength = globalStiffness * boneWeight;
+					const size_t bone = size_t(rigidbodies[bodypart].humanoid_bone);
+					const float boneWeight = partial ? humanoid.ragdoll_partial_pose_motor_weights[bone] :
+						humanoid.ragdoll_pose_motor_bone_weights[bone];
+					const bool driven = (!partial || humanoid.ragdoll_partial_dynamic_bones[bone]) && std::isfinite(boneWeight);
+					const float strength = driven ? globalStiffness * clamp(boneWeight, 0.0f, 1.0f) : 0.0f;
 					TwoBodyConstraint* constraint = ragdoll->GetConstraint(constraintIndex);
 					if (constraint->GetSubType() == EConstraintSubType::SwingTwist)
 					{
@@ -2087,7 +2104,7 @@ namespace wi::physics
 							swingTwist->SetTwistMotorState(EMotorState::Off);
 							continue;
 						}
-						const float frequency = 0.5f + strength * 11.5f;
+						const float frequency = 0.5f + strength * frequencyRange;
 						swingTwist->GetSwingMotorSettings() = MotorSettings(frequency, damping);
 						swingTwist->GetTwistMotorSettings() = MotorSettings(frequency, damping);
 						swingTwist->GetSwingMotorSettings().SetTorqueLimit(maximumTorque * strength);
@@ -2104,7 +2121,7 @@ namespace wi::physics
 							hinge->SetMotorState(EMotorState::Off);
 							continue;
 						}
-						const float frequency = 0.5f + strength * 11.5f;
+						const float frequency = 0.5f + strength * frequencyRange;
 						hinge->GetMotorSettings() = MotorSettings(frequency, damping);
 						hinge->GetMotorSettings().SetTorqueLimit(maximumTorque * strength);
 						hinge->SetMotorState(EMotorState::Position);

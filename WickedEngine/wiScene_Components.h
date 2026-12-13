@@ -2411,6 +2411,8 @@ namespace wi::scene
 		// never detaches bones, stops clips, or writes into the authored pose.
 		// Runtime-only, deliberately not serialized into asset archives.
 		std::array<bool, size_t(HumanoidBone::Count)> ragdoll_partial_dynamic_bones = {};
+		// Optional authored-pose drive for selected partial-dynamic bones. Zero leaves the joint passive.
+		std::array<float, size_t(HumanoidBone::Count)> ragdoll_partial_pose_motor_weights = {};
 		// Keeps a presentation-only constraint skeleton allocated between partial
 		// poses. Its collision layer excludes gameplay dynamic bodies/characters.
 		bool ragdoll_partial_physics_available = false;
