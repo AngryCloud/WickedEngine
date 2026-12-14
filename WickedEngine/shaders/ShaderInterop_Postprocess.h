@@ -125,6 +125,8 @@ static const uint MOTIONBLUR_TILESIZE = 32;
 static const uint DEPTHOFFIELD_TILESIZE = 32;
 #define dof_cocscale postprocess.params0.x
 #define dof_maxcoc postprocess.params0.y
+#define dof_focus_near postprocess.params0.z
+#define dof_focus_far postprocess.params0.w
 
 enum TONEMAP_FLAGS
 {

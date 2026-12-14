@@ -799,7 +799,8 @@ namespace wi::renderer
 		const wi::graphics::Texture& output,
 		wi::graphics::CommandList cmd,
 		float coc_scale = 10,
-		float max_coc = 18
+		float max_coc = 18,
+		XMFLOAT2 focus_range = {}
 	);
 	void Postprocess_Outline(
 		const wi::graphics::Texture& input,

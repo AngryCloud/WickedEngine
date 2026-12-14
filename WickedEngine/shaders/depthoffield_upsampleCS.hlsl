@@ -29,7 +29,15 @@ void main(uint3 DTid : SV_DispatchThreadID)
 	const float backgroundFactor = coc;
 	const float foregroundFactor = lerp(maxcoc, coc, depthDelta);
 
-	const float combinedFactor = saturate(lerp(backgroundFactor, foregroundFactor, alpha));
+	float combinedFactor = saturate(lerp(backgroundFactor, foregroundFactor, alpha));
+	if (has_focus_range())
+	{
+		// Keep the original full-resolution pixels in the focus range even
+		// when an out-of-focus neighbour contributed to the half-res filter.
+		const float depth = center_depth * GetCamera().z_far;
+		const float edgeDistance = abs(depth - clamp(depth, dof_focus_near, dof_focus_far));
+		combinedFactor *= smoothstep(0.0, 0.25, edgeDistance);
+	}
 
 	float4 color = float4(lerp(fullres.rgb, halfres, combinedFactor), fullres.a);
 	//color = backgroundFactor;

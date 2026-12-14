@@ -16385,7 +16385,8 @@ void Postprocess_DepthOfField(
 	const Texture& output,
 	CommandList cmd,
 	float coc_scale,
-	float max_coc
+	float max_coc,
+	XMFLOAT2 focus_range
 )
 {
 	device->EventBegin("Postprocess_DepthOfField", cmd);
@@ -16451,6 +16452,8 @@ void Postprocess_DepthOfField(
 	postprocess.resolution_rcp.y = 1.0f / postprocess.resolution.y;
 	dof_cocscale = coc_scale;
 	dof_maxcoc = max_coc;
+	dof_focus_near = focus_range.x;
+	dof_focus_far = focus_range.y;
 
 	// Compute tile max COC (horizontal):
 	{

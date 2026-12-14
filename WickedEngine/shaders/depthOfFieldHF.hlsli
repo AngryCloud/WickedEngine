@@ -3,9 +3,16 @@
 
 PUSHCONSTANT(postprocess, PostProcess);
 
+inline bool has_focus_range()
+{
+    return dof_focus_near > 0 && dof_focus_far > dof_focus_near;
+}
+
 inline float get_coc(in float linear_depth)
 {
-    return min(dof_maxcoc, dof_cocscale * GetCamera().aperture_size * pow(abs(1 - GetCamera().focal_length / (linear_depth * GetCamera().z_far)), 2.0f));
+    const float depth = max(linear_depth * GetCamera().z_far, 1e-4);
+    const float focus = has_focus_range() ? clamp(depth, dof_focus_near, dof_focus_far) : GetCamera().focal_length;
+    return min(dof_maxcoc, dof_cocscale * GetCamera().aperture_size * pow(abs(1 - focus / depth), 2.0f));
 }
 
 #define DOF_DEPTH_SCALE_FOREGROUND (GetCamera().z_far * 1.5)

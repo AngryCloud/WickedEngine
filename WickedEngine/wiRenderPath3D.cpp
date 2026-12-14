@@ -2390,7 +2390,9 @@ namespace wi
 					rt_first == nullptr ? *rt_read : *rt_first,
 					*rt_write,
 					cmd,
-					getDepthOfFieldStrength()
+					getDepthOfFieldStrength(),
+					18,
+					camera->depthOfFieldFocusRange
 				);
 
 				rt_first = nullptr;

@@ -1520,6 +1520,7 @@ namespace wi::scene
 		int texture_reprojected_depth_index = -1;
 		uint shadercamera_options = SHADERCAMERA_OPTION_NONE;
 		bool cameraObstructionFadeEnabled = false; // local main-view opt-in, not serialized
+		XMFLOAT2 depthOfFieldFocusRange = {}; // view-space metres; {0, 0} uses the single focal plane
 
 		struct RenderToTexture
 		{
