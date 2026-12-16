@@ -47,6 +47,7 @@
 #include "ShaderInterop_DDGI.h"
 #include "shadingHF.hlsli"
 #include "cameraObstructionHF.hlsli"
+#include "dmoGroundHF.hlsli"
 
 // DEFINITIONS
 //////////////////
@@ -267,6 +268,13 @@ struct VertexSurface
 		if (material.IsUsingVertexColors())
 		{
 			color *= input.GetVertexColor();
+		}
+
+		// DMO fork: a layered ground material ('DMOG') carries its layer weights here, see dmoGroundHF.hlsli.
+		[branch]
+		if (material.userdata.w == DMO_GROUND_TAG)
+		{
+			color.rgb = input.GetVertexColor().rgb;
 		}
 
 		[branch]
@@ -509,6 +517,11 @@ PixelInput main(VertexInput input)
 
 #ifdef OBJECTSHADER_COMPILE_PS
 
+// DMO fork: layered ground is for the plain surface shader only (and its environment map version).
+#if defined(OBJECTSHADER_USE_COLOR) && defined(OBJECTSHADER_USE_UVSETS) && defined(OBJECTSHADER_USE_TANGENT) && !defined(PREPASS) && !defined(TRANSPARENT) && !defined(WATER) && !defined(UNLIT) && !defined(CARTOON) && !defined(ANISOTROPIC) && !defined(SHEEN) && !defined(CLEARCOAT) && !defined(PLANARREFLECTION) && !defined(PARALLAXOCCLUSIONMAPPING) && !defined(INTERIORMAPPING) && !defined(TERRAINBLENDED)
+#define DMO_LAYERED_GROUND
+#endif
+
 // Possible switches:
 //	PREPASS				-	assemble object shader for depth prepass rendering
 //	DEPTHONLY			-	assemble object shader for depth prepass rendering with no return
@@ -628,6 +641,14 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #endif // OBJECTSHADER_USE_TANGENT
 
 
+#ifdef DMO_LAYERED_GROUND
+	const bool dmo_layered_ground = material.userdata.w == DMO_GROUND_TAG;
+	const float3 dmo_ground_dx = ddx_coarse(surface.P);
+	const float3 dmo_ground_dy = ddy_coarse(surface.P);
+#else
+	const bool dmo_layered_ground = false;
+#endif // DMO_LAYERED_GROUND
+
 #ifdef OBJECTSHADER_USE_UVSETS
 
 #ifndef INTERIORMAPPING
@@ -635,7 +656,7 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #ifdef PREPASS
 	if (material.textures[BASECOLORMAP].IsValid())
 #else
-	if (material.textures[BASECOLORMAP].IsValid() && (GetFrame().options & OPTION_BIT_DISABLE_ALBEDO_MAPS) == 0)
+	if (material.textures[BASECOLORMAP].IsValid() && (GetFrame().options & OPTION_BIT_DISABLE_ALBEDO_MAPS) == 0 && !dmo_layered_ground)
 #endif // PREPASS
 	{
 		surface.baseColor *= material.textures[BASECOLORMAP].Sample(sampler_objectshader, uvsets);
@@ -654,6 +675,9 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 
 
 #ifdef OBJECTSHADER_USE_COLOR
+#ifdef DMO_LAYERED_GROUND
+	if (!dmo_layered_ground) // there the vertex colour is not a colour
+#endif // DMO_LAYERED_GROUND
 	surface.baseColor *= input.color;
 #endif // OBJECTSHADER_USE_COLOR
 
@@ -661,7 +685,7 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #ifndef WATER
 #ifdef OBJECTSHADER_USE_TANGENT
 	[branch]
-	if (material.textures[NORMALMAP].IsValid())
+	if (material.textures[NORMALMAP].IsValid() && !dmo_layered_ground)
 	{
 		surface.bumpColor = half3(material.textures[NORMALMAP].Sample(sampler_objectshader, uvsets).rg, 1);
 		surface.bumpColor = surface.bumpColor * 2 - 1;
@@ -795,6 +819,21 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #endif // PREPASS
 #endif // OBJECTSHADER_USE_UVSETS
 
+#ifdef DMO_LAYERED_GROUND
+	[branch]
+	if (dmo_layered_ground)
+	{
+		const DmoGround ground = dmo_ground(material, sampler_objectshader, surface.P, dmo_ground_dx, dmo_ground_dy, surface.N, input.color.rgb, dist);
+		[branch]
+		if ((GetFrame().options & OPTION_BIT_DISABLE_ALBEDO_MAPS) == 0)
+		{
+			surface.baseColor.rgb = ground.color;
+		}
+		surface.bumpColor = half3(dot(surface.T.xyz, ground.normal), dot(normalize(bitangent), ground.normal), dot(surface.N, ground.normal));
+		surfaceMap.g = ground.roughness;
+	}
+#endif // DMO_LAYERED_GROUND
+
 	[branch]
 	if (!material.IsUsingSpecularGlossinessWorkflow())
 	{
@@ -832,7 +871,7 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 
 #ifdef OBJECTSHADER_USE_UVSETS
 	[branch]
-	if (material.textures[SPECULARMAP].IsValid())
+	if (material.textures[SPECULARMAP].IsValid() && !dmo_layered_ground)
 	{
 		specularMap = material.textures[SPECULARMAP].Sample(sampler_objectshader, uvsets);
 	}

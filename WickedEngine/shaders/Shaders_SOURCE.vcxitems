@@ -34,6 +34,7 @@
     <None Include="$(MSBuildThisFileDirectory)imageHF.hlsli" />
     <None Include="$(MSBuildThisFileDirectory)impostorHF.hlsli" />
     <None Include="$(MSBuildThisFileDirectory)lightingHF.hlsli" />
+    <None Include="$(MSBuildThisFileDirectory)dmoGroundHF.hlsli" />
     <None Include="$(MSBuildThisFileDirectory)objectHF.hlsli" />
     <None Include="$(MSBuildThisFileDirectory)objectHF_mesh_shading.hlsli" />
     <None Include="$(MSBuildThisFileDirectory)objectHF_tessellation.hlsli" />

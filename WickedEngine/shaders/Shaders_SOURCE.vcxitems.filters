@@ -57,6 +57,9 @@
     <None Include="$(MSBuildThisFileDirectory)emittedparticleHF.hlsli">
       <Filter>HF</Filter>
     </None>
+    <None Include="$(MSBuildThisFileDirectory)dmoGroundHF.hlsli">
+      <Filter>HF</Filter>
+    </None>
     <None Include="$(MSBuildThisFileDirectory)objectHF.hlsli">
       <Filter>HF</Filter>
     </None>
