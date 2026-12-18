@@ -887,6 +887,13 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	if (material.userdata.w == 0x534F4D44u && material.userdata.z != 0)
 	{
 		surface.dmo_paint = half4(1, (half)asfloat(material.userdata.z), 0.26, 0);
+		// Gilded skin: the metal lives in its highlights and reflections (BRDF_GetSpecular, DmoPaintedApplyLighting); it
+		// keeps most of its painted colour, which a physical metal would lose.
+		surface.dmo_metal = (half)material.GetMetalness();
+		if (surface.dmo_metal > 0)
+		{
+			surface.albedo = surface.baseColor.rgb * (1 - (half)0.35 * surface.dmo_metal);
+		}
 	}
 	// DMO fork: stage light. Every material of a character ('DMOS' skin and eyes, 'DMOF' anything else) and of a
 	// marker coin carries its strength as asfloat(userdata.y); see DmoStageLight.

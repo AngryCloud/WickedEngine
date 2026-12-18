@@ -183,7 +183,18 @@ half3 BRDF_GetSpecular(in Surface surface, in SurfaceToLight surface_to_light)
 		// forms facing the light (brow, nose bridge, shoulder tops), no microfacet tail. The caller multiplies by
 		// the light colour.
 		const half dab = smoothstep((half)0.972, (half)0.997, (half)surface_to_light.NdotH);
-		return dab * surface.dmo_paint.y * surface_to_light.NdotL * half3(1.0, 0.96, 0.82);
+		half3 highlight = dab * half3(1.0, 0.96, 0.82);
+		[branch]
+		if (surface.dmo_metal > 0)
+		{
+			// Painted metal, as on Elmore's armour: a broad sheen in the metal's own colour that follows the form, and
+			// a hot core inside it.
+			const half sheen = smoothstep((half)0.60, (half)0.98, (half)surface_to_light.NdotH);
+			const half core = smoothstep((half)0.93, (half)0.99, (half)surface_to_light.NdotH);
+			highlight += surface.dmo_metal * (surface.baseColor.rgb * sheen * sheen * (half)7.0 +
+				lerp(surface.baseColor.rgb, half3(1.0, 0.96, 0.82), (half)0.45) * core * (half)9.0);
+		}
+		return highlight * surface.dmo_paint.y * surface_to_light.NdotL;
 	}
 #endif // CARTOON
 #ifdef ANISOTROPIC

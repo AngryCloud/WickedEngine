@@ -78,15 +78,20 @@ inline void DmoPaintedApplyLighting(in Surface surface, in Lighting lighting, in
 	const half directKnee = (half)0.7, directMax = (half)1.15, ambientKnee = (half)0.18, ambientMax = (half)0.32;
 	const half directOver = max(directValue - directKnee, (half)0);
 	const half ambientOver = max(ambientValue - ambientKnee, (half)0);
-	const half3 direct = directRaw * (directOver > 0 ?
+	half3 direct = directRaw * (directOver > 0 ?
 		(directKnee + directOver / (1 + directOver / (directMax - directKnee))) / directValue : (half)1);
-	const half3 ambient = ambientRaw * (ambientOver > 0 ?
+	half3 ambient = ambientRaw * (ambientOver > 0 ?
 		(ambientKnee + ambientOver / (1 + ambientOver / (ambientMax - ambientKnee))) / ambientValue : (half)1);
+	// Painted gold stays gold: under a blue light a real yellow metal turns green, and a painter never lets it.
+	direct = lerp(direct, (half3)dot(direct, lum), (half)0.75 * surface.dmo_metal);
+	ambient = lerp(ambient, (half3)dot(ambient, lum), (half)0.85 * surface.dmo_metal);
 	const half albedoLum = max(dot(surface.albedo, lum), (half)0.02);
 	const half3 slate = half3(0.30, 0.38, 0.52);
 	const half3 olive = half3(0.40, 0.42, 0.26);
 	const half3 cool = lerp(olive, slate, saturate((half)0.5 + (half)0.6 * (half)surface.N.y));
-	const half3 shadowAlbedo = lerp(surface.albedo, cool * (albedoLum / dot(cool, lum)), (half)0.62) * (half)0.85;
+	// Metal keeps its own hue in the dark and goes deeper: its shadows are its colour over itself.
+	const half3 shadowAlbedo = lerp(lerp(surface.albedo, cool * (albedoLum / dot(cool, lum)), (half)0.62) * (half)0.85,
+		surface.albedo * (surface.baseColor.rgb * (half)0.9 + (half)0.1), surface.dmo_metal);
 	const half ambientLum = dot(ambient, lum);
 	const half3 reflected = max(lerp((half3)ambientLum, ambient, (half)1.6), (half3)0);
 	const half directLum = dot(direct, lum);
@@ -94,7 +99,12 @@ inline void DmoPaintedApplyLighting(in Surface surface, in Lighting lighting, in
 	const half contour = smoothstep((half)0.32, (half)0.02, surface.NdotV) * (1 - saturate(litFraction * 2));
 	half3 diffuse = surface.albedo * direct + shadowAlbedo * reflected;
 	diffuse *= 1 - (half)0.55 * contour;
-	const half3 specular = lighting.direct.specular + lighting.indirect.specular * surface.occlusion * (half)0.3;
+	half3 specular = lighting.direct.specular + lighting.indirect.specular * surface.occlusion * lerp((half)0.3, (half)0.9, surface.dmo_metal);
+	// The same for its highlights: the light's strength, in the metal's own colour and a warm white.
+	specular = lerp(specular, dot(specular, lum) * lerp(surface.baseColor.rgb / max(dot(surface.baseColor.rgb, lum), (half)0.05), half3(1.06, 1.0, 0.78), (half)0.35), (half)0.8 * surface.dmo_metal);
+	// The world glints along the turning edge of metal.
+	const half edge = 1 - surface.NdotV;
+	specular += surface.baseColor.rgb * reflected * (edge * edge * edge * (half)1.6 * surface.dmo_metal);
 	color.rgb = diffuse + specular + surface.emissiveColor;
 	color.rgb = saturateMediump(color.rgb);
 }

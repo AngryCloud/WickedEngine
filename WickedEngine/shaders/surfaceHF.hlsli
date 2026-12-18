@@ -106,6 +106,8 @@ struct Surface
 	// BRDF_GetSpecular and DmoPaintedApplyLighting. w is the stage light (DmoStageLight). Zero everywhere else, so
 	// other shaders are unchanged.
 	half4 dmo_paint;
+	// DMO fork: how much of a painted skin is metal (gilded skin): the material's metalness. Zero for flesh.
+	half dmo_metal;
 
 	// It's good to use bools instead of flags in shaders, because bools of all lanes can be combined into one SGPR
 	bool receiveshadow;
@@ -163,6 +165,7 @@ struct Surface
 		dominant_lightdir = GetSunDirection() * half3(-1, 1, -1);
 		dominant_lightcolor = 0;
 		dmo_paint = 0;
+		dmo_metal = 0;
 
 		receiveshadow = true;
 		is_backface = false;
