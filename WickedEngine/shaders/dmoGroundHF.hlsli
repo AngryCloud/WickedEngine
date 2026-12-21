@@ -20,6 +20,14 @@
 // Textures are placed in world space, so neighbouring meshes agree without sharing UVs. The mesh's UV set 0 is
 // only used to tell texture streaming how fine a picture the ground needs.
 //
+// Each colour picture keeps the ground's height in its alpha: 0 to 1, one half on average (DMO-client-tooling's
+// zone-look makes it, from a texture pack's own height or integrated from the normal map; a picture without alpha
+// reads as level everywhere). It costs no extra reads, and decides three things the way stones in grass would:
+//	- at a border between two layers, the one standing higher there shows first;
+//	- where two patches of the same layer meet, the higher one wins the seam;
+//	- on a slope read both from above and from the side, the side whose picture stands higher there shows.
+// (Learnt from two UE landscape packs, which keep a height in the base colour's alpha for the same reasons.)
+//
 // Three things are done so that a tiled picture does not look tiled:
 //	- each layer is read at a shifted and turned place that changes from patch to patch (dmo_ground_fetch);
 //	- steep ground is read from the side instead of from above, so rock is not smeared down a cliff;
@@ -36,9 +44,16 @@ static const uint DMO_GROUND_TAG = 0x474F4D44u;
 static const uint DMO_GROUND_COLORMAPS[4] = { BASECOLORMAP, SHEENCOLORMAP, EMISSIVEMAP, SPECULARMAP };
 static const uint DMO_GROUND_NORMALMAPS[4] = { NORMALMAP, CLEARCOATNORMALMAP, TRANSMISSIONMAP, ANISOTROPYMAP };
 
-// How far apart in weight two layers may be and still mix, and how much the pictures' own light and dark decide it.
+// How far apart in weight two layers may be and still mix, and how far the pictures' heights move a border: a
+// layer at its picture's highest gains DETAIL, at its lowest loses it.
 static const float DMO_GROUND_BLEND_SOFTNESS = 0.16;
 static const float DMO_GROUND_BLEND_DETAIL = 0.14;
+
+// Which sides a slope is read from. Each side's share of the ground's facing is raised to the 6th power, and a side
+// with less than SIDE_FLOOR of it is not read: between about 41 and 49 degrees both are read (36 to 54 with the
+// floor at 0.14), and there the picture standing higher wins, by 2^SIDE_RELIEF to one from its lowest to its highest.
+static const float DMO_GROUND_SIDE_FLOOR = 0.3;
+static const float DMO_GROUND_SIDE_RELIEF = 8;
 
 // The near pictures: a quarter of the tile, never under 6 m (unless the tile itself is), and where that leaves
 // them hardly smaller than the tile, not laid at all. DmoClientTerrainPresentation.cpp keeps the same sizes, so
@@ -83,6 +98,7 @@ struct DmoGroundTexel
 {
 	half3 color;
 	half2 tilt; // how far the normal leans along the projection's two axes
+	half height; // the picture's alpha
 };
 
 // Reads one layer at one of its random placements. `turn` limits how far the picture may be rotated.
@@ -99,7 +115,9 @@ inline DmoGroundTexel dmo_ground_fetch(ShaderTextureSlot colormap, ShaderTexture
 	uv_dy = mul(rotation, uv_dy);
 
 	DmoGroundTexel texel;
-	texel.color = colormap.GetTexture().SampleGrad(sam, uv, uv_dx, uv_dy).rgb;
+	const half4 picture = colormap.GetTexture().SampleGrad(sam, uv, uv_dx, uv_dy);
+	texel.color = picture.rgb;
+	texel.height = picture.a;
 	texel.tilt = 0;
 	[branch]
 	if (normalmap.IsValid())
@@ -112,12 +130,17 @@ inline DmoGroundTexel dmo_ground_fetch(ShaderTextureSlot colormap, ShaderTexture
 }
 
 // Reads one layer laid at one size (`scale` pictures a metre) from each side the ground is seen from, and adds it,
-// `amount` of it, to `color` and `tilt`.
+// `amount` of it, to `color`, `tilt` and `height`. Where two sides are read, each counts by its share of the facing
+// times 2^(SIDE_RELIEF * height), so the one standing higher there shows; weighing as it goes keeps this a loop.
 inline void dmo_ground_read(ShaderTextureSlot colormap, ShaderTextureSlot normalmap, SamplerState sam,
 	float3 P, float3 P_dx, float3 P_dy, float3 share, float scale, float footprint, uint seeds, half strength, half amount,
-	inout half3 color, inout half3 tilt)
+	inout half3 color, inout half3 tilt, inout half height)
 {
 	const bool distant = footprint * scale > 0.5; // less than two pixels for a whole picture: nothing to repeat
+	half3 side_color = 0;
+	half3 side_tilt = 0;
+	half side_height = 0;
+	float total = 0;
 	[loop]
 	for (uint side = 0; side < 3; ++side)
 	{
@@ -133,7 +156,7 @@ inline void dmo_ground_read(ShaderTextureSlot colormap, ShaderTextureSlot normal
 			const float turn = side == 0 ? 6.2831853 : 0.5; // a wall keeps its layers roughly level
 
 			// Patches of ground each read the picture at their own place. Where two patches meet, both are
-			// read and the darker and lighter details decide who wins, so there is no visible line.
+			// read and the higher one there wins, so there is no visible line.
 			const float pattern = distant ? 0 : dmo_ground_noise(uv / 2.6, seed) * 8;
 			const int variation = int(floor(pattern));
 			const float between = pattern - floor(pattern);
@@ -147,17 +170,24 @@ inline void dmo_ground_read(ShaderTextureSlot colormap, ShaderTextureSlot normal
 			if (between > 0.3)
 			{
 				const DmoGroundTexel next = dmo_ground_fetch(colormap, normalmap, sam, uv, uv_dx, uv_dy, variation + 1, seed, turn, strength);
-				const float detail = clamp(dot(float3(texel.color - next.color), 0.4), -0.1, 0.1);
-				const half t = between >= 0.7 ? (half)1 : (half)smoothstep(0.4, 0.6, between - detail);
+				const float higher = clamp(float(texel.height - next.height) * 0.5, -0.1, 0.1);
+				const half t = between >= 0.7 ? (half)1 : (half)smoothstep(0.4, 0.6, between - higher);
 				texel.color = lerp(texel.color, next.color, t);
 				texel.tilt = lerp(texel.tilt, next.tilt, t);
+				texel.height = lerp(texel.height, next.height, t);
 			}
 
-			const half weight = (half)part * amount;
-			color += texel.color * weight;
-			tilt += (side == 0 ? half3(texel.tilt.x, 0, texel.tilt.y) : side == 1 ? half3(texel.tilt.x, -texel.tilt.y, 0) : half3(0, -texel.tilt.y, texel.tilt.x)) * weight;
+			const float weight = part * exp2(DMO_GROUND_SIDE_RELIEF * (float(texel.height) - 1));
+			side_color += texel.color * (half)weight;
+			side_height += texel.height * (half)weight;
+			side_tilt += (side == 0 ? half3(texel.tilt.x, 0, texel.tilt.y) : side == 1 ? half3(texel.tilt.x, -texel.tilt.y, 0) : half3(0, -texel.tilt.y, texel.tilt.x)) * (half)weight;
+			total += weight;
 		}
 	}
+	const half scale_rcp = amount * (half)rcp(max(total, 1e-6));
+	color += side_color * scale_rcp;
+	tilt += side_tilt * scale_rcp;
+	height += side_height * scale_rcp;
 }
 
 struct DmoGround
@@ -211,7 +241,7 @@ inline DmoGround dmo_ground(in ShaderMaterial material, SamplerState sam, float3
 	facing *= facing;
 	facing *= facing * facing;
 	facing /= max(facing.x + facing.y + facing.z, 1e-5);
-	facing = max(facing - 0.14, 0);
+	facing = max(facing - DMO_GROUND_SIDE_FLOOR, 0);
 	facing /= max(facing.x + facing.y + facing.z, 1e-5);
 	const float3 share = facing.yzx; // read from above, along z, along x
 
@@ -229,12 +259,14 @@ inline DmoGround dmo_ground(in ShaderMaterial material, SamplerState sam, float3
 	const float reach = border ? most - DMO_GROUND_BLEND_SOFTNESS - 2 * DMO_GROUND_BLEND_DETAIL : 0.5;
 	half3 colors[4];
 	half3 tilts[4];
+	half heights[4];
 	float top = -1;
 	[unroll]
 	for (layer = 0; layer < 4; ++layer)
 	{
 		colors[layer] = 0;
 		tilts[layer] = 0;
+		heights[layer] = 0;
 		[branch]
 		if (weights[layer] > max(reach, 0.0))
 		{
@@ -247,21 +279,15 @@ inline DmoGround dmo_ground(in ShaderMaterial material, SamplerState sam, float3
 			[branch]
 			if (full < 1)
 			{
-				dmo_ground_read(colormap, normalmap, sam, P, P_dx, P_dy, share, rcp(max(near_tile, 0.01)), footprint, 131u + layer * 3u, strength, 1 - full, colors[layer], tilts[layer]);
+				dmo_ground_read(colormap, normalmap, sam, P, P_dx, P_dy, share, rcp(max(near_tile, 0.01)), footprint, 131u + layer * 3u, strength, 1 - full, colors[layer], tilts[layer], heights[layer]);
 			}
 			[branch]
 			if (full > 0)
 			{
-				dmo_ground_read(colormap, normalmap, sam, P, P_dx, P_dy, share, rcp(max(tiles[layer], 0.01)), footprint, 31u + layer * 3u, strength, full, colors[layer], tilts[layer]);
+				dmo_ground_read(colormap, normalmap, sam, P, P_dx, P_dy, share, rcp(max(tiles[layer], 0.01)), footprint, 31u + layer * 3u, strength, full, colors[layer], tilts[layer], heights[layer]);
 			}
-			[branch]
-			if (border)
-			{
-				// The lighter parts of a picture stand out of a border first.
-				const float average = dot(float3(colormap.GetTexture().SampleLevel(sam, float2(0.5, 0.5), 16).rgb), 0.3333);
-				const float relief = dot(float3(colors[layer]), 0.3333) / max(average, 0.01) - 1;
-				weights[layer] += clamp(relief, -1.0, 1.0) * DMO_GROUND_BLEND_DETAIL;
-			}
+			// The higher parts of a picture stand out of a border first.
+			weights[layer] += border ? (float(heights[layer]) - 0.5) * 2 * DMO_GROUND_BLEND_DETAIL : 0;
 			top = max(top, weights[layer]);
 		}
 		else
