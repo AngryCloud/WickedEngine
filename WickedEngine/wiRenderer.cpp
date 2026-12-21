@@ -6956,7 +6956,7 @@ void DrawShadowmaps(
 							continue;
 						Entity entity = vis.scene->hairs.GetEntity(hairIndex);
 						const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-						if (material != nullptr)
+						if (material != nullptr && material->IsCastingShadow())
 						{
 							hair.Draw(*material, RENDERPASS_SHADOW, cmd);
 						}
@@ -7141,7 +7141,7 @@ void DrawShadowmaps(
 						continue;
 					Entity entity = vis.scene->hairs.GetEntity(hairIndex);
 					const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-					if (material != nullptr)
+					if (material != nullptr && material->IsCastingShadow())
 					{
 						hair.Draw(*material, RENDERPASS_SHADOW, cmd);
 					}
@@ -7347,7 +7347,7 @@ void DrawShadowmaps(
 							continue;
 						Entity entity = vis.scene->hairs.GetEntity(hairIndex);
 						const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-						if (material != nullptr)
+						if (material != nullptr && material->IsCastingShadow())
 						{
 							hair.Draw(*material, RENDERPASS_SHADOW, cmd);
 						}
