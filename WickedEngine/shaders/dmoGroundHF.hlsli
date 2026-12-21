@@ -24,6 +24,12 @@
 //	- each layer is read at a shifted and turned place that changes from patch to patch (dmo_ground_fetch);
 //	- steep ground is read from the side instead of from above, so rock is not smeared down a cliff;
 //	- large, slow brightness changes run over all of it.
+//
+// Near the eye each picture is also laid at a quarter of its tile size, so the ground at the player's feet has
+// four times the detail; further out only the full-size picture is read, as before. (Learnt from a UE terrain kit,
+// which blends two tilings of a layer by distance.) The change from one to the other takes 4 m, at a distance that
+// wanders between 22 and 38 m from patch to patch of ground, so it draws no ring around the eye, and few pixels
+// read both.
 
 static const uint DMO_GROUND_TAG = 0x474F4D44u;
 
@@ -33,6 +39,21 @@ static const uint DMO_GROUND_NORMALMAPS[4] = { NORMALMAP, CLEARCOATNORMALMAP, TR
 // How far apart in weight two layers may be and still mix, and how much the pictures' own light and dark decide it.
 static const float DMO_GROUND_BLEND_SOFTNESS = 0.16;
 static const float DMO_GROUND_BLEND_DETAIL = 0.14;
+
+// The near pictures: a quarter of the tile, never under 6 m (unless the tile itself is), and where that leaves
+// them hardly smaller than the tile, not laid at all. DmoClientTerrainPresentation.cpp keeps the same sizes, so
+// texture streaming loads the detail they need.
+static const float DMO_GROUND_NEAR_SCALE = 4;
+static const float DMO_GROUND_NEAR_SMALLEST = 6;
+static const float DMO_GROUND_NEAR_FROM = 20;
+static const float DMO_GROUND_NEAR_TO = 40;
+static const float DMO_GROUND_NEAR_SOFT = 4;
+
+inline float dmo_ground_near_tile(float tile)
+{
+	const float near_tile = max(tile / DMO_GROUND_NEAR_SCALE, min(tile, DMO_GROUND_NEAR_SMALLEST));
+	return near_tile < tile * 0.67 ? near_tile : tile;
+}
 
 inline float dmo_ground_hash(int2 p, uint seed)
 {
@@ -90,6 +111,55 @@ inline DmoGroundTexel dmo_ground_fetch(ShaderTextureSlot colormap, ShaderTexture
 	return texel;
 }
 
+// Reads one layer laid at one size (`scale` pictures a metre) from each side the ground is seen from, and adds it,
+// `amount` of it, to `color` and `tilt`.
+inline void dmo_ground_read(ShaderTextureSlot colormap, ShaderTextureSlot normalmap, SamplerState sam,
+	float3 P, float3 P_dx, float3 P_dy, float3 share, float scale, float footprint, uint seeds, half strength, half amount,
+	inout half3 color, inout half3 tilt)
+{
+	const bool distant = footprint * scale > 0.5; // less than two pixels for a whole picture: nothing to repeat
+	[loop]
+	for (uint side = 0; side < 3; ++side)
+	{
+		const float part = side == 0 ? share.x : side == 1 ? share.y : share.z;
+		[branch]
+		if (part > 0)
+		{
+			// v runs down the picture: south on the flat, down on a wall.
+			const float2 uv = (side == 0 ? P.xz : side == 1 ? float2(P.x, -P.y) : float2(P.z, -P.y)) * scale;
+			const float2 uv_dx = (side == 0 ? P_dx.xz : side == 1 ? float2(P_dx.x, -P_dx.y) : float2(P_dx.z, -P_dx.y)) * scale;
+			const float2 uv_dy = (side == 0 ? P_dy.xz : side == 1 ? float2(P_dy.x, -P_dy.y) : float2(P_dy.z, -P_dy.y)) * scale;
+			const uint seed = seeds + side;
+			const float turn = side == 0 ? 6.2831853 : 0.5; // a wall keeps its layers roughly level
+
+			// Patches of ground each read the picture at their own place. Where two patches meet, both are
+			// read and the darker and lighter details decide who wins, so there is no visible line.
+			const float pattern = distant ? 0 : dmo_ground_noise(uv / 2.6, seed) * 8;
+			const int variation = int(floor(pattern));
+			const float between = pattern - floor(pattern);
+			DmoGroundTexel texel = (DmoGroundTexel)0;
+			[branch]
+			if (between < 0.7)
+			{
+				texel = dmo_ground_fetch(colormap, normalmap, sam, uv, uv_dx, uv_dy, variation, seed, turn, strength);
+			}
+			[branch]
+			if (between > 0.3)
+			{
+				const DmoGroundTexel next = dmo_ground_fetch(colormap, normalmap, sam, uv, uv_dx, uv_dy, variation + 1, seed, turn, strength);
+				const float detail = clamp(dot(float3(texel.color - next.color), 0.4), -0.1, 0.1);
+				const half t = between >= 0.7 ? (half)1 : (half)smoothstep(0.4, 0.6, between - detail);
+				texel.color = lerp(texel.color, next.color, t);
+				texel.tilt = lerp(texel.tilt, next.tilt, t);
+			}
+
+			const half weight = (half)part * amount;
+			color += texel.color * weight;
+			tilt += (side == 0 ? half3(texel.tilt.x, 0, texel.tilt.y) : side == 1 ? half3(texel.tilt.x, -texel.tilt.y, 0) : half3(0, -texel.tilt.y, texel.tilt.x)) * weight;
+		}
+	}
+}
+
 struct DmoGround
 {
 	half3 color;
@@ -143,7 +213,18 @@ inline DmoGround dmo_ground(in ShaderMaterial material, SamplerState sam, float3
 	facing /= max(facing.x + facing.y + facing.z, 1e-5);
 	facing = max(facing - 0.14, 0);
 	facing /= max(facing.x + facing.y + facing.z, 1e-5);
-	const float share[3] = { facing.y, facing.z, facing.x };
+	const float3 share = facing.yzx; // read from above, along z, along x
+
+	// How much of the full-size pictures is read here, for layers that have near ones.
+	half far = dist > DMO_GROUND_NEAR_FROM ? (half)1 : (half)0;
+	[branch]
+	if (dist > DMO_GROUND_NEAR_FROM && dist < DMO_GROUND_NEAR_TO)
+	{
+		const float middle = (DMO_GROUND_NEAR_FROM + DMO_GROUND_NEAR_TO) * 0.5;
+		const float wander = DMO_GROUND_NEAR_TO - DMO_GROUND_NEAR_FROM - DMO_GROUND_NEAR_SOFT;
+		const float edge = middle + (dmo_ground_noise(P.xz / 7.0, 23u) - 0.5) * wander;
+		far = (half)saturate((dist - edge) / DMO_GROUND_NEAR_SOFT + 0.5);
+	}
 
 	const float reach = border ? most - DMO_GROUND_BLEND_SOFTNESS - 2 * DMO_GROUND_BLEND_DETAIL : 0.5;
 	half3 colors[4];
@@ -161,46 +242,17 @@ inline DmoGround dmo_ground(in ShaderMaterial material, SamplerState sam, float3
 			const ShaderTextureSlot normalmap = material.textures[DMO_GROUND_NORMALMAPS[layer]];
 			const uint packed = material.userdata.z >> (layer * 8u);
 			const half strength = half((packed >> 4u) & 15u) / 5;
-			const float scale = rcp(max(tiles[layer], 0.01));
-			const bool distant = footprint * scale > 0.5; // less than two pixels for a whole picture: nothing to repeat
-			[loop]
-			for (uint side = 0; side < 3; ++side)
+			const float near_tile = dmo_ground_near_tile(tiles[layer]);
+			const half full = near_tile < tiles[layer] ? far : (half)1;
+			[branch]
+			if (full < 1)
 			{
-				[branch]
-				if (share[side] > 0)
-				{
-					// v runs down the picture: south on the flat, down on a wall.
-					const float2 uv = (side == 0 ? P.xz : side == 1 ? float2(P.x, -P.y) : float2(P.z, -P.y)) * scale;
-					const float2 uv_dx = (side == 0 ? P_dx.xz : side == 1 ? float2(P_dx.x, -P_dx.y) : float2(P_dx.z, -P_dx.y)) * scale;
-					const float2 uv_dy = (side == 0 ? P_dy.xz : side == 1 ? float2(P_dy.x, -P_dy.y) : float2(P_dy.z, -P_dy.y)) * scale;
-					const uint seed = 31u + layer * 3u + side;
-					const float turn = side == 0 ? 6.2831853 : 0.5; // a wall keeps its layers roughly level
-
-					// Patches of ground each read the picture at their own place. Where two patches meet, both are
-					// read and the darker and lighter details decide who wins, so there is no visible line.
-					const float pattern = distant ? 0 : dmo_ground_noise(uv / 2.6, seed) * 8;
-					const int variation = int(floor(pattern));
-					const float between = pattern - floor(pattern);
-					DmoGroundTexel texel = (DmoGroundTexel)0;
-					[branch]
-					if (between < 0.7)
-					{
-						texel = dmo_ground_fetch(colormap, normalmap, sam, uv, uv_dx, uv_dy, variation, seed, turn, strength);
-					}
-					[branch]
-					if (between > 0.3)
-					{
-						const DmoGroundTexel next = dmo_ground_fetch(colormap, normalmap, sam, uv, uv_dx, uv_dy, variation + 1, seed, turn, strength);
-						const float detail = clamp(dot(float3(texel.color - next.color), 0.4), -0.1, 0.1);
-						const half t = between >= 0.7 ? (half)1 : (half)smoothstep(0.4, 0.6, between - detail);
-						texel.color = lerp(texel.color, next.color, t);
-						texel.tilt = lerp(texel.tilt, next.tilt, t);
-					}
-
-					const half amount = (half)share[side];
-					colors[layer] += texel.color * amount;
-					tilts[layer] += (side == 0 ? half3(texel.tilt.x, 0, texel.tilt.y) : side == 1 ? half3(texel.tilt.x, -texel.tilt.y, 0) : half3(0, -texel.tilt.y, texel.tilt.x)) * amount;
-				}
+				dmo_ground_read(colormap, normalmap, sam, P, P_dx, P_dy, share, rcp(max(near_tile, 0.01)), footprint, 131u + layer * 3u, strength, 1 - full, colors[layer], tilts[layer]);
+			}
+			[branch]
+			if (full > 0)
+			{
+				dmo_ground_read(colormap, normalmap, sam, P, P_dx, P_dy, share, rcp(max(tiles[layer], 0.01)), footprint, 31u + layer * 3u, strength, full, colors[layer], tilts[layer]);
 			}
 			[branch]
 			if (border)
