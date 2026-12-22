@@ -5351,7 +5351,7 @@ void UpdateRenderData(
 					const MaterialComponent& material = vis.scene->materials[materialIndex];
 					auto& hair_update = hair_updates.emplace_back();
 					hair_update.hair = &hair;
-					hair_update.instanceIndex = (uint32_t)vis.scene->objects.GetCount() + hairIndex;
+					hair_update.instanceIndex = vis.scene->hairInstanceOffset + hairIndex;
 					hair_update.mesh = mesh;
 					hair_update.material = &material;
 				}
@@ -5624,7 +5624,7 @@ void UpdateRenderDataAsync(
 			Entity entity = vis.scene->emitters.GetEntity(emitterIndex);
 			const TransformComponent& transform = *vis.scene->transforms.GetComponent(entity);
 			const MeshComponent* mesh = vis.scene->meshes.GetComponent(emitter.meshID);
-			const uint32_t instanceIndex = uint32_t(vis.scene->objects.GetCount() + vis.scene->hairs.GetCount()) + emitterIndex;
+			const uint32_t instanceIndex = vis.scene->emitterInstanceOffset + emitterIndex;
 
 			emitter.UpdateGPU(instanceIndex, mesh, cmd);
 		}
@@ -11473,7 +11473,7 @@ void RefreshWetmaps(const Visibility& vis, CommandList cmd)
 		if (push.wetmap < 0)
 			continue;
 
-		push.instanceID = uint32_t(vis.scene->objects.GetCount() + hairIndex);
+		push.instanceID = vis.scene->hairInstanceOffset + hairIndex;
 		device->PushConstants(&push, sizeof(push), cmd);
 
 		device->Dispatch((vertexCount + 63u) / 64u, 1, 1, cmd);

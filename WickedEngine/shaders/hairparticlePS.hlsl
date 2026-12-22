@@ -19,7 +19,8 @@ float4 main(VertexToPixel input) : SV_Target
 	[branch]
 	if (material.textures[BASECOLORMAP].IsValid() && (GetFrame().options & OPTION_BIT_DISABLE_ALBEDO_MAPS) == 0)
 	{
-		color = material.textures[BASECOLORMAP].Sample(sampler_linear_wrap, input.tex.xyxy);
+		// Anisotropic: a strand lying down or seen from above is squeezed one way only, and would smear across itself
+		color = material.textures[BASECOLORMAP].Sample(sampler_aniso_wrap, input.tex.xyxy);
 	}
 	color *= material.GetBaseColor();
 

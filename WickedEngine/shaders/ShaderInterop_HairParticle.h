@@ -6,12 +6,10 @@
 
 #define THREADCOUNT_SIMULATEHAIR 64
 
-struct alignas(16) PatchSimulationData
+struct PatchSimulationData
 {
 	float3 prevTail;
-	float padding0;
 	float3 currentTail;
-	float padding1;
 };
 
 enum HAIR_FLAGS
@@ -58,8 +56,8 @@ CBUFFER(HairParticleCB, CBSLOT_OTHER_HAIRPARTICLE)
 
 	float xHairGravityPower;
 	uint xHairBillboardCount;
-	float xHair_padding0;
-	float xHair_padding1;
+	int xHairTroddenBuffer;	// bindless trodden ground buffer (HairTrodden in hairparticle_simulateCS), negative: none
+	float xHairTrodden;		// how far trodden ground lays the strands down, 0 to 1
 
 	HairParticleAtlasRect xHairAtlasRects[64];
 };

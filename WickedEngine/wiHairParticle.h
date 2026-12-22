@@ -115,8 +115,14 @@ namespace wi
 		wi::vector<uint32_t> indices; // it is dependent on vertex_lengths and contains triangles with non-zero lengths
 		uint32_t layerMask = ~0u;
 		mutable bool regenerate_frame = true;
+		// Trodden ground: a raw buffer saying where the ground has been walked on and which
+		// way (see HairTrodden in hairparticle_simulateCS.hlsl for its layout), and how far
+		// it lays these strands down, 0 to 1. The buffer belongs to whoever sets it.
+		int trodden_descriptor = -1;
+		float trodden = 0;
 		wi::graphics::Format position_format = wi::graphics::Format::R16G16B16A16_UNORM;
 		mutable bool must_rebuild_blas = true;
+		bool raytraced = true; // false: never in an acceleration structure, and no memory kept for one. Set before CreateFromMesh
 		mutable bool gpu_initialized = false;
 		// Cached constant buffer last uploaded to the GPU, used to skip
 		// redundant per-frame uploads while the contents are unchanged.

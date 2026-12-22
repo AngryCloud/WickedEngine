@@ -143,6 +143,8 @@ namespace wi::scene
 
 		StartBuildTopDownHierarchy();
 
+		hairInstanceOffset = uint32_t(objects.GetCount());
+		emitterInstanceOffset = uint32_t(objects.GetCount() + hairs.GetCount());
 		instanceArraySize = objects.GetCount() + hairs.GetCount() + emitters.GetCount();
 		if (impostors.GetCount() > 0)
 		{
@@ -5228,7 +5230,7 @@ namespace wi::scene
 			}
 			inst.transformPrev = inst.transform;
 
-			const size_t instanceIndex = objects.GetCount() + args.jobIndex;
+			const size_t instanceIndex = hairInstanceOffset + args.jobIndex;
 			std::memcpy(instanceArrayMapped + instanceIndex, &inst, sizeof(inst));
 
 			if (TLAS_instancesMapped != nullptr)
@@ -5332,7 +5334,7 @@ namespace wi::scene
 			inst.baseGeometryOffset = inst.geometryOffset;
 			inst.baseGeometryCount = inst.geometryCount;
 
-			const size_t instanceIndex = objects.GetCount() + hairs.GetCount() + args.jobIndex;
+			const size_t instanceIndex = emitterInstanceOffset + args.jobIndex;
 			std::memcpy(instanceArrayMapped + instanceIndex, &inst, sizeof(inst));
 
 			if (TLAS_instancesMapped != nullptr)

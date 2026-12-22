@@ -19,12 +19,52 @@ Buffer<half> meshVertexBuffer_length : register(t3);
 
 RWStructuredBuffer<PatchSimulationData> simulationBuffer : register(u0);
 RWBuffer<float4> vertexBuffer_POS : register(u1);
-RWBuffer<float4> vertexBuffer_UVS : register(u2);
+RWBuffer<float2> vertexBuffer_UVS : register(u2);
 RWBuffer<uint> culledIndexBuffer : register(u3);
 RWStructuredBuffer<IndirectDrawArgsIndexedInstanced> indirectBuffer : register(u4);
 RWBuffer<float4> vertexBuffer_POS_RT : register(u5);
 RWBuffer<float4> vertexBuffer_NOR : register(u6);
 RWBuffer<uint> primitiveBuffer : register(u7);
+
+// Trodden ground: where the ground has been walked on lately and which way, so that grass
+// lies down along a trail and rises again. A raw buffer of a world-space grid that repeats
+// (its writer empties what it leaves behind), as 32-bit words:
+//	0: the clock, in ticks (16 bits)
+//	1: cells along a side, a power of two
+//	2: cells per metre (float)
+//	3: ticks the ground stays trodden (float)
+//	4: ticks until nothing is left of it (float)
+//	8: the cells, row by row (X across, Z down): the push along X and Z as two signed bytes
+//	   (their length is how far down), then the clock when it was made (16 bits)
+static const uint HAIR_TRODDEN_HEADER = 8;
+
+float2 HairTrodden(int bufferIndex, float2 position)
+{
+	ByteAddressBuffer field = bindless_buffers[descriptor_index(bufferIndex)];
+	const uint clock = field.Load(0);
+	const uint side = field.Load(4);
+	const float cells_per_metre = asfloat(field.Load(8));
+	const float hold = asfloat(field.Load(12));
+	const float recover = asfloat(field.Load(16));
+
+	const float2 at = position * cells_per_metre - 0.5;
+	const int2 corner = int2(floor(at));
+	const float2 t = at - floor(at);
+	float2 push = 0;
+	for (uint i = 0; i < 4; ++i)
+	{
+		const uint2 offset = uint2(i & 1, i >> 1);
+		const uint2 cell = uint2(corner + int2(offset)) & (side - 1);
+		const uint word = field.Load((HAIR_TRODDEN_HEADER + cell.y * side + cell.x) * 4);
+		if ((word & 0xFFFF) == 0)
+			continue;
+		const float age = float((clock - (word >> 16)) & 0xFFFF);
+		const float2 lay = float2(int2(word << 24, (word << 16) & 0xFF000000) >> 24) / 127.0;
+		const float2 weight = lerp(1 - t, t, float2(offset));
+		push += lay * weight.x * weight.y * (1 - smoothstep(hold, recover, age));
+	}
+	return push;
+}
 
 [numthreads(THREADCOUNT_SIMULATEHAIR, 1, 1)]
 void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
@@ -148,6 +188,53 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 	//draw_line(base, base + target, float4(0, 1, 0, 1));
 	//draw_line(base, base + binormal, float4(0, 0, 1, 1));
 
+	// Lay the strand down where the ground is trodden: along the push, just above the
+	//	ground's own slope, each strand a little differently so that they fan out.
+	half trodden = 0;
+	half3 trodden_normal = target;	// a strand is lit as facing the way it grows: lying down, as the ground does
+	[branch]
+	if (xHairTroddenBuffer >= 0 && !distance_culled)
+	{
+		// A wide card goes down when any part of it is trodden, or it would hide the trail beside it:
+		//	(the flattest part says how far, and all parts by their weight which way, so neither jumps)
+		float2 push = 0;
+		float most = 0;
+		for (int side = -1; side <= 1; ++side)
+		{
+			const float2 part = HairTrodden(xHairTroddenBuffer, base.xz + tangent.xz * frame.x * 0.6 * side);
+			const float down = length(part);
+			push += part * down;
+			most = max(most, down);
+		}
+		trodden = dot(push, push) > 1e-8 ? saturate(most) * xHairTrodden : 0;
+		if (trodden > 0.01)
+		{
+			half2 fan;
+			sincos((half)(rng.next_float() - 0.5) * 0.6, fan.x, fan.y);
+			const half2 along = normalize(push);
+			const half3 dir = half3(along.x * fan.y - along.y * fan.x, 0, along.x * fan.x + along.y * fan.y);
+			half3 ground = normalize(mul(xHairTransform.GetMatrixAdjoint(), cross(
+				mul(xHairBaseMeshUnormRemap.GetMatrix(), float4(pos1, 1)).xyz - mul(xHairBaseMeshUnormRemap.GetMatrix(), float4(pos0, 1)).xyz,
+				mul(xHairBaseMeshUnormRemap.GetMatrix(), float4(pos2, 1)).xyz - mul(xHairBaseMeshUnormRemap.GetMatrix(), float4(pos0, 1)).xyz
+			)));
+			ground *= dot(ground, target) < 0 ? -1 : 1;
+			trodden_normal = ground;
+			const half3 flat_dir = normalize(dir - ground * dot(dir, ground));
+			const half3 laid = normalize(flat_dir + ground * lerp(0.04, 0.3, (half)rng.next_float()));
+			target = normalize(lerp(target, laid, trodden));
+			// Turn its flat side up, so a trail seen from above is lying blades, not edges.
+			half3 across = cross(ground, flat_dir);
+			across *= dot(across, tangent) < 0 ? -1 : 1;
+			tangent = normalize(lerp(tangent, across, trodden));
+			binormal = normalize(cross(target, tangent));
+			tangent = cross(binormal, target);
+		}
+		else
+		{
+			trodden = 0;
+		}
+	}
+
 	half3 bend = 0;
 	if (xHairFlags & HAIR_FLAG_CAMERA_BEND)
 	{
@@ -156,7 +243,8 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 	}
 
 	// Bottom vertices:
-	half3x3 TBN = half3x3(tangent, normalize(target + bend), binormal);
+	const half3 billboard_normal = normalize(target + bend); // lit as the card faces, not as the strand grows
+	half3x3 TBN = half3x3(tangent, billboard_normal, binormal);
 	if (distance_culled)
 	{
 		// Strand is beyond the view distance, so it is never rendered: no
@@ -235,8 +323,8 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 				}
 
 				vertexBuffer_POS[v0] = float4(position, 0);
-				vertexBuffer_NOR[v0] = half4(target, 0);
-				vertexBuffer_UVS[v0] = uv.xyxy; // a second uv set could be used here
+				vertexBuffer_NOR[v0] = half4(normalize(lerp(billboard_normal, trodden_normal, trodden)), 0);
+				vertexBuffer_UVS[v0] = uv;
 				if (xHairFlags & HAIR_FLAG_RAYTRACED)
 				{
 					vertexBuffer_POS_RT[v0] = float4(position, 0);
@@ -287,14 +375,18 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 
 			tail_current = simulationBuffer[particleID].currentTail;
 			float3 tail_prev = simulationBuffer[particleID].prevTail;
-			half3 inertia = (tail_current - tail_prev) * (1 - dragForce);
+			// What lies on the ground lies still: no swing, no wind.
+			const half upright = 1 - trodden;
+			half3 inertia = (tail_current - tail_prev) * (1 - dragForce) * upright;
 			half3 stiffness = boneAxis * stiffnessForce;
-			half3 external = gravityPower * float3(0, -1, 0);
+			half3 external = gravityPower * float3(0, -1, 0) * upright;
 			half3 wind = sample_wind(tail_current, ((float)segmentID + 1) / (float)xHairSegmentCount);
-			external += wind;
+			external += wind * upright;
 
 			tail_next = tail_current + inertia + dt * (stiffness + external);
 			to_tail = normalize(tail_next - base);
+			// Feet press a strand down faster than its stiffness would take it there:
+			to_tail = normalize(lerp(to_tail, boneAxis, saturate(trodden * dt * 14)));
 			tail_next = base + to_tail * boneLength;
 		}
 
@@ -412,6 +504,7 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 		// Write out render buffers:
 		//	These must be persistent, not culled (raytracing, surfels...)
 		half3 normal_bend = normalize(normal + bend);
+		const half3 lit_normal = normalize(lerp(normal_bend, trodden_normal, trodden));
 		binormal = cross(normal_bend, tangent);
 		tangent = cross(binormal, normal_bend);
 		TBN = half3x3(tangent, normal_bend, binormal);
@@ -436,7 +529,7 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 			for (uint i = 0; i < cap_vertexcount; ++i)
 			{
 				vertexBuffer_POS[v0] = float4(pos, 0); // pos must be written always for wetmap
-				vertexBuffer_NOR[v0] = half4(normal, 0); // nor must be written always for wetmap
+				vertexBuffer_NOR[v0] = half4(lit_normal, 0); // nor must be written always for wetmap
 
 				if (xHairFlags & HAIR_FLAG_RAYTRACED)
 				{
@@ -496,8 +589,8 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 					}
 
 					vertexBuffer_POS[v0] = float4(position, 0);
-					vertexBuffer_NOR[v0] = half4(normal, 0);
-					vertexBuffer_UVS[v0] = uv.xyxy; // a second uv set could be used here
+					vertexBuffer_NOR[v0] = half4(lit_normal, 0);
+					vertexBuffer_UVS[v0] = uv;
 					if (xHairFlags & HAIR_FLAG_RAYTRACED)
 					{
 						vertexBuffer_POS_RT[v0] = float4(position, 0);

@@ -12,7 +12,7 @@ void main(VertexToPixel input, out uint coverage : SV_Coverage)
 	[branch]
 	if (material.textures[BASECOLORMAP].IsValid())
 	{
-		alpha = material.textures[BASECOLORMAP].Sample(sampler_linear_clamp, input.tex.xyxy).a;
+		alpha = material.textures[BASECOLORMAP].Sample(sampler_aniso_clamp, input.tex.xyxy).a;
 	}
 
 	coverage = AlphaToCoverage(alpha, material.GetAlphaTest(), input.GetDither(), input.pos);

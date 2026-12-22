@@ -13,6 +13,7 @@
 #include "wiTimer.h"
 
 #include <cstring>
+#include <numeric>
 
 using namespace wi::primitive;
 using namespace wi::graphics;
@@ -140,22 +141,24 @@ namespace wi
 			const size_t position_stride = GetFormatStride(position_format);
 			const Format ib_format = GetIndexBufferFormatRaw(gfx_vertexcount);
 			const uint32_t ib_stride = GetFormatStride(ib_format);
-			const uint64_t alignment =
-				device->GetMinOffsetAlignment(&bd) *
-				sizeof(IndirectDrawArgsIndexedInstanced) * // additional alignment
-				sizeof(PatchSimulationData) // additional alignment
-				;
+			// Every view must start on a multiple of the device's alignment and of its own
+			// structure stride. Their least common multiple is enough (1280 bytes for 256);
+			// their product (160 KB) wasted most of a megabyte on every hair system.
+			const uint64_t alignment = std::lcm(
+				std::lcm((uint64_t)device->GetMinOffsetAlignment(&bd), (uint64_t)sizeof(IndirectDrawArgsIndexedInstanced)),
+				(uint64_t)sizeof(PatchSimulationData)
+			);
 
 			simulation_view.size = sizeof(PatchSimulationData) * particleCount;
 			vb_pos[0].size = position_stride * gfx_vertexcount;
 			vb_pos[1].size = position_stride * gfx_vertexcount;
 			vb_nor.size = sizeof(MeshComponent::Vertex_NOR) * gfx_vertexcount;
-			vb_uvs.size = sizeof(MeshComponent::Vertex_UVS) * gfx_vertexcount;
+			vb_uvs.size = sizeof(MeshComponent::Vertex_TEX) * gfx_vertexcount;
 			wetmap.size = sizeof(uint16_t) * gfx_vertexcount;
 			ib_culled.size = ib_stride * gfx_indexcount;
 			prim_view.size = ib_stride * gfx_indexcount;
 			indirect_view.size = sizeof(IndirectDrawArgsIndexedInstanced);
-			vb_pos_raytracing.size = position_stride * gfx_vertexcount;
+			vb_pos_raytracing.size = raytraced ? position_stride * gfx_vertexcount : 0;
 
 			bd.size =
 				align(indirect_view.size, alignment) +
@@ -235,8 +238,8 @@ namespace wi
 
 			buffer_offset = align(buffer_offset, alignment);
 			vb_uvs.offset = buffer_offset;
-			vb_uvs.subresource_srv = device->CreateSubresource(&generalBuffer, SubresourceType::SRV, vb_uvs.offset, vb_uvs.size, &MeshComponent::Vertex_UVS::FORMAT);
-			vb_uvs.subresource_uav = device->CreateSubresource(&generalBuffer, SubresourceType::UAV, vb_uvs.offset, vb_uvs.size, &MeshComponent::Vertex_UVS::FORMAT);
+			vb_uvs.subresource_srv = device->CreateSubresource(&generalBuffer, SubresourceType::SRV, vb_uvs.offset, vb_uvs.size, &MeshComponent::Vertex_TEX::FORMAT);
+			vb_uvs.subresource_uav = device->CreateSubresource(&generalBuffer, SubresourceType::UAV, vb_uvs.offset, vb_uvs.size, &MeshComponent::Vertex_TEX::FORMAT);
 			vb_uvs.descriptor_srv = device->GetDescriptorIndex(&generalBuffer, SubresourceType::SRV, vb_uvs.subresource_srv);
 			vb_uvs.descriptor_uav = device->GetDescriptorIndex(&generalBuffer, SubresourceType::UAV, vb_uvs.subresource_uav);
 			buffer_offset += vb_uvs.size;
@@ -266,11 +269,14 @@ namespace wi
 			prim_view.descriptor_uav = device->GetDescriptorIndex(&generalBuffer, SubresourceType::UAV, prim_view.subresource_uav);
 			buffer_offset += prim_view.size;
 
-			buffer_offset = align(buffer_offset, alignment);
-			vb_pos_raytracing.offset = buffer_offset;
-			vb_pos_raytracing.subresource_uav = device->CreateSubresource(&generalBuffer, SubresourceType::UAV, vb_pos_raytracing.offset, vb_pos_raytracing.size, &position_format);
-			vb_pos_raytracing.descriptor_uav = device->GetDescriptorIndex(&generalBuffer, SubresourceType::UAV, vb_pos_raytracing.subresource_uav);
-			buffer_offset += vb_pos_raytracing.size;
+			if (raytraced)
+			{
+				buffer_offset = align(buffer_offset, alignment);
+				vb_pos_raytracing.offset = buffer_offset;
+				vb_pos_raytracing.subresource_uav = device->CreateSubresource(&generalBuffer, SubresourceType::UAV, vb_pos_raytracing.offset, vb_pos_raytracing.size, &position_format);
+				vb_pos_raytracing.descriptor_uav = device->GetDescriptorIndex(&generalBuffer, SubresourceType::UAV, vb_pos_raytracing.subresource_uav);
+				buffer_offset += vb_pos_raytracing.size;
+			}
 
 		}
 
@@ -315,7 +321,7 @@ namespace wi
 	{
 		GraphicsDevice* device = wi::graphics::GetDevice();
 
-		if (device->CheckCapability(GraphicsDeviceCapability::RAYTRACING) && prim_view.IsValid())
+		if (raytraced && device->CheckCapability(GraphicsDeviceCapability::RAYTRACING) && prim_view.IsValid())
 		{
 			RaytracingAccelerationStructureDesc desc;
 			desc.type = RaytracingAccelerationStructureDesc::Type::BOTTOMLEVEL;
@@ -508,6 +514,8 @@ namespace wi
 				}
 			}
 			hcb.xHairUniformity = hair.uniformity;
+			hcb.xHairTrodden = wi::math::Clamp(hair.trodden, 0, 1);
+			hcb.xHairTroddenBuffer = hcb.xHairTrodden > 0 ? hair.trodden_descriptor : -1;
 
 			// Only upload the constant buffer when its contents changed since
 			// the last frame. For static grass this is almost never, which
@@ -562,7 +570,8 @@ namespace wi
 			device->BindUAV(&hair.generalBuffer, 2, cmd, hair.vb_uvs.subresource_uav);
 			device->BindUAV(&hair.generalBuffer, 3, cmd, hair.ib_culled.subresource_uav);
 			device->BindUAV(&hair.generalBuffer, 4, cmd, hair.indirect_view.subresource_uav);
-			device->BindUAV(&hair.generalBuffer, 5, cmd, hair.vb_pos_raytracing.subresource_uav);
+			// Without its own positions for raytracing the slot is bound but never written (HAIR_FLAG_RAYTRACED):
+			device->BindUAV(&hair.generalBuffer, 5, cmd, hair.vb_pos_raytracing.IsValid() ? hair.vb_pos_raytracing.subresource_uav : hair.vb_pos[0].subresource_uav);
 			device->BindUAV(&hair.generalBuffer, 6, cmd, hair.vb_nor.subresource_uav);
 			device->BindUAV(&hair.generalBuffer, 7, cmd, hair.prim_view.subresource_uav);
 
