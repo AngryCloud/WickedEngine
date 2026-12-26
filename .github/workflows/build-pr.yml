@@ -34,8 +34,8 @@ jobs:
     - name: Install Ccache
       run: |
         curl -sOSL https://github.com/ccache/ccache/releases/download/v$Env:CCACHE_VERSION/ccache-$Env:CCACHE_VERSION-windows-x86_64.zip
-        unzip -qj ccache-$Env:CCACHE_VERSION-windows-x86_64.zip ccache-$Env:CCACHE_VERSION-windows-x86_64/ccache.exe
-        mv ccache.exe cl.exe
+        Expand-Archive -LiteralPath "ccache-$env:CCACHE_VERSION-windows-x86_64.zip" -DestinationPath ".\ccache" -Force
+        Move-Item ".\ccache\ccache-$env:CCACHE_VERSION-windows-x86_64\ccache.exe" ".\cl.exe" -Force
         mv .github/workflows/Directory.Build.props.ghbuild Directory.Build.props
 
     - name: Initial compile
@@ -141,10 +141,12 @@ jobs:
       matrix:
         include:
         - name: cmake
+          upgrade_clang: false
           cmake_extra_opts: ""
           cmake_build_opts: --config Release
           editor_path: build\Editor\Release\Editor.exe
         - name: cmake clang
+          upgrade_clang: true
           cmake_extra_opts: >
             -GNinja
             -DCMAKE_BUILD_TYPE=Release
@@ -156,6 +158,10 @@ jobs:
     name: windows (${{ matrix.name }})
     steps:
     - uses: actions/checkout@v4
+
+    - name: Upgrade Clang
+      if: matrix.upgrade_clang
+      run: choco upgrade llvm --no-progress -y
 
     - name: Compile with embedded shaders
       shell: cmd
@@ -246,8 +252,8 @@ jobs:
           startup.lua
           Editor_Linux
 
-  macos-ios:
-    runs-on: macos-latest
+  macos:
+    runs-on: macos-15
     steps:
     - uses: actions/checkout@v4
 
@@ -262,14 +268,10 @@ jobs:
         "${BUILD_PATH}/offlineshadercompiler" metal rebuild shaderdump
         cd ..
 
-    - name: Build Editor (Mac OS)
+    - name: Build Editor
       run: |
         xcodebuild clean build -project Editor/Editor.xcodeproj -scheme Editor -configuration Release
 
-    - name: Build Editor (iOS)
-      run: |
-        xcodebuild build -project Editor/Editor.xcodeproj -scheme Editor_iOS -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
-        
     - name: Move files
       run: |
         BUILD_PATH="$(xcodebuild -project Editor/Editor.xcodeproj -scheme Editor -configuration Release -showBuildSettings | grep -m 1 "BUILT_PRODUCTS_DIR" | awk -F' = ' '{print $2}')"
@@ -279,10 +281,7 @@ jobs:
         mv Editor/languages ./
         mv Editor/fonts ./
 
-        BUILD_PATH="$(xcodebuild -project Editor/Editor.xcodeproj -scheme Editor_iOS -configuration Release -sdk iphoneos -showBuildSettings | grep -m 1 "BUILT_PRODUCTS_DIR" | awk -F' = ' '{print $2}')"
-        mv "${BUILD_PATH}/Editor_iOS.app" ./Editor_iOS.app
-
-    - name: Package Editor (Mac OS)
+    - name: Package Editor
       uses: actions/upload-artifact@v4
       with:
         name: Editor (Mac OS)
@@ -293,7 +292,32 @@ jobs:
           startup.lua
           Editor_MacOS
 
-    - name: Package Editor (iOS)
+  ios:
+    runs-on: macos-15
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Compile Offlineshadercompiler
+      run: |
+        xcodebuild clean build -project WickedEngine/offlineshadercompiler.xcodeproj -scheme offlineshadercompiler -configuration Release
+
+    - name: Generate shader dump
+      run: |
+        BUILD_PATH="$(xcodebuild -project WickedEngine/offlineshadercompiler.xcodeproj -scheme offlineshadercompiler -configuration Release -showBuildSettings | grep -m 1 "BUILT_PRODUCTS_DIR" | awk -F' = ' '{print $2}')"
+        cd WickedEngine
+        "${BUILD_PATH}/offlineshadercompiler" metal rebuild shaderdump
+        cd ..
+
+    - name: Build Editor_iOS
+      run: |
+        xcodebuild clean build -project Editor/Editor.xcodeproj -scheme Editor_iOS -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+
+    - name: Move files
+      run: |
+        BUILD_PATH="$(xcodebuild -project Editor/Editor.xcodeproj -scheme Editor_iOS -configuration Release -sdk iphoneos -showBuildSettings | grep -m 1 "BUILT_PRODUCTS_DIR" | awk -F' = ' '{print $2}')"
+        mv "${BUILD_PATH}/Editor_iOS.app" ./Editor_iOS.app
+
+    - name: Package Editor
       uses: actions/upload-artifact@v4
       with:
         name: Editor (iOS)

@@ -17,6 +17,24 @@ endif()
 
 project(WickedEngine)
 
+get_property(IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(IS_MULTI_CONFIG)
+    if(RelWithDebInfo IN_LIST CMAKE_CONFIGURATION_TYPES)
+        # VS/Xcode default to the first listed config, Ninja Multi-Config uses CMAKE_DEFAULT_BUILD_TYPE
+        list(REMOVE_ITEM CMAKE_CONFIGURATION_TYPES RelWithDebInfo)
+        list(PREPEND CMAKE_CONFIGURATION_TYPES RelWithDebInfo)
+        if(CMAKE_GENERATOR STREQUAL "Ninja Multi-Config")
+            set(CMAKE_DEFAULT_BUILD_TYPE RelWithDebInfo CACHE STRING "Default config for Ninja Multi-Config")
+        endif()
+    endif()
+else()
+    if(NOT CMAKE_BUILD_TYPE)
+        message(STATUS "No build type specified, defaulting to RelWithDebInfo")
+        set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+    endif()
+    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release RelWithDebInfo)
+endif()
+
 include(CheckIPOSupported)
 
 set(WICKED_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR})
@@ -126,8 +144,14 @@ elseif (APPLE)
     set(PLATFORM "APPLE")
     add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=1)
 elseif (UNIX)
-    set(PLATFORM "SDL2")
-    add_compile_definitions(SDL2=1)
+    option(WICKED_USE_SDL3 "Use SDL3 instead of SDL2 as the UNIX platform layer" OFF)
+    if (WICKED_USE_SDL3)
+        set(PLATFORM "SDL3")
+        add_compile_definitions(SDL3=1)
+    else()
+        set(PLATFORM "SDL2")
+        add_compile_definitions(SDL2=1)
+    endif()
     add_compile_definitions(_GLIBCXX_USE_CXX11_ABI=1)
 endif()
 
@@ -214,11 +238,17 @@ if (WICKED_TESTS)
     if(APPLE)
         message(STATUS "WICKED_TESTS are skipped on macOS in the CMake path; the native Apple CMake lane is currently DMO client-focused.")
     else()
+        enable_testing()
         add_subdirectory(Samples/Tests)
     endif()
 endif()
 
-if (WICKED_IMGUI_EXAMPLE)
+# Example_ImGui(_Docking) still targets SDL2 directly (find_package(SDL2 REQUIRED) in its
+# own CMakeLists, SDL2-only main file, and the vendored ImGui 1.89.2 predates SDL3's stable
+# release so there is no imgui_impl_sdl3 backend to build against) and hasn't been ported to
+# SDL3, unlike Editor and Tests. Skip it under WICKED_USE_SDL3 rather than failing the build;
+# porting it is left as follow-up work.
+if (WICKED_IMGUI_EXAMPLE AND NOT WICKED_USE_SDL3)
     if(APPLE)
         message(STATUS "WICKED_IMGUI_EXAMPLE is skipped on macOS in the CMake path; upstream only maintains the Apple lane through Xcode projects.")
     else()

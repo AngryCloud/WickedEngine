@@ -5,6 +5,7 @@
 //	Note: when using -enable-16bit-types compile flag, half will be always FP16
 #if 1
 #ifndef DISABLE_HALF_PRECISION
+#ifndef __metal__ // fp16 forced on metal via compiler args
 #ifndef __XBOX_SCARLETT // fp16 forced on xbox via compiler args
 #ifndef __PSSL__ // min types are already redefined on PS5
 #define half min16float
@@ -16,6 +17,7 @@
 #define half4x4 min16float4x4
 #endif // __PSSL__
 #endif // __XBOX_SCARLETT
+#endif // __metal__
 #endif // DISABLE_HALF_PRECISION
 #endif
 
@@ -322,7 +324,9 @@ float3x3 adjoint(in float4x4 m)
 		"SRV(t0, space = 207, offset = 0, numDescriptors = unbounded, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)," \
 		"SRV(t0, space = 208, offset = 0, numDescriptors = unbounded, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)," \
 		"SRV(t0, space = 209, offset = 0, numDescriptors = unbounded, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)," \
-		"SRV(t0, space = 210, offset = 0, numDescriptors = unbounded, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)" \
+		"SRV(t0, space = 210, offset = 0, numDescriptors = unbounded, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)," \
+		"SRV(t0, space = 211, offset = 0, numDescriptors = unbounded, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)," \
+		"SRV(t0, space = 212, offset = 0, numDescriptors = unbounded, flags = DESCRIPTORS_VOLATILE | DATA_VOLATILE)" \
 	"), " \
 	"StaticSampler(s100, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, addressW = TEXTURE_ADDRESS_CLAMP, filter = FILTER_MIN_MAG_MIP_LINEAR)," \
 	"StaticSampler(s101, addressU = TEXTURE_ADDRESS_WRAP, addressV = TEXTURE_ADDRESS_WRAP, addressW = TEXTURE_ADDRESS_WRAP, filter = FILTER_MIN_MAG_MIP_LINEAR)," \
@@ -457,6 +461,7 @@ static const BindlessResource<RaytracingAccelerationStructure> bindless_accelera
 
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_BUFFER)]] RWByteAddressBuffer bindless_rwbuffers[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_TEXEL_BUFFER)]] RWBuffer<uint> bindless_rwbuffers_uint[];
+[[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_TEXEL_BUFFER)]] [[vk::image_format("r32ui")]] RWBuffer<uint> bindless_rwbuffers_uint_atomic[]; // image atomics need an explicit format
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_TEXEL_BUFFER)]] RWBuffer<uint2> bindless_rwbuffers_uint2[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_TEXEL_BUFFER)]] RWBuffer<uint3> bindless_rwbuffers_uint3[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_TEXEL_BUFFER)]] RWBuffer<uint4> bindless_rwbuffers_uint4[];
@@ -468,6 +473,7 @@ static const BindlessResource<RaytracingAccelerationStructure> bindless_accelera
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_IMAGE)]] RWTexture2DArray<float4> bindless_rwtextures2DArray[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_IMAGE)]] RWTexture3D<float4> bindless_rwtextures3D[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_IMAGE)]] RWTexture2D<uint> bindless_rwtextures_uint[];
+[[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_IMAGE)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> bindless_rwtextures_uint_atomic[]; // image atomics need an explicit format
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_IMAGE)]] RWTexture2D<uint2> bindless_rwtextures_uint2[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_IMAGE)]] RWTexture2D<uint3> bindless_rwtextures_uint3[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_IMAGE)]] RWTexture2D<uint4> bindless_rwtextures_uint4[];
@@ -528,6 +534,11 @@ RWTexture2D<uint4> bindless_rwtextures_uint4[] : register(space115);
 
 #endif // __spirv__
 
+#ifndef __spirv__
+#define bindless_rwbuffers_uint_atomic bindless_rwbuffers_uint
+#define bindless_rwtextures_uint_atomic bindless_rwtextures_uint
+#endif // __spirv__
+
 #include "ShaderInterop_Renderer.h"
 #include "ShaderInterop_GaussianSplat.h"
 
@@ -543,6 +554,8 @@ static const BindlessResource<StructuredBuffer<uint2> > bindless_structured_uint
 static const BindlessResource<StructuredBuffer<ShaderTerrainChunk> > bindless_structured_terrain_chunks;
 static const BindlessResource<StructuredBuffer<DDGIProbe> > bindless_structured_ddgi_probes;
 static const BindlessResource<StructuredBuffer<GaussianSplat> > bindless_structured_gaussian_splats;
+static const BindlessResource<StructuredBuffer<Surfel> > bindless_structured_surfel;
+static const BindlessResource<StructuredBuffer<SurfelGridCell> > bindless_structured_surfelgridcell;
 #elif defined(__spirv__)
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_BUFFER)]] StructuredBuffer<ShaderMeshInstance> bindless_structured_meshinstance[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_BUFFER)]] StructuredBuffer<ShaderGeometry> bindless_structured_geometry[];
@@ -555,6 +568,8 @@ static const BindlessResource<StructuredBuffer<GaussianSplat> > bindless_structu
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_BUFFER)]] StructuredBuffer<ShaderTerrainChunk> bindless_structured_terrain_chunks[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_BUFFER)]] StructuredBuffer<DDGIProbe> bindless_structured_ddgi_probes[];
 [[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_BUFFER)]] StructuredBuffer<GaussianSplat> bindless_structured_gaussian_splats[];
+[[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_BUFFER)]] StructuredBuffer<Surfel> bindless_structured_surfel[];
+[[vk::binding(0, DESCRIPTOR_SET_BINDLESS_STORAGE_BUFFER)]] StructuredBuffer<SurfelGridCell> bindless_structured_surfelgridcell[];
 #else
 StructuredBuffer<ShaderMeshInstance> bindless_structured_meshinstance[] : register(space200);
 StructuredBuffer<ShaderGeometry> bindless_structured_geometry[] : register(space201);
@@ -567,6 +582,8 @@ StructuredBuffer<uint2> bindless_structured_uint2[] : register(space207);
 StructuredBuffer<ShaderTerrainChunk> bindless_structured_terrain_chunks[] : register(space208);
 StructuredBuffer<DDGIProbe> bindless_structured_ddgi_probes[] : register(space209);
 StructuredBuffer<GaussianSplat> bindless_structured_gaussian_splats[] : register(space210);
+StructuredBuffer<Surfel> bindless_structured_surfel[] : register(space211);
+StructuredBuffer<SurfelGridCell> bindless_structured_surfelgridcell[] : register(space212);
 #endif // defined(__PSSL__) || (defined(__hlsl_dx_compiler) && !defined(__spirv__) && __SHADER_TARGET_MAJOR >= 6 && __SHADER_TARGET_MINOR >= 6)
 
 // Note: these are macros, the SPIRV compilation is a LOT slower and uses a LOT more memory when functions return large structs, issue: https://github.com/microsoft/DirectXShaderCompiler/issues/7493
@@ -577,7 +594,7 @@ StructuredBuffer<GaussianSplat> bindless_structured_gaussian_splats[] : register
 #define GetCameraIndexed(camera_index) (g_xCamera.cameras[camera_index])
 #define load_instance(instanceIndex) (bindless_structured_meshinstance[descriptor_index(GetScene().instancebuffer)][instanceIndex])
 #define load_geometry(geometryIndex) (bindless_structured_geometry[descriptor_index(GetScene().geometrybuffer)][geometryIndex])
-#define load_meshlet(meshletIndex) (bindless_structured_meshlet[descriptor_index(GetScene().meshletbuffer)][meshletIndex])
+#define load_meshlet(meshletIndex) (bindless_structured_meshlet[descriptor_index(GetFrame().meshletbuffer)][meshletIndex])
 #define load_material(materialIndex) (bindless_structured_material[descriptor_index(GetScene().materialbuffer)][materialIndex])
 #define load_entity(entityIndex) (GetFrame().entityArray[entityIndex])
 #define load_entitymatrix(matrixIndex) (GetFrame().matrixArray[matrixIndex])
@@ -601,7 +618,7 @@ inline void write_mipmap_feedback(uint materialIndex, float4 uvsets_dx, float4 u
 		const uint wave_mask = WaveActiveBitOr(mask);
 		if(WaveIsFirstLane())
 		{
-			InterlockedOr(bindless_rwbuffers_uint[descriptor_index(GetScene().texturestreamingbuffer)][materialIndex], wave_mask);
+			InterlockedOr(bindless_rwbuffers_uint_atomic[descriptor_index(GetScene().texturestreamingbuffer)][materialIndex], wave_mask);
 		}
 	}
 }
@@ -611,7 +628,7 @@ inline void write_mipmap_feedback(uint materialIndex, uint resolution0, uint res
 	if(WaveIsFirstLane() && GetScene().texturestreamingbuffer >= 0)
 	{
 		const uint mask = resolution0 | (resolution1 << 16u);
-		InterlockedOr(bindless_rwbuffers_uint[descriptor_index(GetScene().texturestreamingbuffer)][materialIndex], mask);
+		InterlockedOr(bindless_rwbuffers_uint_atomic[descriptor_index(GetScene().texturestreamingbuffer)][materialIndex], mask);
 	}
 }
 
@@ -669,7 +686,6 @@ struct PrimitiveID
 	uint primitiveIndex;
 	uint instanceIndex;
 	uint subsetIndex;
-	bool maybe_clustered;
 
 	uint materialIndex; // only available when unpacking from meshlet data, in this case the PRIMITIVEID_FROM_MESHLET_OPTIMIZED define can be used
 	uint shaderType; // only available when unpacking from meshlet data, in this case the PRIMITIVEID_FROM_MESHLET_OPTIMIZED define can be used
@@ -679,18 +695,15 @@ struct PrimitiveID
 		primitiveIndex = 0;
 		instanceIndex = 0;
 		subsetIndex = 0;
-		maybe_clustered = false;
 		materialIndex = 0;
 		shaderType = 0;
 	}
 
 	// These packing methods require meshlet data, and pack into 32 bits:
-	inline uint pack()
+	inline uint pack(in ShaderMeshInstance inst, in ShaderGeometry geometry) // overload with directly specified structs (sometimes they are loaded directly which is more optimal)
 	{
 		// 25 bit meshletIndex
 		// 7  bit meshletPrimitiveIndex
-		ShaderMeshInstance inst = load_instance(instanceIndex);
-		ShaderGeometry geometry = load_geometry(inst.geometryOffset + subsetIndex);
 		uint meshletIndex = inst.meshletOffset + geometry.meshletOffset + primitiveIndex / MESHLET_TRIANGLE_COUNT;
 		meshletIndex += 1; // indicate that it is valid
 		meshletIndex &= ~0u >> 7u; // mask 25 active bits
@@ -698,6 +711,12 @@ struct PrimitiveID
 		meshletPrimitiveIndex &= 0x7F; // mask 7 active bits
 		meshletPrimitiveIndex <<= 25u;
 		return meshletPrimitiveIndex | meshletIndex;
+	}
+	inline uint pack() // overload with indirectly loaded structs
+	{
+		ShaderMeshInstance inst = load_instance(instanceIndex);
+		ShaderGeometry geometry = load_geometry(inst.geometryOffset + subsetIndex);
+		return pack(inst, geometry);
 	}
 	inline void unpack(uint value)
 	{
@@ -711,7 +730,6 @@ struct PrimitiveID
 		subsetIndex = meshlet.geometryIndex - inst.geometryOffset;
 		materialIndex = meshlet.materialIndex_shaderType & 0xFFFFFF;
 		shaderType = meshlet.materialIndex_shaderType >> 24u;
-		maybe_clustered = true;
 	}
 
 	// These packing methods don't need meshlets, but they are packed into 64 bits:
@@ -729,26 +747,18 @@ struct PrimitiveID
 		subsetIndex = (value.y >> 24u) & 0xFF;
 		materialIndex = 0;
 		shaderType = 0;
-		maybe_clustered = false;
 	}
 
 	inline uint3 tri()
 	{
 		ShaderMeshInstance inst = load_instance(instanceIndex);
 		ShaderGeometry geometry = load_geometry(inst.geometryOffset + subsetIndex);
-		[branch]
-		if (maybe_clustered && geometry.vb_clu >= 0 && geometry.tessellation_factor == 0)
-		{
-			const uint clusterID = primitiveIndex >> 7u;
-			const uint triangleID = primitiveIndex & 0x7F;
-			ShaderCluster cluster = bindless_structured_cluster[NonUniformResourceIndex(descriptor_index(geometry.vb_clu))][clusterID];
-			const uint i0 = cluster.vertices[cluster.triangles[triangleID].i0()];
-			const uint i1 = cluster.vertices[cluster.triangles[triangleID].i1()];
-			const uint i2 = cluster.vertices[cluster.triangles[triangleID].i2()];
-			return uint3(i0, i1, i2);
-		}
 		const uint startIndex = primitiveIndex * 3 + geometry.indexOffset;
+#ifdef PRIMITIVEID_UNIFORM
+		Buffer<uint> indexBuffer = bindless_buffers_uint[descriptor_index(geometry.ib)];
+#else
 		Buffer<uint> indexBuffer = bindless_buffers_uint[NonUniformResourceIndex(descriptor_index(geometry.ib))];
+#endif // PRIMITIVEID_UNIFORM
 		const uint i0 = indexBuffer[startIndex + 0];
 		const uint i1 = indexBuffer[startIndex + 1];
 		const uint i2 = indexBuffer[startIndex + 2];
@@ -765,7 +775,6 @@ struct PrimitiveID
 #define texture_skyluminancelut bindless_textures_half4[descriptor_index(GetFrame().texture_skyluminancelut_index)]
 #define texture_cameravolumelut bindless_textures3D_half4[descriptor_index(GetFrame().texture_cameravolumelut_index)]
 #define texture_wind bindless_textures3D[descriptor_index(GetFrame().texture_wind_index)]
-#define texture_wind_prev bindless_textures3D[descriptor_index(GetFrame().texture_wind_prev_index)]
 #define scene_acceleration_structure bindless_accelerationstructures[descriptor_index(GetScene().TLAS)]
 
 #define texture_depth bindless_textures_float[descriptor_index(GetCamera().texture_depth_index)]
@@ -1004,7 +1013,7 @@ float acosFastPositive(float x)
 }
 
 inline half3 GetSunColor() { return unpack_half3(GetWeather().sun_color); } // sun color with intensity applied
-inline half3 GetSunDirection() { return normalize(unpack_half3(GetWeather().sun_direction)); }
+inline half3 GetSunDirection() { return unpack_half3(GetWeather().sun_direction); }
 inline half3 GetHorizonColor() { return unpack_half3(GetWeather().horizon); }
 inline half3 GetZenithColor() { return unpack_half3(GetWeather().zenith); }
 inline half3 GetAmbientColor() { return unpack_half3(GetWeather().ambient); }
@@ -1012,7 +1021,7 @@ inline uint2 GetInternalResolution() { return GetCamera().internal_resolution; }
 inline float GetDeltaTime() { return GetFrame().delta_time; }
 inline float GetTime() { return GetFrame().time; }
 inline float GetTimePrev() { return GetFrame().time_previous; }
-inline float GetFrameCount() { return GetFrame().frame_count; }
+inline uint GetFrameCount() { return GetFrame().frame_count; }
 inline min16uint2 GetTemporalAASampleRotation() { return uint2(GetFrame().temporalaa_samplerotation & 0xFF, (GetFrame().temporalaa_samplerotation >> 8u) & 0xFF); }
 inline half GetCapsuleShadowFade() { return f16tof32(GetFrame().capsuleshadow_fade_angle); }
 inline half GetCapsuleShadowAngle() { return f16tof32(GetFrame().capsuleshadow_fade_angle >> 16u); }
@@ -2244,7 +2253,7 @@ float3 sample_wind_prev(float3 position, float weight)
 	[branch]
 	if (weight > 0)
 	{
-		return texture_wind_prev.SampleLevel(sampler_linear_mirror, position, 0).r * GetWeather().wind.direction * weight;
+		return texture_wind.SampleLevel(sampler_linear_mirror, position, 0).g * GetWeather().wind.direction * weight;
 	}
 	else
 	{
@@ -2326,7 +2335,7 @@ enum class ColorSpace
 {
 	SRGB,			// SDR color space (8 or 10 bits per channel)
 	HDR10_ST2084,	// HDR10 color space (10 bits per channel)
-	HDR_LINEAR,		// HDR color space (16 bits per channel)
+	HDR_LINEAR,		// Linear HDR (16 bits per channel)
 };
 
 

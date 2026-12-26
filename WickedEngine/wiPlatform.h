@@ -16,6 +16,7 @@
 #define PLATFORM_XBOX
 #else
 #define PLATFORM_WINDOWS_DESKTOP
+#include <vector>
 #endif // WINAPI_FAMILY_GAMES
 #define wiLoadLibrary(name) LoadLibraryA(name)
 #define wiFreeLibrary(handle) FreeLibrary(handle)
@@ -40,6 +41,10 @@
 #include <SDL2/SDL.h>
 #include <SDL_vulkan.h>
 #include "sdl2.h"
+#elif defined(SDL3)
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include "sdl3.h"
 #endif
 
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
@@ -55,7 +60,7 @@ namespace wi::platform
 #ifdef _WIN32
 	using window_type = HWND;
 	using error_type = HRESULT;
-#elif defined(SDL2)
+#elif defined(SDL2) || defined(SDL3)
 	using window_type = SDL_Window*;
 	using error_type = int;
 #elif defined(__APPLE__)
@@ -74,11 +79,57 @@ namespace wi::platform
 		SDL_Event quit_event;
 		quit_event.type = SDL_QUIT;
 		SDL_PushEvent(&quit_event);
+#elif defined(SDL3)
+		SDL_Event quit_event;
+		quit_event.type = SDL_EVENT_QUIT;
+		SDL_PushEvent(&quit_event);
 #elif defined(__APPLE__)
 		std::exit(0);
 #endif
 		
 	}
+
+#if defined(PLATFORM_WINDOWS_DESKTOP)
+	// Windows reports desktop SDR white in thousandths of an 80-nit scRGB unit.
+	inline float GetSDRWhiteNits(HMONITOR monitor)
+	{
+		constexpr float unit_nits = 80.0f;
+		MONITORINFOEXW info = {};
+		info.cbSize = sizeof(info);
+		if (!GetMonitorInfoW(monitor, &info))
+			return unit_nits;
+
+		UINT32 path_count = 0, mode_count = 0;
+		if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS)
+			return unit_nits;
+
+		std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+		std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+		if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr) != ERROR_SUCCESS)
+			return unit_nits;
+
+		for (UINT32 i = 0; i < path_count; ++i)
+		{
+			const auto& path = paths[i];
+			DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {};
+			source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+			source.header.size = sizeof(source);
+			source.header.adapterId = path.sourceInfo.adapterId;
+			source.header.id = path.sourceInfo.id;
+			if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || lstrcmpiW(source.viewGdiDeviceName, info.szDevice) != 0)
+				continue;
+
+			DISPLAYCONFIG_SDR_WHITE_LEVEL white = {};
+			white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+			white.header.size = sizeof(white);
+			white.header.adapterId = path.targetInfo.adapterId;
+			white.header.id = path.targetInfo.id;
+			if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel > 0)
+				return unit_nits * float(white.SDRWhiteLevel) / 1000.0f;
+		}
+		return unit_nits;
+	}
+#endif
 
 	struct WindowProperties
 	{
@@ -110,7 +161,11 @@ namespace wi::platform
 #ifdef PLATFORM_LINUX
 		int window_width, window_height;
 		SDL_GetWindowSize(window, &window_width, &window_height);
+#ifdef SDL2
 		SDL_Vulkan_GetDrawableSize(window, &dest->width, &dest->height);
+#elif defined(SDL3)
+		SDL_GetWindowSizeInPixels(window, &dest->width, &dest->height);
+#endif
 		dest->dpi = ((float)dest->width / (float)window_width) * 96.f;
 #endif // PLATFORM_LINUX
 		
@@ -158,7 +213,11 @@ namespace wi::platform
 		}
 
 #elif defined(PLATFORM_LINUX)
+#ifdef SDL2
 		SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+#elif defined(SDL3)
+		SDL_SetWindowFullscreen(window, fullscreen);
+#endif
 #elif defined(__APPLE__)
 		wi::apple::SetWindowFullScreen(window, fullscreen);
 #endif // PLATFORM_WINDOWS_DESKTOP
@@ -169,6 +228,7 @@ namespace wi::platform
 #if defined(PLATFORM_WINDOWS_DESKTOP)
 		return (GetWindowLong(window, GWL_STYLE) & WS_OVERLAPPEDWINDOW) == 0;
 #elif defined(PLATFORM_LINUX)
+#ifdef SDL2
 		auto flags = SDL_GetWindowFlags(window);
 		if (flags & SDL_WINDOW_FULLSCREEN_DESKTOP)
 			return true;
@@ -176,6 +236,9 @@ namespace wi::platform
 			return true;
 		else
 			return false;
+#elif defined(SDL3)
+		return (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+#endif
 #elif defined(__APPLE__)
 		return wi::apple::IsWindowFullScreen(window);
 #else

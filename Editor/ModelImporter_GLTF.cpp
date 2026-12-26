@@ -204,6 +204,41 @@ void LoadNode(int nodeIndex, Entity parent, LoaderState& state)
 	Scene& scene = *state.scene;
 	Entity entity = INVALID_ENTITY;
 
+	// https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Vendor/EXT_mesh_gpu_instancing/README.md
+	auto ext_gpu_instancing = node.extensions.find("EXT_mesh_gpu_instancing");
+	int instancing_translation_acc = -1;
+	int instancing_rotation_acc = -1;
+	int instancing_scale_acc = -1;
+	size_t instancing_count = 0;
+	if (ext_gpu_instancing != node.extensions.end() && ext_gpu_instancing->second.Has("attributes"))
+	{
+		const auto& attributes = ext_gpu_instancing->second.Get("attributes");
+		if (attributes.IsObject())
+		{
+			if (attributes.Has("TRANSLATION"))
+			{
+				instancing_translation_acc = attributes.Get("TRANSLATION").GetNumberAsInt();
+			}
+			if (attributes.Has("ROTATION"))
+			{
+				instancing_rotation_acc = attributes.Get("ROTATION").GetNumberAsInt();
+			}
+			if (attributes.Has("SCALE"))
+			{
+				instancing_scale_acc = attributes.Get("SCALE").GetNumberAsInt();
+			}
+			for (const auto& key : attributes.Keys())
+			{
+				int acc_idx = attributes.Get(key).GetNumberAsInt();
+				if (acc_idx >= 0 && acc_idx < (int)state.gltfModel.accessors.size())
+				{
+					instancing_count = state.gltfModel.accessors[acc_idx].count;
+					break;
+				}
+			}
+		}
+	}
+
 	if(node.mesh >= 0)
 	{
 		assert(node.mesh < (int)scene.meshes.GetCount());
@@ -232,7 +267,7 @@ void LoadNode(int nodeIndex, Entity parent, LoaderState& state)
 			object.meshID = meshEntity;
 			scene.Component_Attach(objectEntity, entity, true);
 		}
-		else
+		else if (instancing_count == 0)
 		{
 			// This node is a mesh instance:
 			entity = scene.Entity_CreateObject(node.name);
@@ -270,6 +305,18 @@ void LoadNode(int nodeIndex, Entity parent, LoaderState& state)
 	state.entityMap[nodeIndex] = entity;
 
 	TransformComponent& transform = *scene.transforms.GetComponent(entity);
+	if (node.mesh >= 0 && node.skin >= 0)
+	{
+		// glTF 2.0 specification, Skins: "Only the joint transforms are applied to
+		// the skinned mesh; the transform of the skinned mesh node MUST be ignored."
+		// Every mesh node of a skin resolves to the same armature entity above, so
+		// applying this node's transform would write it onto the armature shared
+		// by every mesh of that skin.
+		node.scale.clear();
+		node.rotation.clear();
+		node.translation.clear();
+		node.matrix.clear();
+	}
 	if (!node.scale.empty())
 	{
 		// Note: limiting min scale because scale <= 0.0001 will break matrix decompose and mess up the model (float precision issue?)
@@ -319,6 +366,119 @@ void LoadNode(int nodeIndex, Entity parent, LoaderState& state)
 	if (parent != INVALID_ENTITY)
 	{
 		scene.Component_Attach(entity, parent, true);
+	}
+
+	if (node.mesh >= 0 && node.skin < 0 && instancing_count > 0)
+	{
+		Entity meshEntity = scene.meshes.GetEntity(node.mesh);
+
+		const uint8_t* translation_data = nullptr;
+		size_t translation_stride = 0;
+		size_t translation_count = 0;
+		if (instancing_translation_acc >= 0 && instancing_translation_acc < (int)state.gltfModel.accessors.size())
+		{
+			const tinygltf::Accessor& accessor = state.gltfModel.accessors[instancing_translation_acc];
+			if (accessor.bufferView >= 0 && accessor.type == TINYGLTF_TYPE_VEC3 && accessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT)
+			{
+				const tinygltf::BufferView& bufferView = state.gltfModel.bufferViews[accessor.bufferView];
+				const tinygltf::Buffer& buffer = state.gltfModel.buffers[bufferView.buffer];
+				translation_stride = (size_t)accessor.ByteStride(bufferView);
+				translation_count = accessor.count;
+				translation_data = buffer.data.data() + accessor.byteOffset + bufferView.byteOffset;
+			}
+		}
+
+		const uint8_t* rotation_data = nullptr;
+		size_t rotation_stride = 0;
+		size_t rotation_count = 0;
+		int rotation_component_type = 0;
+		if (instancing_rotation_acc >= 0 && instancing_rotation_acc < (int)state.gltfModel.accessors.size())
+		{
+			const tinygltf::Accessor& accessor = state.gltfModel.accessors[instancing_rotation_acc];
+			if (accessor.bufferView >= 0 && accessor.type == TINYGLTF_TYPE_VEC4)
+			{
+				const tinygltf::BufferView& bufferView = state.gltfModel.bufferViews[accessor.bufferView];
+				const tinygltf::Buffer& buffer = state.gltfModel.buffers[bufferView.buffer];
+				rotation_stride = (size_t)accessor.ByteStride(bufferView);
+				rotation_count = accessor.count;
+				rotation_component_type = accessor.componentType;
+				rotation_data = buffer.data.data() + accessor.byteOffset + bufferView.byteOffset;
+			}
+		}
+
+		const uint8_t* scale_data = nullptr;
+		size_t scale_stride = 0;
+		size_t scale_count = 0;
+		if (instancing_scale_acc >= 0 && instancing_scale_acc < (int)state.gltfModel.accessors.size())
+		{
+			const tinygltf::Accessor& accessor = state.gltfModel.accessors[instancing_scale_acc];
+			if (accessor.bufferView >= 0 && accessor.type == TINYGLTF_TYPE_VEC3 && accessor.componentType == TINYGLTF_COMPONENT_TYPE_FLOAT)
+			{
+				const tinygltf::BufferView& bufferView = state.gltfModel.bufferViews[accessor.bufferView];
+				const tinygltf::Buffer& buffer = state.gltfModel.buffers[bufferView.buffer];
+				scale_stride = (size_t)accessor.ByteStride(bufferView);
+				scale_count = accessor.count;
+				scale_data = buffer.data.data() + accessor.byteOffset + bufferView.byteOffset;
+			}
+		}
+
+		for (size_t i = 0; i < instancing_count; ++i)
+		{
+			Entity instanceEntity = scene.Entity_CreateObject(node.name + "_" + std::to_string(i));
+			ObjectComponent& object = *scene.objects.GetComponent(instanceEntity);
+			object.meshID = meshEntity;
+
+			TransformComponent& instanceTransform = *scene.transforms.GetComponent(instanceEntity);
+			if (translation_data != nullptr && i < translation_count)
+			{
+				instanceTransform.translation_local = *(const XMFLOAT3*)(translation_data + i * translation_stride);
+			}
+			if (rotation_data != nullptr && i < rotation_count)
+			{
+				XMFLOAT4 rot(0, 0, 0, 1);
+				if (rotation_component_type == TINYGLTF_COMPONENT_TYPE_FLOAT)
+				{
+					rot = *(const XMFLOAT4*)(rotation_data + i * rotation_stride);
+				}
+				else if (rotation_component_type == TINYGLTF_COMPONENT_TYPE_BYTE)
+				{
+					const int8_t* r = (const int8_t*)(rotation_data + i * rotation_stride);
+					rot.x = std::max(r[0] / 127.0f, -1.0f);
+					rot.y = std::max(r[1] / 127.0f, -1.0f);
+					rot.z = std::max(r[2] / 127.0f, -1.0f);
+					rot.w = std::max(r[3] / 127.0f, -1.0f);
+				}
+				else if (rotation_component_type == TINYGLTF_COMPONENT_TYPE_SHORT)
+				{
+					const int16_t* r = (const int16_t*)(rotation_data + i * rotation_stride);
+					rot.x = std::max(r[0] / 32767.0f, -1.0f);
+					rot.y = std::max(r[1] / 32767.0f, -1.0f);
+					rot.z = std::max(r[2] / 32767.0f, -1.0f);
+					rot.w = std::max(r[3] / 32767.0f, -1.0f);
+				}
+				XMVECTOR q = XMLoadFloat4(&rot);
+				if (XMVectorGetX(XMVector4LengthSq(q)) > 0.0f)
+				{
+					XMStoreFloat4(&instanceTransform.rotation_local, XMQuaternionNormalize(q));
+				}
+			}
+			if (scale_data != nullptr && i < scale_count)
+			{
+				XMFLOAT3 scl = *(const XMFLOAT3*)(scale_data + i * scale_stride);
+				auto clamp_scale = [](float s) {
+					if (std::abs(s) <= 0.0001f)
+					{
+						const float sign = s < 0.0f ? -1.0f : 1.0f;
+						return 0.0001001f * sign;
+					}
+					return s;
+				};
+				instanceTransform.scale_local = XMFLOAT3(clamp_scale(scl.x), clamp_scale(scl.y), clamp_scale(scl.z));
+			}
+
+			instanceTransform.UpdateTransform();
+			scene.Component_Attach(instanceEntity, entity, true);
+		}
 	}
 
 	if (!node.children.empty())
@@ -489,10 +649,26 @@ void FlipZAxis(LoaderState& state)
 			}
 		}
 	}
+
+	// Flip collider local offsets/tails (local space must also be Z-flipped to match flipped parent transforms)
+	for (size_t i = 0; i < wiscene.colliders.GetCount(); ++i)
+	{
+		auto& collider = wiscene.colliders[i];
+		collider.offset.z *= -1.f;
+		collider.tail.z *= -1.f;
+	}
+
+	// Flip spring gravity direction
+	for (size_t i = 0; i < wiscene.springs.GetCount(); ++i)
+	{
+		auto& spring = wiscene.springs[i];
+		spring.gravityDir.z *= -1.f;
+	}
 }
 
 static const wi::unordered_set<std::string> SUPPORTED_EXTENSIONS = {
 	"EXT_lights_image_based",
+	"EXT_mesh_gpu_instancing",
 	"KHR_lights_punctual",
 	"KHR_materials_anisotropy",
 	"KHR_materials_clearcoat",
@@ -1420,7 +1596,7 @@ void ImportModel_GLTF(const std::string& fileName, Scene& scene)
 							for (size_t i = 0; i < vertexCount; ++i)
 							{
 								const XMFLOAT3& color = *(XMFLOAT3*)((size_t)data + i * stride);
-								uint32_t rgba = wi::math::CompressColor(color);
+								uint32_t rgba = wi::math::CompressColor(XMFLOAT4(color.x, color.y, color.z, 1.0f)); // glTF: alpha is 1 when not specified
 
 								mesh.vertex_colors[vertexOffset + i] = rgba;
 							}
@@ -1474,7 +1650,7 @@ void ImportModel_GLTF(const std::string& fileName, Scene& scene)
 								const uint16_t& r = *(uint16_t*)((size_t)data + i * stride + 0 * sizeof(uint16_t));
 								const uint16_t& g = *(uint16_t*)((size_t)data + i * stride + 1 * sizeof(uint16_t));
 								const uint16_t& b = *(uint16_t*)((size_t)data + i * stride + 2 * sizeof(uint16_t));
-								uint32_t rgba = wi::math::CompressColor(XMFLOAT3(r / 65535.0f, g / 65535.0f, b / 65535.0f));
+								uint32_t rgba = wi::math::CompressColor(XMFLOAT4(r / 65535.0f, g / 65535.0f, b / 65535.0f, 1.0f)); // glTF: alpha is 1 when not specified
 
 								mesh.vertex_colors[vertexOffset + i] = rgba;
 							}
@@ -2073,6 +2249,18 @@ void ImportModel_GLTF(const std::string& fileName, Scene& scene)
 	Import_Extension_VRM(state);
 	Import_Extension_VRMC(state);
 
+	// Humanoid look-at is enabled by default and aims at the origin until a
+	// target is set. Left on, the scene.Update() below would turn the head (and
+	// eyes) toward the origin, and FlipZAxis() would then decompose that turn
+	// into the bones' local transforms, baking a rotation the file does not
+	// contain. Hold it off across both updates and restore it afterwards.
+	wi::vector<uint8_t> lookat_was_enabled(scene.humanoids.GetCount());
+	for (size_t i = 0; i < scene.humanoids.GetCount(); ++i)
+	{
+		lookat_was_enabled[i] = scene.humanoids[i].IsLookAtEnabled() ? 1 : 0;
+		scene.humanoids[i].SetLookAtEnabled(false);
+	}
+
 	//Correct orientation after importing
 	scene.Update(0);
 	FlipZAxis(state);
@@ -2080,6 +2268,11 @@ void ImportModel_GLTF(const std::string& fileName, Scene& scene)
 	// Update the scene, to have up to date values immediately after loading:
 	//	For example, snap to camera functionality relies on this
 	scene.Update(0);
+
+	for (size_t i = 0; i < scene.humanoids.GetCount() && i < lookat_was_enabled.size(); ++i)
+	{
+		scene.humanoids[i].SetLookAtEnabled(lookat_was_enabled[i] != 0);
+	}
 
 	// after scene update, clean up duplicate colliders that could have been loaded by some extension
 	scene.DeleteDuplicateColliders();
@@ -2254,6 +2447,12 @@ void Import_Extension_VRM(LoaderState& state)
 				{
 					const auto& boneGroup = boneGroups.Get(int(boneGroup_index));
 					SpringComponent component;
+					// VRM 0.0 spec defaults:
+					component.stiffnessForce = 1.0f;
+					component.dragForce = 0.4f;
+					component.gravityPower = 0.0f;
+					component.gravityDir = XMFLOAT3(0, -1, 0);
+					component.hitRadius = 0.02f;
 
 					if (boneGroup.Has("dragForce"))
 					{
@@ -2265,7 +2464,8 @@ void Import_Extension_VRM(LoaderState& state)
 						auto& value = boneGroup.Get("gravityDir");
 						if (value.Has("x"))
 						{
-							component.gravityDir.x = float(value.Get("x").GetNumberAsDouble());
+							// Negate X and Z to match rootEntity's 180-degree Y rotation (FlipZAxis will flip Z afterward):
+							component.gravityDir.x = -float(value.Get("x").GetNumberAsDouble());
 						}
 						if (value.Has("y"))
 						{
@@ -2273,14 +2473,17 @@ void Import_Extension_VRM(LoaderState& state)
 						}
 						if (value.Has("z"))
 						{
-							component.gravityDir.z = float(value.Get("z").GetNumberAsDouble());
+							component.gravityDir.z = -float(value.Get("z").GetNumberAsDouble());
 						}
 					}
-					//if (boneGroup.Has("center"))
-					//{
-					//	auto& value = boneGroup.Get("center");
-					//	center = float(value.GetNumberAsDouble());
-					//}
+					if (boneGroup.Has("center"))
+					{
+						int node = boneGroup.Get("center").GetNumberAsInt();
+						if (node >= 0 && node < (int)state.entityMap.size())
+						{
+							component.inertia = 0.0f;
+						}
+					}
 					if (boneGroup.Has("gravityPower"))
 					{
 						auto& value = boneGroup.Get("gravityPower");
@@ -2319,6 +2522,7 @@ void Import_Extension_VRM(LoaderState& state)
 									Entity colliderID = CreateEntity();
 									//component.colliders.push_back(colliderID); // for now, we will just use all colliders in the scene for every spring
 									ColliderComponent& collider_component = state.scene->colliders.Create(colliderID);
+									collider_component.shape = ColliderComponent::Shape::Sphere;
 									state.scene->transforms.Create(colliderID);
 									state.scene->layers.Create(colliderID);
 									state.scene->Component_Attach(colliderID, transformID, true);
@@ -2889,11 +3093,50 @@ void Import_Extension_VRMC(LoaderState& state)
 		// Colliders:
 		if (ext_vrmc_springbone->second.Has("colliders"))
 		{
+			bool warned_extended_collider = false;
 			const auto& colliders = ext_vrmc_springbone->second.Get("colliders");
 			for (size_t collider_index = 0; collider_index < colliders.ArrayLen(); ++collider_index)
 			{
 				const auto& collider = colliders.Get(int(collider_index));
 				ColliderComponent component;
+
+				// Check for VRMC_springBone_extended_collider on this collider:
+				// If it specifies an inside sphere/capsule or plane, skip importing the fallback shape
+				// (importing an inside collider's fallback sphere/capsule as an outside collider would push springs out of it).
+				if (collider.Has("extensions"))
+				{
+					const auto& extensions = collider.Get("extensions");
+					if (extensions.Has("VRMC_springBone_extended_collider"))
+					{
+						const auto& ext_collider = extensions.Get("VRMC_springBone_extended_collider");
+						bool unsupported_extended_shape = false;
+						if (ext_collider.Has("shape"))
+						{
+							const auto& ext_shape = ext_collider.Get("shape");
+							if (ext_shape.Has("sphere") && ext_shape.Get("sphere").Has("inside") && ext_shape.Get("sphere").Get("inside").Get<bool>())
+							{
+								unsupported_extended_shape = true;
+							}
+							else if (ext_shape.Has("capsule") && ext_shape.Get("capsule").Has("inside") && ext_shape.Get("capsule").Get("inside").Get<bool>())
+							{
+								unsupported_extended_shape = true;
+							}
+							else if (ext_shape.Has("plane"))
+							{
+								unsupported_extended_shape = true;
+							}
+						}
+						if (unsupported_extended_shape)
+						{
+							if (!warned_extended_collider)
+							{
+								wi::backlog::post("VRMC_springBone_extended_collider (inside sphere/capsule or plane) found in model, skipping unsupported collider(s).", wi::backlog::LogLevel::Warning);
+								warned_extended_collider = true;
+							}
+							continue;
+						}
+					}
+				}
 
 				if (collider.Has("shape"))
 				{
@@ -2986,13 +3229,30 @@ void Import_Extension_VRMC(LoaderState& state)
 				//		}
 				//	}
 				//}
+				float spring_inertia = 1.0f;
+				if (spring.Has("center"))
+				{
+					int node = spring.Get("center").GetNumberAsInt();
+					if (node >= 0 && node < (int)state.entityMap.size())
+					{
+						spring_inertia = 0.0f;
+					}
+				}
 				if (spring.Has("joints"))
 				{
 					const auto& joints = spring.Get("joints");
-					for (size_t joint_index = 0; joint_index < joints.ArrayLen(); ++joint_index)
+					// VRMC_springBone 1.0 spec: the last joint in `joints` is the tail endpoint of the chain and does not simulate a bone segment past itself.
+					for (size_t joint_index = 0; joint_index + 1 < joints.ArrayLen(); ++joint_index)
 					{
 						const auto& joint = joints.Get(int(joint_index));
 						SpringComponent component;
+						// VRMC_springBone 1.0 spec defaults:
+						component.stiffnessForce = 1.0f;
+						component.dragForce = 0.5f;
+						component.gravityPower = 0.0f;
+						component.gravityDir = XMFLOAT3(0, -1, 0);
+						component.hitRadius = 0.0f;
+						component.inertia = spring_inertia;
 						//component.colliders = colliderIDs; // for now, we will just use all colliders in the scene for every spring
 
 						if (joint.Has("dragForce"))
@@ -3021,6 +3281,48 @@ void Import_Extension_VRMC(LoaderState& state)
 						{
 							auto& value = joint.Get("stiffness");
 							component.stiffnessForce = float(value.GetNumberAsDouble());
+						}
+						if (joint.Has("extensions"))
+						{
+							const auto& extensions = joint.Get("extensions");
+							if (extensions.Has("VRMC_springBone_limit"))
+							{
+								const auto& limit = extensions.Get("VRMC_springBone_limit");
+								if (limit.Has("limit"))
+								{
+									const auto& limit_obj = limit.Get("limit");
+									if (limit_obj.Has("cone") && limit_obj.Get("cone").Has("angle"))
+									{
+										component.limitAngle = clamp(float(limit_obj.Get("cone").Get("angle").GetNumberAsDouble()), 0.0f, XM_PI);
+									}
+									else if (limit_obj.Has("hinge") && limit_obj.Get("hinge").Has("angle"))
+									{
+										component.limitAngle = clamp(float(limit_obj.Get("hinge").Get("angle").GetNumberAsDouble()), 0.0f, XM_PI);
+									}
+									else if (limit_obj.Has("spherical"))
+									{
+										const auto& sph = limit_obj.Get("spherical");
+										float pitch = sph.Has("pitch") ? float(sph.Get("pitch").GetNumberAsDouble()) : 0.0f;
+										float yaw = sph.Has("yaw") ? float(sph.Get("yaw").GetNumberAsDouble()) : 0.0f;
+										component.limitAngle = clamp(std::max(pitch, yaw), 0.0f, XM_PI);
+									}
+								}
+								else if (limit.Has("cone") && limit.Get("cone").Has("angle"))
+								{
+									component.limitAngle = clamp(float(limit.Get("cone").Get("angle").GetNumberAsDouble()), 0.0f, XM_PI);
+								}
+								else if (limit.Has("hinge") && limit.Get("hinge").Has("angle"))
+								{
+									component.limitAngle = clamp(float(limit.Get("hinge").Get("angle").GetNumberAsDouble()), 0.0f, XM_PI);
+								}
+								else if (limit.Has("spherical"))
+								{
+									const auto& sph = limit.Get("spherical");
+									float pitch = sph.Has("pitch") ? float(sph.Get("pitch").GetNumberAsDouble()) : 0.0f;
+									float yaw = sph.Has("yaw") ? float(sph.Get("yaw").GetNumberAsDouble()) : 0.0f;
+									component.limitAngle = clamp(std::max(pitch, yaw), 0.0f, XM_PI);
+								}
+							}
 						}
 						if (joint.Has("node"))
 						{
@@ -3402,6 +3704,14 @@ void Import_Mixamo_Bone(LoaderState& state, Entity boneEntity, const tinygltf::N
 	{
 		get_humanoid().bones[size_t(HumanoidComponent::HumanoidBone::Head)] = boneEntity;
 	}
+	else if (!node.name.compare("mixamorig:LeftEye"))
+	{
+		get_humanoid().bones[size_t(HumanoidComponent::HumanoidBone::LeftEye)] = boneEntity;
+	}
+	else if (!node.name.compare("mixamorig:RightEye"))
+	{
+		get_humanoid().bones[size_t(HumanoidComponent::HumanoidBone::RightEye)] = boneEntity;
+	}
 	else if (!node.name.compare("mixamorig:LeftShoulder"))
 	{
 		get_humanoid().bones[size_t(HumanoidComponent::HumanoidBone::LeftShoulder)] = boneEntity;
@@ -3623,6 +3933,16 @@ void Import_Makehuman_Bone(LoaderState& state, Entity boneEntity, const tinygltf
 	else if (!node.name.compare("head"))
 	{
 		get_humanoid().bones[size_t(HumanoidComponent::HumanoidBone::Head)] = boneEntity;
+	}
+	// Unreal-style skeletons (such as MetaHuman) name their eye joints
+	// FACIAL_L_Eye and FACIAL_R_Eye.
+	else if (!node.name.compare("FACIAL_L_Eye"))
+	{
+		get_humanoid().bones[size_t(HumanoidComponent::HumanoidBone::LeftEye)] = boneEntity;
+	}
+	else if (!node.name.compare("FACIAL_R_Eye"))
+	{
+		get_humanoid().bones[size_t(HumanoidComponent::HumanoidBone::RightEye)] = boneEntity;
 	}
 	else if (!node.name.compare("clavicle_l"))
 	{
@@ -4052,6 +4372,9 @@ void ExportModel_GLTF(const std::string& filename, Scene& scene)
 			state.gltfModel.extensionsUsed.push_back("KHR_materials_anisotropy");
 		}
 	}
+	// Each material adds its extensions, but glTF requires extensionsUsed to be unique
+	std::sort(state.gltfModel.extensionsUsed.begin(), state.gltfModel.extensionsUsed.end());
+	state.gltfModel.extensionsUsed.erase(std::unique(state.gltfModel.extensionsUsed.begin(), state.gltfModel.extensionsUsed.end()), state.gltfModel.extensionsUsed.end());
 
 	if (wiscene.materials.GetCount() == 0)
 	{
@@ -5062,9 +5385,8 @@ void ExportModel_GLTF(const std::string& filename, Scene& scene)
 
 		if(wiscene.lights.Contains(transformEntity))
 		{
-			tinygltf::Value::Object node_light_extension_builder;
-			node_light_extension_builder["light"] = tinygltf::Value(int(wiscene.lights.GetIndex(transformEntity)));
-			node_builder.extensions["KHR_lights_punctual"] = tinygltf::Value(node_light_extension_builder);
+			// tinygltf writes the node's KHR_lights_punctual extension from this, and removes it from node.extensions if it's not set
+			node_builder.light = int(wiscene.lights.GetIndex(transformEntity));
 		}
 
 		if(wiscene.cameras.Contains(transformEntity))
@@ -5134,23 +5456,38 @@ void ExportModel_GLTF(const std::string& filename, Scene& scene)
 		{
 			skin_builder.joints.push_back(state.nodeMap[arm_bone_id]);
 		}
-		
+
 		state.gltfModel.skins.push_back(skin_builder);
 	}
 
 	// Write Animations
+	// glTF animation channels can only target node transforms and morph weights, the other paths (light, sound, camera, material...) are skipped
+	auto is_exportable = [&](const AnimationComponent::AnimationChannel& channel) {
+		switch (channel.path)
+		{
+		case AnimationComponent::AnimationChannel::Path::TRANSLATION:
+		case AnimationComponent::AnimationChannel::Path::ROTATION:
+		case AnimationComponent::AnimationChannel::Path::SCALE:
+		case AnimationComponent::AnimationChannel::Path::WEIGHTS:
+			return state.nodeMap.find(channel.target) != state.nodeMap.end();
+		default:
+			return false;
+		}
+	};
 	wi::unordered_map<Entity, std::vector<size_t>> animation_datasets;
 	if(wiscene.animations.GetCount() > 0)
 	{
 		// Find accessor types first!
-		wi::unordered_map<Entity, size_t> animdata_vectype; 
+		wi::unordered_map<Entity, size_t> animdata_vectype;
 		for(size_t anim_id = 0; anim_id < wiscene.animations.GetCount(); ++anim_id)
 		{
 			auto& animation = wiscene.animations[anim_id];
 			for(auto& channel : animation.channels)
 			{
+				if (!is_exportable(channel))
+					continue;
 				if(animdata_vectype.find(animation.samplers[channel.samplerIndex].data) == animdata_vectype.end())
-					animdata_vectype[animation.samplers[channel.samplerIndex].data] = 
+					animdata_vectype[animation.samplers[channel.samplerIndex].data] =
 						(channel.path == AnimationComponent::AnimationChannel::Path::SCALE) ? TINYGLTF_TYPE_VEC3 :
 						(channel.path == AnimationComponent::AnimationChannel::Path::ROTATION) ? TINYGLTF_TYPE_VEC4 :
 						(channel.path == AnimationComponent::AnimationChannel::Path::TRANSLATION) ? TINYGLTF_TYPE_VEC3 :
@@ -5197,6 +5534,13 @@ void ExportModel_GLTF(const std::string& filename, Scene& scene)
 			ftime_accessor_builder.componentType = TINYGLTF_COMPONENT_TYPE_FLOAT;
 			ftime_accessor_builder.count = animdata.keyframe_times.size();
 			ftime_accessor_builder.type = TINYGLTF_TYPE_SCALAR;
+			if (!animdata.keyframe_times.empty())
+			{
+				// glTF requires min and max on animation input accessors
+				auto minmax = std::minmax_element(animdata.keyframe_times.begin(), animdata.keyframe_times.end());
+				ftime_accessor_builder.minValues = { double(*minmax.first) };
+				ftime_accessor_builder.maxValues = { double(*minmax.second) };
+			}
 			state.gltfModel.accessors.push_back(ftime_accessor_builder);
 
 			tinygltf::BufferView fdata_bufferView_builder;
@@ -5246,29 +5590,40 @@ void ExportModel_GLTF(const std::string& filename, Scene& scene)
 			animation_builder.name = name->name;
 		}
 
-		for(auto& sampler : animation.samplers)
-		{
-			tinygltf::AnimationSampler sampler_builder;
-			sampler_builder.input = (int)animation_datasets[sampler.data][1];
-			sampler_builder.output = (int)animation_datasets[sampler.data][3];
-			sampler_builder.interpolation = 
-				(sampler.mode == AnimationComponent::AnimationSampler::Mode::CUBICSPLINE) ? "CUBICSPLINE" :
-				(sampler.mode == AnimationComponent::AnimationSampler::Mode::STEP) ? "STEP" : "LINEAR";
-
-			animation_builder.samplers.push_back(sampler_builder);
-		}
+		// Only the samplers of exported channels are written, the others could have data that doesn't fit their accessor type
+		wi::unordered_map<uint32_t, int> sampler_remap;
 		for(auto& channel : animation.channels)
 		{
+			if (!is_exportable(channel))
+				continue;
+
+			auto it = sampler_remap.find(channel.samplerIndex);
+			if (it == sampler_remap.end())
+			{
+				const auto& sampler = animation.samplers[channel.samplerIndex];
+				tinygltf::AnimationSampler sampler_builder;
+				sampler_builder.input = (int)animation_datasets[sampler.data][1];
+				sampler_builder.output = (int)animation_datasets[sampler.data][3];
+				sampler_builder.interpolation =
+					(sampler.mode == AnimationComponent::AnimationSampler::Mode::CUBICSPLINE) ? "CUBICSPLINE" :
+					(sampler.mode == AnimationComponent::AnimationSampler::Mode::STEP) ? "STEP" : "LINEAR";
+
+				it = sampler_remap.insert({ channel.samplerIndex, (int)animation_builder.samplers.size() }).first;
+				animation_builder.samplers.push_back(sampler_builder);
+			}
+
 			tinygltf::AnimationChannel channel_builder;
 			channel_builder.target_node = state.nodeMap[channel.target];
-			channel_builder.sampler = (int)channel.samplerIndex;
-			channel_builder.target_path = 
+			channel_builder.sampler = it->second;
+			channel_builder.target_path =
 				(channel.path == AnimationComponent::AnimationChannel::Path::SCALE) ? "scale" :
 				(channel.path == AnimationComponent::AnimationChannel::Path::ROTATION) ? "rotation" :
 				(channel.path == AnimationComponent::AnimationChannel::Path::TRANSLATION) ? "translation" : "weights";
-			
+
 			animation_builder.channels.push_back(channel_builder);
 		}
+		if (animation_builder.channels.empty())
+			continue; // glTF requires at least one channel
 		state.gltfModel.animations.push_back(animation_builder);
 	}
 
@@ -5301,6 +5656,25 @@ void ExportModel_GLTF(const std::string& filename, Scene& scene)
 	state.gltfModel.scenes.push_back(scene_builder);
 	state.gltfModel.asset.version = "2.0";
 	state.gltfModel.asset.generator = "WickedEngine";
+
+	// Merge all buffers into one: a GLB can only store buffer 0 in its binary chunk, the others would become base64 data URIs
+	if (state.gltfModel.buffers.size() > 1)
+	{
+		std::vector<size_t> buffer_offsets;
+		tinygltf::Buffer merged_buffer;
+		for (auto& buffer : state.gltfModel.buffers)
+		{
+			merged_buffer.data.resize((merged_buffer.data.size() + 3) & ~size_t(3)); // accessor data must be 4 byte aligned
+			buffer_offsets.push_back(merged_buffer.data.size());
+			merged_buffer.data.insert(merged_buffer.data.end(), buffer.data.begin(), buffer.data.end());
+		}
+		for (auto& bufferView : state.gltfModel.bufferViews)
+		{
+			bufferView.byteOffset += buffer_offsets[bufferView.buffer];
+			bufferView.buffer = 0;
+		}
+		state.gltfModel.buffers = { merged_buffer };
+	}
 
 	auto file_extension = wi::helper::toUpper(wi::helper::GetExtensionFromFileName(filename));
 	if(file_extension == "GLB")

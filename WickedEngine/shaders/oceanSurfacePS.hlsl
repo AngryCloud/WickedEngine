@@ -40,6 +40,16 @@ float4 main(PSIn input) : SV_TARGET
 
 	half4 gradient = texture_gradientmap.Sample(sampler_aniso_wrap, input.uv);
 
+	// Add some small scale detail waves to make it look less uniform:
+	const uint detail_count = 3;
+	half2 gradient_detail = 0;
+	for (uint i = 0; i < detail_count; ++i)
+	{
+		gradient_detail += texture_gradientmap.Sample(sampler_aniso_wrap, input.uv * pow(2.0, half(i + 1))).rg;
+	}
+	gradient_detail /= half(detail_count);
+	gradient.rg += gradient_detail;
+
 
 	const float g_PerlinSize = 1;
 	const float2 g_UVBase = 0;
@@ -73,16 +83,6 @@ float4 main(PSIn input) : SV_TARGET
 		gradient.rg += bindless_textures_half4[descriptor_index(camera.texture_waterriples_index)].SampleLevel(sampler_linear_clamp, ScreenCoord, 0).rg * 0.0125;
 	}
 
-	// Add some small scale detail waves to make it look less uniform:
-	const uint detail_count = 3;
-	half2 gradient_detail = 0;
-	for (uint i = 0; i < detail_count; ++i)
-	{
-		gradient_detail += texture_gradientmap.Sample(sampler_aniso_wrap, input.uv * pow(2.0, half(i + 1))).rg;
-	}
-	gradient_detail /= half(detail_count);
-	gradient.rg += gradient_detail;
-
 	const float bump_strength = 0.1;
 	
 	float4 water_plane = camera.reflection_plane;
@@ -95,12 +95,12 @@ float4 main(PSIn input) : SV_TARGET
 	float depth = input.pos.z;
 	surface.albedo = color.rgb;
 	surface.f0 = 0.02;
-	surface.roughness = 0.1;
 	surface.P = input.GetPos3D();
 	surface.N = normalize(float3(gradient.x, xOceanTexelLength * 2, gradient.y));
 	surface.V = V;
+	surface.roughness = 0.02;
+	surface.roughness = lerp(0.18, surface.roughness, saturate(dot(surface.N, surface.V)));
 	surface.sss = 1;
-	surface.sss_inv = 1.0f / ((1 + surface.sss) * (1 + surface.sss));
 	surface.extinction = xOceanExtinctionColor.rgb;
 	surface.update();
 
@@ -158,7 +158,6 @@ float4 main(PSIn input) : SV_TARGET
 		float refraction_depth = find_max_depth(refraction_uv, 2, 2);
 		float3 refraction_position = reconstruct_position(refraction_uv, refraction_depth);
 		water_depth = -dot(float4(refraction_position, 1), water_plane);
-		water_depth += texture_ocean_displacementmap.SampleLevel(sampler_linear_wrap, refraction_position.xz * xOceanPatchSizeRecip, 0).z; // texture contains xzy!
 		if (camera_below_water && V.y < 0)
 			water_depth = -water_depth;
 		if (water_depth <= 0)
@@ -176,7 +175,6 @@ float4 main(PSIn input) : SV_TARGET
 		refraction_depth = texture_depth.SampleLevel(sampler_point_clamp, refraction_uv, 0);
 		refraction_position = reconstruct_position(refraction_uv, refraction_depth);
 		water_depth = max(water_depth, -dot(float4(refraction_position, 1), water_plane));
-		water_depth += texture_ocean_displacementmap.SampleLevel(sampler_linear_wrap, refraction_position.xz * xOceanPatchSizeRecip, 0).z; // texture contains xzy!
 		if (camera_below_water && V.y < 0)
 			water_depth = -water_depth;
 		// Water fog computation:
@@ -194,13 +192,9 @@ float4 main(PSIn input) : SV_TARGET
 		// FOAM:
 		float water_depth_diff = abs(compute_lineardepth(texture_depth[pixel]) - lineardepth); // Note: for the shore foam, this is more accurate than water plane distance
 		float foam_shore = saturate(exp(-water_depth_diff * 2));
-		float foam_wave = pow(saturate(gradient.a), 4) * saturate(exp(-water_depth * 0.1));
+		float foam_wave = pow(saturate(gradient.a * (1 - gradient_fade)), 4) * saturate(exp(-water_depth * 0.1));
 		float foam_combined = saturate(foam_shore + foam_wave);
 		float foam = smoothstep(0.5, 0.6, saturate(foam_combined + 0.1));
-		// The procedural noise below is multiplied by foam_combined, so it only
-		// contributes where there is actually foam (shorelines and wave crests).
-		// Skip the 6 noise evaluations for the open-water majority where
-		// foam_combined is ~0; the branch is spatially coherent so warps converge.
 		[branch]
 		if (foam_combined > 0.002)
 		{
@@ -225,8 +219,7 @@ float4 main(PSIn input) : SV_TARGET
 	ApplyLighting(surface, lighting, color);
 	
 	// Blend out at distance:
-	float far_fade = saturate(1 - saturate(dist / camera.z_far - 0.8) * 5.0); // fade will be on edge and inwards 20%
-	color.a = far_fade;
+	color.a = smoothstep(0.0, 0.1, saturate(1 - saturate(dist * camera.z_far_rcp)));
 
 	ApplyAerialPerspective(ScreenCoord, surface.P, color);
 	

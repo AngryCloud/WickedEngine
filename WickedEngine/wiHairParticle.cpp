@@ -96,8 +96,6 @@ namespace wi
 		constantBuffer = {};
 		constantBufferData = {}; // force a re-upload into the recreated buffer
 		generalBuffer = {};
-		generalBufferOffsetAllocation = {};
-		generalBufferOffsetAllocationAlias = {};
 		simulation_view = {};
 		vb_pos[0] = {};
 		vb_pos[1] = {};
@@ -172,24 +170,10 @@ namespace wi
 				align(prim_view.size, alignment) +
 				align(vb_pos_raytracing.size, alignment)
 				;
-#if 0 // Suballocation is disabled for hair particle system for now, there is some memory overwrite-like issue somewhere
-			wi::renderer::BufferSuballocation suballoc = wi::renderer::SuballocateGPUBuffer(bd.size);
-			if (suballoc.IsValid())
-			{
-				bool success = device->CreateBuffer(&bd, nullptr, &generalBuffer, &suballoc.alias, suballoc.allocation.byte_offset);
-				assert(success);
-				device->SetName(&generalBuffer, "HairParticleSystem::generalBuffer (suballocated)");
-				generalBufferOffsetAllocation = std::move(suballoc.allocation);
-				generalBufferOffsetAllocationAlias = std::move(suballoc.alias);
-			}
-			else
-#endif
-			{
-				// If suballocation was not successful, a standalone buffer can be created instead:
-				bool success = device->CreateBuffer(&bd, nullptr, &generalBuffer);
-				assert(success);
-				device->SetName(&generalBuffer, "HairParticleSystem::generalBuffer");
-			}
+
+			bool success = device->CreateBuffer(&bd, nullptr, &generalBuffer);
+			assert(success);
+			device->SetName(&generalBuffer, "HairParticleSystem::generalBuffer");
 			gpu_initialized = false;
 
 			uint64_t buffer_offset = 0ull;
@@ -378,6 +362,34 @@ namespace wi
 		aabb = AABB(_min, _max);
 		aabb = aabb.transform(world);
 
+		struct HairBackgroundGeneration
+		{
+			HairParticleSystem hair;
+			wi::jobsystem::context ctx;
+		};
+		if (background_generation.IsValid())
+		{
+			HairBackgroundGeneration* gen = (HairBackgroundGeneration*)background_generation.get();
+			if (wi::jobsystem::IsBusy(gen->ctx))
+			{
+				return;
+			}
+			else
+			{
+				// DMO fork: the copy was taken when the job started. Keep what has moved or been set since then:
+				//	where the strands are (they may ride on a walking character), and what an application changes per frame
+				gen->hair.world = world;
+				gen->hair.aabb = aabb;
+				gen->hair.layerMask = layerMask;
+				gen->hair.viewDistance = viewDistance;
+				gen->hair.trodden_descriptor = trodden_descriptor;
+				gen->hair.trodden = trodden;
+				const auto keep_alive = background_generation; // the move below replaces background_generation, which owns what it moves from
+				*this = std::move(gen->hair);
+				background_generation = {};
+			}
+		}
+
 		if ((_flags & REBUILD_BUFFERS) || indices.empty())
 		{
 			CreateFromMesh(mesh);
@@ -393,7 +405,19 @@ namespace wi
 			(gfx_indexcount > 0 && prim_view.size != gfx_indexcount * GetFormatStride(GetIndexBufferFormatRaw(GetVertexCount())))
 			)
 		{
+#if 0
+			// immediate regen
 			CreateRenderData();
+#else
+			// background regen
+			auto gen = wi::allocator::make_shared<HairBackgroundGeneration>();
+			gen->hair = *this;
+			gen->ctx.priority = wi::jobsystem::Priority::Low;
+			background_generation = gen;
+			wi::jobsystem::Execute(gen->ctx, [gen](wi::jobsystem::JobArgs args) {
+				gen->hair.CreateRenderData();
+			});
+#endif
 		}
 
 		std::swap(vb_pos[0], vb_pos[1]);
@@ -605,7 +629,7 @@ namespace wi
 		device->EventEnd(cmd);
 	}
 
-	void HairParticleSystem::Draw(const MaterialComponent& material, wi::enums::RENDERPASS renderPass, CommandList cmd) const
+	void HairParticleSystem::Draw(const MaterialComponent& material, wi::enums::RENDERPASS renderPass, CommandList cmd, uint16_t camera_mask) const
 	{
 		if (strandCount == 0 || !constantBuffer.IsValid())
 		{
@@ -644,12 +668,20 @@ namespace wi
 
 		device->BindIndexBuffer(&generalBuffer, GetIndexBufferFormat(GetVertexCount()), ib_culled.offset, cmd);
 
-		device->DrawIndexedInstancedIndirect(&generalBuffer, indirect_view.offset, cmd);
-
-		if (renderPass == RENDERPASS_MAIN && wi::renderer::GetWireframeMode() == wi::renderer::WIREFRAME_OVERLAY)
+		uint32_t camera_bits = camera_mask;
+		while (camera_bits != 0)
 		{
-			device->BindPipelineState(&PSO_wire, cmd);
+			const uint camera_index = firstbitlow(camera_bits);
+			camera_bits ^= 1u << camera_index;
+			device->PushConstants(&camera_index, sizeof(camera_index), cmd);
+
 			device->DrawIndexedInstancedIndirect(&generalBuffer, indirect_view.offset, cmd);
+
+			if (renderPass == RENDERPASS_MAIN && wi::renderer::GetWireframeMode() == wi::renderer::WIREFRAME_OVERLAY)
+			{
+				device->BindPipelineState(&PSO_wire, cmd);
+				device->DrawIndexedInstancedIndirect(&generalBuffer, indirect_view.offset, cmd);
+			}
 		}
 
 		device->EventEnd(cmd);
@@ -809,6 +841,8 @@ namespace wi
 						break;
 					case RENDERPASS_PREPASS_DEPTHONLY:
 						desc.ps = &ps_prepass_depthonly;
+						desc.bs = &bs_shadow;
+						desc.dss = &dss_shadow;
 						break;
 					case RENDERPASS_MAIN:
 						desc.ps = &ps;
@@ -822,7 +856,18 @@ namespace wi
 						break;
 					}
 
-					device->CreatePipelineState(&desc, &PSO[i]);
+					if (i == RENDERPASS_SHADOW)
+					{
+						RenderPassInfo renderpass_info;
+						renderpass_info.rt_count = 1;
+						renderpass_info.rt_formats[0] = wi::renderer::format_rendertarget_shadowmap;
+						renderpass_info.ds_format = wi::renderer::format_depthbuffer_shadowmap;
+						device->CreatePipelineState(&desc, &PSO[i], &renderpass_info);
+					}
+					else
+					{
+						device->CreatePipelineState(&desc, &PSO[i]);
+					}
 				}
 			}
 
@@ -832,7 +877,7 @@ namespace wi
 				desc.ps = &ps_simple;
 				desc.bs = &bs;
 				desc.rs = &wirers;
-				desc.dss = &dss_default;
+				desc.dss = &dss_shadow;
 				desc.pt = PrimitiveTopology::TRIANGLELIST;
 				device->CreatePipelineState(&desc, &PSO_wire);
 			}
@@ -887,7 +932,7 @@ namespace wi
 		}
 		else
 		{
-			rs.depth_bias = -10;
+			rs_shadow.depth_bias = -10;
 		}
 
 
@@ -900,7 +945,7 @@ namespace wi
 		dss_shadow = dsd;
 
 		dsd.stencil_enable = true;
-		dsd.stencil_read_mask = 0xFF;
+		dsd.stencil_read_mask = 0;
 		dsd.stencil_write_mask = 0xFF;
 		dsd.front_face.stencil_func = ComparisonFunc::ALWAYS;
 		dsd.front_face.stencil_pass_op = StencilOp::REPLACE;

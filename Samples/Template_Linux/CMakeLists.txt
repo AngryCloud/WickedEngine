@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.19)
 project(Template_Linux)
 
 set(SOURCE_FILES
-    main.cpp
+    main_${PLATFORM}.cpp
 )
 
 set(LIB_DXCOMPILER "libdxcompiler.so")
@@ -25,5 +25,5 @@ message(STATUS "libdxcompiler found at ${LIBDXCOMPILER_PATH}")
 
 add_custom_command(
     TARGET Template_Linux POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${LIBDXCOMPILER_PATH} ${CMAKE_CURRENT_BINARY_DIR}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${LIBDXCOMPILER_PATH} $<TARGET_FILE_DIR:Template_Linux>
 )

@@ -9,6 +9,19 @@
 #include "wiBacklog.h"
 
 #include <Metal/MTL4AccelerationStructure.hpp>
+#include <VideoToolbox/VideoToolbox.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+
+__asm__(".linker_option \"-framework\", \"Foundation\"");
+__asm__(".linker_option \"-framework\", \"QuartzCore\"");
+__asm__(".linker_option \"-framework\", \"Metal\"");
+__asm__(".linker_option \"-framework\", \"CoreFoundation\"");
+__asm__(".linker_option \"-framework\", \"CoreVideo\"");
+__asm__(".linker_option \"-framework\", \"CoreMedia\"");
+__asm__(".linker_option \"-framework\", \"VideoToolbox\"");
+
+#include "Utility/h264.h"
 
 namespace wi::graphics
 {
@@ -505,6 +518,130 @@ namespace metal_internal
 		}
 		return MTL::SamplerAddressModeClampToEdge;
 	}
+	inline NS::SharedPtr<MTL::TextureDescriptor> _ConvertTextureDesc(const TextureDesc& desc, MTL::Device* device, bool textureUlongAtomics)
+	{
+		NS::SharedPtr<MTL::TextureDescriptor> descriptor = NS::TransferPtr(MTL::TextureDescriptor::alloc()->init());
+		descriptor->setWidth(desc.width);
+		descriptor->setHeight(desc.height);
+		descriptor->setDepth(desc.depth);
+		descriptor->setArrayLength(desc.array_size);
+		descriptor->setMipmapLevelCount(GetMipCount(desc));
+		descriptor->setPixelFormat(_ConvertPixelFormat(desc.format));
+		
+		uint32_t sample_count = desc.sample_count;
+		while (sample_count > 1 && !device->supportsTextureSampleCount(sample_count))
+		{
+			sample_count /= 2;
+		}
+		descriptor->setSampleCount(sample_count);
+		
+		switch (desc.type)
+		{
+			case TextureDesc::Type::TEXTURE_1D:
+				//descriptor->setTextureType(desc->array_size > 1 ? MTL::TextureType1DArray : MTL::TextureType1D);
+				descriptor->setTextureType(desc.array_size > 1 ? MTL::TextureType2DArray : MTL::TextureType2D); // NOTE: This seems to be broken! Real Texture1D type doesn't work in shaders, but creating Texture2D instead works! Issue FB21629558
+				break;
+			case TextureDesc::Type::TEXTURE_2D:
+				if(desc.sample_count > 1)
+				{
+					descriptor->setTextureType(desc.array_size > 1 ? MTL::TextureType2DMultisampleArray : MTL::TextureType2DMultisample);
+				}
+				else
+				{
+					descriptor->setTextureType(desc.array_size > 1 ? MTL::TextureType2DArray : MTL::TextureType2D);
+				}
+				break;
+			case TextureDesc::Type::TEXTURE_3D:
+				descriptor->setTextureType(MTL::TextureType3D);
+				break;
+			default:
+				break;
+		}
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::TEXTURECUBE))
+		{
+			descriptor->setTextureType(desc.array_size > 6 ? MTL::TextureTypeCubeArray : MTL::TextureTypeCube);
+			descriptor->setArrayLength(desc.array_size / 6);
+		}
+		
+		MTL::ResourceOptions resource_options = {};
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::TRANSIENT_ATTACHMENT) && device->supportsFamily(MTL::GPUFamilyApple1))
+		{
+			resource_options |= MTL::ResourceStorageModeMemoryless;
+			descriptor->setStorageMode(MTL::StorageModeMemoryless);
+		}
+		else if (desc.usage == Usage::DEFAULT && !device->hasUnifiedMemory())
+		{
+			// Discrete GPU path:
+			resource_options |= MTL::ResourceStorageModePrivate;
+			descriptor->setStorageMode(MTL::StorageModePrivate);
+		}
+		else if (
+				 has_flag(desc.misc_flags, ResourceMiscFlag::SPARSE) ||
+				 has_flag(desc.bind_flags, BindFlag::RENDER_TARGET) ||
+				 has_flag(desc.bind_flags, BindFlag::DEPTH_STENCIL) ||
+				 has_flag(desc.bind_flags, BindFlag::UNORDERED_ACCESS)
+				 )
+		{
+			// optimized storage for render efficiency even on UMA GPU:
+			resource_options |= MTL::ResourceStorageModePrivate;
+			descriptor->setStorageMode(MTL::StorageModePrivate);
+		}
+		else if (desc.usage == Usage::UPLOAD)
+		{
+			resource_options |= MTL::ResourceStorageModeShared;
+			resource_options |= MTL::ResourceOptionCPUCacheModeWriteCombined;
+			descriptor->setStorageMode(MTL::StorageModeShared);
+			descriptor->setTextureType(MTL::TextureTypeTextureBuffer);
+		}
+		else if (desc.usage == Usage::READBACK)
+		{
+			resource_options |= MTL::ResourceStorageModeShared;
+			descriptor->setStorageMode(MTL::StorageModeShared);
+			descriptor->setTextureType(MTL::TextureTypeTextureBuffer);
+		}
+		else
+		{
+			// CPU accessible or UMA GPU zero-copy optimized:
+			resource_options |= MTL::ResourceStorageModeShared;
+			descriptor->setStorageMode(MTL::StorageModeShared);
+		}
+		descriptor->setResourceOptions(resource_options);
+		
+		MTL::TextureUsage usage = {};
+		if (has_flag(desc.bind_flags, BindFlag::RENDER_TARGET) || has_flag(desc.bind_flags, BindFlag::DEPTH_STENCIL))
+		{
+			usage |= MTL::TextureUsageRenderTarget;
+		}
+		if (has_flag(desc.bind_flags, BindFlag::UNORDERED_ACCESS))
+		{
+			usage |= MTL::TextureUsageShaderWrite;
+			usage |= MTL::TextureUsageRenderTarget; // support for ClearUAV
+			switch (descriptor->pixelFormat())
+			{
+				case MTL::PixelFormatR32Uint:
+				case MTL::PixelFormatR32Sint:
+					usage |= MTL::TextureUsageShaderAtomic;
+					break;
+				case MTL::PixelFormatRG32Uint:
+					if (textureUlongAtomics) // workaround for: https://github.com/turanszkij/WickedEngine/issues/1597
+					{
+						usage |= MTL::TextureUsageShaderAtomic;
+					}
+					break;
+				default:
+					break;
+			}
+		}
+		if (has_flag(desc.bind_flags, BindFlag::SHADER_RESOURCE))
+		{
+			usage |= MTL::TextureUsageShaderRead;
+		}
+		descriptor->setUsage(usage);
+		
+		descriptor->setAllowGPUOptimizedContents(true);
+		
+		return descriptor;
+	}
 
 	IRDescriptorTableEntry create_entry(MTL::Texture* res, float min_lod_clamp = 0, uint32_t metadata = 0)
 	{
@@ -647,6 +784,7 @@ namespace metal_internal
 	{
 		wi::allocator::shared_ptr<GraphicsDevice_Metal::AllocationHandler> allocationhandler;
 		NS::SharedPtr<MTL::Texture> texture;
+		NS::SharedPtr<MTL::Texture> texture_chroma; // NV12 chrominance plane (RG8), half resolution
 		
 		// Things for readback and upload texture types, linear tiling, using buffer:
 		NS::SharedPtr<MTL::Buffer> buffer;
@@ -735,6 +873,8 @@ namespace metal_internal
 			uint64_t framecount = allocationhandler->framecount;
 			if (texture.get() != nullptr)
 				allocationhandler->destroyer_resources.push_back(std::make_pair(std::move(texture), framecount));
+			if (texture_chroma.get() != nullptr)
+				allocationhandler->destroyer_resources.push_back(std::make_pair(std::move(texture_chroma), framecount));
 			if (buffer.get() != nullptr)
 				allocationhandler->destroyer_resources.push_back(std::make_pair(std::move(buffer), framecount));
 			destroy_subresources();
@@ -807,7 +947,6 @@ namespace metal_internal
 		MTL::Size numthreads_as = {};
 		MTL::Size numthreads_ms = {};
 		bool needs_draw_params = false;
-		IRGeometryEmulationPipelineDescriptor gs_desc = {};
 
 		~PipelineState_Metal()
 		{
@@ -845,24 +984,12 @@ namespace metal_internal
 			allocationhandler->destroylocker.unlock();
 		}
 	};
-	struct RTPipelineState_Metal
-	{
-		wi::allocator::shared_ptr<GraphicsDevice_Metal::AllocationHandler> allocationhandler;
-
-		~RTPipelineState_Metal()
-		{
-			if (allocationhandler == nullptr)
-				return;
-			allocationhandler->destroylocker.lock();
-			uint64_t framecount = allocationhandler->framecount;
-			allocationhandler->destroylocker.unlock();
-		}
-	};
 	struct SwapChain_Metal
 	{
 		wi::allocator::shared_ptr<GraphicsDevice_Metal::AllocationHandler> allocationhandler;
 		ColorSpace colorSpace = ColorSpace::SRGB;
-		CA::MetalLayer* layer = nullptr;
+		void* window = nullptr;
+		NS::SharedPtr<CA::MetalLayer> layer;
 		NS::SharedPtr<CA::MetalDrawable> current_drawable;
 		NS::SharedPtr<MTL::Texture> current_texture;
 
@@ -877,19 +1004,132 @@ namespace metal_internal
 			allocationhandler->destroylocker.unlock();
 		}
 	};
+
+	static void video_output_callback(void* decompressionOutputRefCon, void* sourceFrameRefCon, OSStatus status, VTDecodeInfoFlags infoFlags, CVImageBufferRef imageBuffer, CMTime presentationTimeStamp, CMTime presentationDuration);
+	using CVMetalTextureCacheRef = struct __CVMetalTextureCache*;
+	using CVMetalTextureRef = CVImageBufferRef;
+	extern "C" CVReturn CVMetalTextureCacheCreate(CFAllocatorRef allocator, CFDictionaryRef cacheAttributes, void* metalDevice, CFDictionaryRef textureAttributes, CVMetalTextureCacheRef* cacheOut);
+	extern "C" CVReturn CVMetalTextureCacheCreateTextureFromImage(CFAllocatorRef allocator, CVMetalTextureCacheRef textureCache, CVImageBufferRef sourceImage, CFDictionaryRef textureAttributes, NS::UInteger pixelFormat, size_t width, size_t height, size_t planeIndex, CVMetalTextureRef* textureOut);
+	extern "C" void CVMetalTextureCacheFlush(CVMetalTextureCacheRef textureCache, uint64_t options);
+	extern "C" void* CVMetalTextureGetTexture(CVMetalTextureRef image);
+
 	struct VideoDecoder_Metal
 	{
 		wi::allocator::shared_ptr<GraphicsDevice_Metal::AllocationHandler> allocationhandler;
+		CMVideoFormatDescriptionRef format_desc = nullptr;
+		VTDecompressionSessionRef session = nullptr;
+		CVPixelBufferRef decoded = nullptr;
+		CFDictionaryRef output_attrs = nullptr;
+		CVMetalTextureCacheRef texture_cache = nullptr;
+		std::mutex locker;
+		OSStatus decode_status = noErr;
+		uint64_t frames_decoded = 0;
+		bool logged_error = false;
+		wi::vector<uint8_t> sample_bytes;
 
+		struct PendingCopy
+		{
+			CVPixelBufferRef image = nullptr;
+			CVMetalTextureRef planes[2] = {};
+			MTL::Texture* textures[2] = {};
+			uint64_t frame = 0;
+		};
+		wi::vector<PendingCopy> pending_copies;
+
+		void release_pending(uint64_t framecount, bool all)
+		{
+			const uint32_t buffercount = GraphicsDevice::GetBufferCount();
+			const uint32_t count = (uint32_t)pending_copies.size();
+			uint32_t keep = 0;
+			bool released = false;
+			for (uint32_t i = 0; i < count; ++i)
+			{
+				PendingCopy entry = pending_copies[i];
+				if (!all && entry.frame + buffercount >= framecount)
+				{
+					pending_copies[keep++] = entry;
+					continue;
+				}
+				released = true;
+				if (allocationhandler != nullptr)
+				{
+					std::scoped_lock lock(allocationhandler->destroylocker);
+					allocationhandler->remove_resident(entry.textures[0]);
+					allocationhandler->remove_resident(entry.textures[1]);
+				}
+				if (entry.planes[0] != nullptr)
+					CFRelease(entry.planes[0]);
+				if (entry.planes[1] != nullptr)
+					CFRelease(entry.planes[1]);
+				if (entry.image != nullptr)
+					CFRelease(entry.image);
+			}
+			pending_copies.resize(keep);
+			if (released && texture_cache != nullptr)
+				CVMetalTextureCacheFlush(texture_cache, 0);
+		}
+		
 		~VideoDecoder_Metal()
 		{
-			if (allocationhandler == nullptr)
-				return;
-			allocationhandler->destroylocker.lock();
-			uint64_t framecount = allocationhandler->framecount;
-			allocationhandler->destroylocker.unlock();
+			if (session != nullptr)
+				VTDecompressionSessionWaitForAsynchronousFrames(session);
+			release_pending(0, true);
+			destroy_session();
+			if (format_desc != nullptr)
+			{
+				CFRelease(format_desc);
+				format_desc = nullptr;
+			}
+			if (output_attrs != nullptr)
+			{
+				CFRelease(output_attrs);
+				output_attrs = nullptr;
+			}
+			if (texture_cache != nullptr)
+			{
+				CFRelease((CFTypeRef)texture_cache);
+				texture_cache = nullptr;
+			}
+		}
+		void destroy_session()
+		{
+			if (session != nullptr)
+			{
+				VTDecompressionSessionWaitForAsynchronousFrames(session);
+				VTDecompressionSessionInvalidate(session);
+				CFRelease(session);
+				session = nullptr;
+			}
+			std::scoped_lock lock(locker);
+			if (decoded != nullptr)
+			{
+				CFRelease(decoded);
+				decoded = nullptr;
+			}
 		}
 	};
+
+	static void video_output_callback(void* decompressionOutputRefCon, void* sourceFrameRefCon, OSStatus status, VTDecodeInfoFlags infoFlags, CVImageBufferRef imageBuffer, CMTime presentationTimeStamp, CMTime presentationDuration)
+	{
+		(void)sourceFrameRefCon;
+		(void)infoFlags;
+		(void)presentationTimeStamp;
+		(void)presentationDuration;
+		VideoDecoder_Metal* decoder = (VideoDecoder_Metal*)decompressionOutputRefCon;
+		if (decoder == nullptr)
+			return;
+		std::scoped_lock lock(decoder->locker);
+		decoder->decode_status = status;
+		if (decoder->decoded != nullptr)
+		{
+			CFRelease(decoder->decoded);
+			decoder->decoded = nullptr;
+		}
+		if (status == noErr && imageBuffer != nullptr)
+		{
+			decoder->decoded = (CVPixelBufferRef)CFRetain(imageBuffer);
+		}
+	}
 
 	template<typename T> struct MetalType;
 	template<> struct MetalType<GPUBuffer> { using type = Buffer_Metal; };
@@ -899,7 +1139,6 @@ namespace metal_internal
 	template<> struct MetalType<Shader> { using type = Shader_Metal; };
 	template<> struct MetalType<RaytracingAccelerationStructure> { using type = BVH_Metal; };
 	template<> struct MetalType<PipelineState> { using type = PipelineState_Metal; };
-	template<> struct MetalType<RaytracingPipelineState> { using type = RTPipelineState_Metal; };
 	template<> struct MetalType<SwapChain> { using type = SwapChain_Metal; };
 	template<> struct MetalType<VideoDecoder> { using type = VideoDecoder_Metal; };
 
@@ -1394,9 +1633,9 @@ using namespace metal_internal;
 		capabilities |= GraphicsDeviceCapability::SPARSE_TEXTURE3D;
 		capabilities |= GraphicsDeviceCapability::SPARSE_NULL_MAPPING;
 		capabilities |= GraphicsDeviceCapability::DEPTH_RESOLVE_MIN_MAX;
-		capabilities |= GraphicsDeviceCapability::STENCIL_RESOLVE_MIN_MAX;
 		capabilities |= GraphicsDeviceCapability::MESH_SHADER;
 		capabilities |= GraphicsDeviceCapability::COPY_BETWEEN_DIFFERENT_IMAGE_ASPECTS_NOT_SUPPORTED;
+		capabilities |= GraphicsDeviceCapability::VIDEO_DECODE_H264;
 		
 		if (device->hasUnifiedMemory())
 		{
@@ -1410,7 +1649,6 @@ using namespace metal_internal;
 		
 		TIMESTAMP_FREQUENCY = device->queryTimestampFrequency();
 		
-		uploadqueue = NS::TransferPtr(device->newMTL4CommandQueue());
 		allocationhandler = wi::allocator::make_shared_single<AllocationHandler>();
 		
 		argument_table_desc = NS::TransferPtr(MTL4::ArgumentTableDescriptor::alloc()->init());
@@ -1458,7 +1696,6 @@ using namespace metal_internal;
 			error->release();
 		}
 		assert(allocationhandler->residency_set.get() != nullptr);
-		uploadqueue->addResidencySet(allocationhandler->residency_set.get());
 		allocationhandler->make_resident(descriptor_heap_res.get());
 		allocationhandler->make_resident(descriptor_heap_sam.get());
 		
@@ -1554,6 +1791,8 @@ using namespace metal_internal;
 		queues[QUEUE_COMPUTE].queue->addResidencySet(allocationhandler->residency_set.get());
 		queues[QUEUE_COPY].queue = NS::TransferPtr(device->newMTL4CommandQueue());
 		queues[QUEUE_COPY].queue->addResidencySet(allocationhandler->residency_set.get());
+		queues[QUEUE_VIDEO_DECODE].queue = NS::TransferPtr(device->newMTL4CommandQueue());
+		queues[QUEUE_VIDEO_DECODE].queue->addResidencySet(allocationhandler->residency_set.get());
 		
 		for (uint32_t q = 0; q < QUEUE_COUNT; ++q)
 		{
@@ -1566,6 +1805,39 @@ using namespace metal_internal;
 			}
 		}
 		
+		copyAllocator.init(this);
+
+		// Descriptor safety feature:
+		//	We init null descriptors for bindless index = 0 for access safety
+		//	Because shader compiler sometimes incorrectly loads descriptor outside of safety branch
+		//	Note: these are never freed, this is intentional
+		//	Metal has no null descriptors, so index 0 refers to a texture and a sampler that live as long as the device
+		{
+			int index = allocationhandler->free_bindless_res.back();
+			allocationhandler->free_bindless_res.pop_back();
+			wilog_assert(index == 0, "Descriptor safety feature error: descriptor index must be 0!");
+			TextureDesc desc;
+			desc.width = 1;
+			desc.height = 1;
+			desc.format = Format::R8G8B8A8_UNORM;
+			desc.bind_flags = BindFlag::SHADER_RESOURCE;
+			const uint32_t zero = 0;
+			SubresourceData data;
+			data.data_ptr = &zero;
+			data.row_pitch = sizeof(zero);
+			CreateTexture(&desc, &data, &nullTexture);
+			SetName(&nullTexture, "nullTexture");
+			descriptor_heap_res_data[index] = to_internal(&nullTexture)->srv.entry;
+		}
+		{
+			int index = allocationhandler->free_bindless_sam.back();
+			allocationhandler->free_bindless_sam.pop_back();
+			wilog_assert(index == 0, "Descriptor safety feature error: descriptor index must be 0!");
+			SamplerDesc desc;
+			CreateSampler(&desc, &nullSampler);
+			descriptor_heap_sam_data[index] = to_internal(&nullSampler)->entry;
+		}
+
 		wilog("Created GraphicsDevice_Metal (%d ms)", (int)std::round(timer.elapsed()));
 	}
 	GraphicsDevice_Metal::~GraphicsDevice_Metal()
@@ -1582,13 +1854,13 @@ using namespace metal_internal;
 		
 		swapchain->desc.buffer_count = clamp(desc->buffer_count, 2u, 3u);
 		
-		if (internal_state->layer == nullptr)
+		if (internal_state->layer.get() == nullptr)
 		{
-			internal_state->layer = CA::MetalLayer::layer();
+			internal_state->layer = NS::RetainPtr(CA::MetalLayer::layer());
 			internal_state->layer->setDevice(device.get());
 			internal_state->layer->setMaximumDrawableCount(swapchain->desc.buffer_count);
 			internal_state->layer->setFramebufferOnly(false); // GetBackBuffer() srv
-			wi::apple::SetMetalLayerToWindow(window, internal_state->layer);
+			wi::apple::SetMetalLayerToWindow(window, internal_state->layer.get());
 		}
 		
 		CGSize size = {(CGFloat)desc->width, (CGFloat)desc->height};
@@ -1596,7 +1868,34 @@ using namespace metal_internal;
 		internal_state->layer->setDisplaySyncEnabled(desc->vsync);
 		internal_state->layer->setPixelFormat(_ConvertPixelFormat(desc->format));
 
-		return internal_state->layer != nullptr;
+		if (window != nullptr)
+		{
+			internal_state->window = window;
+		}
+
+		const bool hdr = desc->allow_hdr && IsSwapChainSupportsHDR(swapchain);
+		ColorSpace colorspace = ColorSpace::SRGB;
+		if (hdr)
+		{
+			switch (desc->format)
+			{
+			case Format::R10G10B10A2_UNORM:
+				colorspace = ColorSpace::HDR10_ST2084;
+				break;
+			case Format::R16G16B16A16_FLOAT:
+				colorspace = ColorSpace::HDR_LINEAR;
+				break;
+			default:
+				break;
+			}
+		}
+		internal_state->colorSpace = ColorSpace::SRGB;
+		if (wi::apple::SetMetalLayerColorSpace(internal_state->layer.get(), colorspace))
+		{
+			internal_state->colorSpace = colorspace;
+		}
+
+		return internal_state->layer.get() != nullptr;
 	}
 	bool GraphicsDevice_Metal::CreateBuffer2(const GPUBufferDesc* desc, const std::function<void(void*)>& init_callback, GPUBuffer* buffer, const GPUResource* alias, uint64_t alias_offset) const
 	{
@@ -1614,7 +1913,12 @@ using namespace metal_internal;
 		MTL::ResourceOptions resource_options = {};
 		if (desc->usage == Usage::DEFAULT)
 		{
-			if (aliasing_storage)
+			if (has_flag(desc->misc_flags, ResourceMiscFlag::VIDEO_DECODE))
+			{
+				// VideoToolbox reads the compressed bitstream on the CPU.
+				resource_options |= MTL::ResourceStorageModeShared;
+			}
+			else if (aliasing_storage)
 			{
 				// potentially used for sparse or other private requirement resource
 				resource_options |= MTL::ResourceStorageModePrivate;
@@ -1688,29 +1992,11 @@ using namespace metal_internal;
 		{
 			if (buffer->mapped_data == nullptr)
 			{
-				NS::SharedPtr<MTL::Buffer> uploadbuffer = NS::TransferPtr(device->newBuffer(desc->size, MTL::ResourceStorageModeShared | MTL::ResourceOptionCPUCacheModeWriteCombined));
-				init_callback(uploadbuffer->contents());
-				NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init()); // scoped drain!
-				NS::SharedPtr<MTL4::CommandBuffer> commandbuffer = NS::TransferPtr(device->newCommandBuffer());
-				NS::SharedPtr<MTL4::CommandAllocator> commandallocator = NS::TransferPtr(device->newCommandAllocator());
-				commandbuffer->beginCommandBuffer(commandallocator.get());
-				allocationhandler->destroylocker.lock();
-				allocationhandler->residency_set->addAllocation(uploadbuffer.get());
-				allocationhandler->residency_set->commit();
-				allocationhandler->destroylocker.unlock();
-				MTL4::ComputeCommandEncoder* encoder = commandbuffer->computeCommandEncoder();
-				encoder->copyFromBuffer(uploadbuffer.get(), 0, internal_state->buffer.get(), 0, desc->size);
-				encoder->endEncoding();
-				commandbuffer->endCommandBuffer();
-				MTL4::CommandBuffer* cmds[] = {commandbuffer.get()};
-				uploadqueue->commit(cmds, arraysize(cmds));
-				NS::SharedPtr<MTL::SharedEvent> event = NS::TransferPtr(device->newSharedEvent());
-				event->setSignaledValue(0);
-				uploadqueue->signalEvent(event.get(), 1);
-				event->waitUntilSignaledValue(1, ~0ull);
-				allocationhandler->destroylocker.lock();
-				allocationhandler->residency_set->removeAllocation(uploadbuffer.get());
-				allocationhandler->destroylocker.unlock();
+				NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+				CopyAllocator::CopyCMD cmd = copyAllocator.allocate(desc->size);
+				init_callback(cmd.mapped_data);
+				cmd.encoder->copyFromBuffer(cmd.uploadbuffer.get(), 0, internal_state->buffer.get(), 0, desc->size);
+				copyAllocator.submit(cmd);
 			}
 			else
 			{
@@ -1752,126 +2038,15 @@ using namespace metal_internal;
 
 		texture->desc.mip_levels = GetMipCount(texture->desc);
 		
-		NS::SharedPtr<MTL::TextureDescriptor> descriptor = NS::TransferPtr(MTL::TextureDescriptor::alloc()->init());
-		descriptor->setWidth(desc->width);
-		descriptor->setHeight(desc->height);
-		descriptor->setDepth(desc->depth);
-		descriptor->setArrayLength(desc->array_size);
-		descriptor->setMipmapLevelCount(texture->desc.mip_levels);
-		descriptor->setPixelFormat(_ConvertPixelFormat(desc->format));
-		
-		uint32_t sample_count = desc->sample_count;
-		while (sample_count > 1 && !device->supportsTextureSampleCount(sample_count))
+		NS::SharedPtr<MTL::TextureDescriptor> descriptor = _ConvertTextureDesc(texture->desc, device.get(), textureUlongAtomics);
+		const bool nv12 = texture->desc.format == Format::NV12;
+		if (nv12)
 		{
-			sample_count /= 2;
-		}
-		descriptor->setSampleCount(sample_count);
-		texture->desc.sample_count = sample_count;
-		
-		switch (desc->type)
-		{
-			case TextureDesc::Type::TEXTURE_1D:
-				//descriptor->setTextureType(desc->array_size > 1 ? MTL::TextureType1DArray : MTL::TextureType1D);
-				descriptor->setTextureType(desc->array_size > 1 ? MTL::TextureType2DArray : MTL::TextureType2D); // NOTE: This seems to be broken! Real Texture1D type doesn't work in shaders, but creating Texture2D instead works! Issue FB21629558
-				break;
-			case TextureDesc::Type::TEXTURE_2D:
-				if(desc->sample_count > 1)
-				{
-					descriptor->setTextureType(desc->array_size > 1 ? MTL::TextureType2DMultisampleArray : MTL::TextureType2DMultisample);
-				}
-				else
-				{
-					descriptor->setTextureType(desc->array_size > 1 ? MTL::TextureType2DArray : MTL::TextureType2D);
-				}
-				break;
-			case TextureDesc::Type::TEXTURE_3D:
-				descriptor->setTextureType(MTL::TextureType3D);
-				break;
-			default:
-				break;
-		}
-		if (has_flag(desc->misc_flags, ResourceMiscFlag::TEXTURECUBE))
-		{
-			descriptor->setTextureType(desc->array_size > 6 ? MTL::TextureTypeCubeArray : MTL::TextureTypeCube);
-			descriptor->setArrayLength(desc->array_size / 6);
+			// Metal has no multi-planar NV12 format. Luma is R8 and chroma is a paired RG8 texture.
+			descriptor->setPixelFormat(MTL::PixelFormatR8Unorm);
 		}
 		
-		MTL::ResourceOptions resource_options = {};
-		if (has_flag(desc->misc_flags, ResourceMiscFlag::TRANSIENT_ATTACHMENT))
-		{
-			resource_options |= MTL::ResourceStorageModeMemoryless;
-			descriptor->setStorageMode(MTL::StorageModeMemoryless);
-		}
-		if (desc->usage == Usage::DEFAULT && !CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA))
-		{
-			// Discrete GPU path:
-			resource_options |= MTL::ResourceStorageModePrivate;
-			descriptor->setStorageMode(MTL::StorageModePrivate);
-		}
-		else if (
-				 sparse ||
-				 has_flag(desc->bind_flags, BindFlag::RENDER_TARGET) ||
-				 has_flag(desc->bind_flags, BindFlag::DEPTH_STENCIL) ||
-				 has_flag(desc->bind_flags, BindFlag::UNORDERED_ACCESS)
-				 )
-		{
-			// optimized storage for render efficiency even on UMA GPU:
-			resource_options |= MTL::ResourceStorageModePrivate;
-			descriptor->setStorageMode(MTL::StorageModePrivate);
-		}
-		else if (desc->usage == Usage::UPLOAD)
-		{
-			resource_options |= MTL::ResourceStorageModeShared;
-			resource_options |= MTL::ResourceOptionCPUCacheModeWriteCombined;
-			descriptor->setStorageMode(MTL::StorageModeShared);
-			descriptor->setTextureType(MTL::TextureTypeTextureBuffer);
-		}
-		else if (desc->usage == Usage::READBACK)
-		{
-			resource_options |= MTL::ResourceStorageModeShared;
-			descriptor->setStorageMode(MTL::StorageModeShared);
-			descriptor->setTextureType(MTL::TextureTypeTextureBuffer);
-		}
-		else
-		{
-			// CPU accessible or UMA GPU zero-copy optimized:
-			resource_options |= MTL::ResourceStorageModeShared;
-			descriptor->setStorageMode(MTL::StorageModeShared);
-		}
-		descriptor->setResourceOptions(resource_options);
-		
-		MTL::TextureUsage usage = {};
-		if (has_flag(desc->bind_flags, BindFlag::RENDER_TARGET) || has_flag(desc->bind_flags, BindFlag::DEPTH_STENCIL))
-		{
-			usage |= MTL::TextureUsageRenderTarget;
-		}
-		if (has_flag(desc->bind_flags, BindFlag::UNORDERED_ACCESS))
-		{
-			usage |= MTL::TextureUsageShaderWrite;
-			usage |= MTL::TextureUsageRenderTarget; // support for ClearUAV
-			switch (descriptor->pixelFormat())
-			{
-				case MTL::PixelFormatR32Uint:
-				case MTL::PixelFormatR32Sint:
-					usage |= MTL::TextureUsageShaderAtomic;
-					break;
-				case MTL::PixelFormatRG32Uint:
-					if (textureUlongAtomics) // workaround for: https://github.com/turanszkij/WickedEngine/issues/1597
-					{
-						usage |= MTL::TextureUsageShaderAtomic;
-					}
-					break;
-				default:
-					break;
-			}
-		}
-		if (has_flag(desc->bind_flags, BindFlag::SHADER_RESOURCE))
-		{
-			usage |= MTL::TextureUsageShaderRead;
-		}
-		descriptor->setUsage(usage);
-		
-		descriptor->setAllowGPUOptimizedContents(true);
+		texture->desc.sample_count = (uint32_t)descriptor->sampleCount(); // might be overridden by device descriptor
 		
 		if (sparse)
 		{
@@ -1901,7 +2076,7 @@ using namespace metal_internal;
 			// This is an aliasing storage:
 			MTL::SizeAndAlign sizealign = device->heapTextureSizeAndAlign(descriptor.get());
 			NS::SharedPtr<MTL::HeapDescriptor> heap_desc = NS::TransferPtr(MTL::HeapDescriptor::alloc()->init());
-			heap_desc->setResourceOptions(resource_options);
+			heap_desc->setResourceOptions(descriptor->resourceOptions());
 			heap_desc->setSize(sizealign.size);
 			heap_desc->setType(MTL::HeapTypePlacement);
 			heap_desc->setMaxCompatiblePlacementSparsePageSize(sparse_page_size);
@@ -1930,7 +2105,7 @@ using namespace metal_internal;
 				// Note: we are creating a buffer instead of linear image because linear image cannot have mips
 				//	With a buffer, we can tightly pack mips linearly into a buffer so it won't have that limitation
 				const size_t buffersize = ComputeTextureMemorySizeInBytes(*desc);
-				internal_state->buffer = NS::TransferPtr(device->newBuffer(buffersize, resource_options));
+				internal_state->buffer = NS::TransferPtr(device->newBuffer(buffersize, descriptor->resourceOptions()));
 				allocationhandler->make_resident(internal_state->buffer.get());
 				
 				texture->mapped_data = internal_state->buffer->contents();
@@ -1952,14 +2127,30 @@ using namespace metal_internal;
 			allocationhandler->make_resident(internal_state->texture.get());
 			assert(internal_state->texture->isSparse() == sparse);
 		}
+		if (nv12 && internal_state->texture.get() != nullptr)
+		{
+			NS::SharedPtr<MTL::TextureDescriptor> chroma_desc = NS::TransferPtr(MTL::TextureDescriptor::alloc()->init());
+			chroma_desc->setTextureType(descriptor->textureType());
+			chroma_desc->setWidth(std::max(1u, texture->desc.width / 2));
+			chroma_desc->setHeight(std::max(1u, texture->desc.height / 2));
+			chroma_desc->setDepth(1);
+			chroma_desc->setArrayLength(descriptor->arrayLength());
+			chroma_desc->setMipmapLevelCount(1);
+			chroma_desc->setPixelFormat(MTL::PixelFormatRG8Unorm);
+			chroma_desc->setSampleCount(1);
+			chroma_desc->setResourceOptions(descriptor->resourceOptions());
+			chroma_desc->setStorageMode(descriptor->storageMode());
+			chroma_desc->setUsage(descriptor->usage() | MTL::TextureUsageShaderRead);
+			internal_state->texture_chroma = NS::TransferPtr(device->newTexture(chroma_desc.get()));
+			allocationhandler->make_resident(internal_state->texture_chroma.get());
+			if (internal_state->texture_chroma.get() == nullptr)
+				return false;
+		}
 		
 		if (initial_data != nullptr)
 		{
-			NS::SharedPtr<MTL4::CommandAllocator> commandallocator;
-			NS::SharedPtr<MTL4::CommandBuffer> commandbuffer;
-			MTL4::ComputeCommandEncoder* encoder = nullptr;
-			NS::SharedPtr<MTL::Buffer> uploadbuffer;
 			NS::SharedPtr<NS::AutoreleasePool> autorelease_pool; // scoped drain!
+			CopyAllocator::CopyCMD cmd;
 			uint8_t* upload_data = nullptr;
 			if (internal_state->buffer.get() != nullptr)
 			{
@@ -1969,16 +2160,8 @@ using namespace metal_internal;
 			else if (descriptor->storageMode() == MTL::StorageModePrivate)
 			{
 				autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
-				uploadbuffer = NS::TransferPtr(device->newBuffer(internal_state->texture->allocatedSize(), MTL::ResourceStorageModeShared | MTL::ResourceOptionCPUCacheModeWriteCombined));
-				upload_data = (uint8_t*)uploadbuffer->contents();
-				commandallocator = NS::TransferPtr(device->newCommandAllocator());
-				commandbuffer = NS::TransferPtr(device->newCommandBuffer());
-				commandbuffer->beginCommandBuffer(commandallocator.get());
-				allocationhandler->destroylocker.lock();
-				allocationhandler->residency_set->addAllocation(uploadbuffer.get());
-				allocationhandler->residency_set->commit();
-				allocationhandler->destroylocker.unlock();
-				encoder = commandbuffer->computeCommandEncoder();
+				cmd = copyAllocator.allocate(internal_state->texture->allocatedSize());
+				upload_data = cmd.mapped_data;
 			}
 			
 			const uint32_t data_stride = GetFormatStride(desc->format);
@@ -2000,7 +2183,21 @@ using namespace metal_internal;
 					region.size.width = width;
 					region.size.height = height;
 					region.size.depth = depth;
-					if (internal_state->buffer.get() != nullptr)
+					if (subresourceData.data_ptr == nullptr)
+					{
+						// skip initialization of this subresource
+						if (descriptor->storageMode() == MTL::StorageModePrivate)
+						{
+							width = std::max(1u, width / 2);
+							height = std::max(1u, height / 2);
+						}
+						else if (internal_state->buffer.get() == nullptr)
+						{
+							width = std::max(block_size, width / 2);
+							height = std::max(block_size, height / 2);
+						}
+					}
+					else if (internal_state->buffer.get() != nullptr)
 					{
 						// readback or upload, linear memory:
 						std::memcpy(upload_data + src_offset, subresourceData.data_ptr, datasize);
@@ -2013,7 +2210,7 @@ using namespace metal_internal;
 						size.width = width;
 						size.height = height;
 						size.depth = depth;
-						encoder->copyFromBuffer(uploadbuffer.get(), src_offset, subresourceData.row_pitch, subresourceData.slice_pitch, size, internal_state->texture.get(), slice, mip, origin);
+						cmd.encoder->copyFromBuffer(cmd.uploadbuffer.get(), src_offset, subresourceData.row_pitch, subresourceData.slice_pitch, size, internal_state->texture.get(), slice, mip, origin);
 						width = std::max(1u, width / 2);
 						height = std::max(1u, height / 2);
 					}
@@ -2028,19 +2225,9 @@ using namespace metal_internal;
 				}
 			}
 			
-			if (commandbuffer.get() != nullptr)
+			if (cmd.IsValid())
 			{
-				encoder->endEncoding();
-				commandbuffer->endCommandBuffer();
-				MTL4::CommandBuffer* cmds[] = {commandbuffer.get()};
-				uploadqueue->commit(cmds, arraysize(cmds));
-				NS::SharedPtr<MTL::SharedEvent> event = NS::TransferPtr(device->newSharedEvent());
-				event->setSignaledValue(0);
-				uploadqueue->signalEvent(event.get(), 1);
-				event->waitUntilSignaledValue(1, ~0ull);
-				allocationhandler->destroylocker.lock();
-				allocationhandler->residency_set->removeAllocation(uploadbuffer.get());
-				allocationhandler->destroylocker.unlock();
+				copyAllocator.submit(cmd);
 			}
 		}
 		
@@ -2346,27 +2533,18 @@ using namespace metal_internal;
 			auto shader_internal = to_internal(desc->vs);
 			internal_state->descriptor->setVertexFunction(shader_internal->function.get());
 			internal_state->needs_draw_params = shader_internal->additional_data.needs_draw_params;
-			internal_state->gs_desc.vertexLibrary = shader_internal->library.get();
-			internal_state->gs_desc.vertexFunctionName = "main";
-			internal_state->gs_desc.stageInLibrary = shader_internal->library.get();
-			internal_state->gs_desc.pipelineConfig.gsVertexSizeInBytes = shader_internal->additional_data.vertex_output_size_in_bytes;
 		}
 		if (desc->ds != nullptr)
 		{
-			return false; // TODO
+			return false; // not planned to support
 		}
 		if (desc->hs != nullptr)
 		{
-			return false; // TODO
+			return false; // not planned to support
 		}
 		if (desc->gs != nullptr)
 		{
-			internal_state->ms_descriptor = NS::TransferPtr(MTL::MeshRenderPipelineDescriptor::alloc()->init());
-			auto shader_internal = to_internal(desc->gs);
-			internal_state->gs_desc.basePipelineDescriptor = internal_state->ms_descriptor.get();
-			internal_state->gs_desc.geometryLibrary = shader_internal->library.get();
-			internal_state->gs_desc.geometryFunctionName = "main";
-			internal_state->gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup = shader_internal->additional_data.max_input_primitives_per_mesh_threadgroup;
+			return false; // not planned to support
 		}
 		if (desc->ms != nullptr)
 		{
@@ -2388,8 +2566,6 @@ using namespace metal_internal;
 				internal_state->descriptor->setFragmentFunction(shader_internal->function.get());
 			else
 				internal_state->ms_descriptor->setFragmentFunction(shader_internal->function.get());
-			internal_state->gs_desc.fragmentLibrary = shader_internal->library.get();
-			internal_state->gs_desc.fragmentFunctionName = "main";
 		}
 		
 		NS::SharedPtr<MTL::VertexDescriptor> vertex_descriptor;
@@ -2557,9 +2733,7 @@ using namespace metal_internal;
 			
 			MTL::AutoreleasedRenderPipelineReflection* reflection = nullptr;
 			NS::Error* error = nullptr;
-			if (internal_state->gs_desc.basePipelineDescriptor != nullptr)
-				internal_state->render_pipeline = NS::TransferPtr(IRRuntimeNewGeometryEmulationPipeline(device.get(), &internal_state->gs_desc, &error));
-			else if (internal_state->descriptor.get() != nullptr)
+			if (internal_state->descriptor.get() != nullptr)
 				internal_state->render_pipeline = NS::TransferPtr(device->newRenderPipelineState(internal_state->descriptor.get(), &error));
 			else
 				internal_state->render_pipeline = NS::TransferPtr(device->newRenderPipelineState(internal_state->ms_descriptor.get(), MTL::PipelineOptionNone, reflection, &error));
@@ -2713,8 +2887,108 @@ using namespace metal_internal;
 	}
 	bool GraphicsDevice_Metal::CreateVideoDecoder(const VideoDesc* desc, VideoDecoder* video_decoder) const
 	{
-		// TODO
-		return false;
+		if (desc == nullptr || video_decoder == nullptr)
+			return false;
+		if (desc->profile != VideoProfile::H264 || !CheckCapability(GraphicsDeviceCapability::VIDEO_DECODE_H264))
+			return false;
+		if (desc->format != Format::NV12 || desc->width == 0 || desc->height == 0)
+			return false;
+		if (desc->sps_count == 0 || desc->pps_count == 0 || desc->sps_datas == nullptr || desc->pps_datas == nullptr)
+			return false;
+		const h264::SPS* sps_array = (const h264::SPS*)desc->sps_datas;
+		const h264::PPS* pps_array = (const h264::PPS*)desc->pps_datas;
+		if (sps_array->bit_depth_luma_minus8 != 0 || sps_array->bit_depth_chroma_minus8 != 0 || sps_array->chroma_format_idc > 1)
+		{
+			wilog_error("Metal H264 decoder supports 8-bit 4:2:0 only");
+			return false;
+		}
+
+		constexpr size_t kMaxParameterSets = 32;
+		if (desc->sps_count + desc->pps_count > kMaxParameterSets)
+			return false;
+
+		unsigned char parameter_bytes[4096];
+		int parameter_used = 0;
+		size_t parameter_offsets[kMaxParameterSets];
+		size_t parameter_sizes[kMaxParameterSets];
+		size_t parameter_count = 0;
+		for (size_t i = 0; i < desc->sps_count; ++i)
+		{
+			const int written = h264::write_sps(&sps_array[i], parameter_bytes + parameter_used, (int)sizeof(parameter_bytes) - parameter_used);
+			if (written <= 0)
+			{
+				wilog_error("Metal H264 decoder could not write SPS");
+				return false;
+			}
+			parameter_offsets[parameter_count] = (size_t)parameter_used;
+			parameter_sizes[parameter_count] = (size_t)written;
+			parameter_used += written;
+			++parameter_count;
+		}
+		for (size_t i = 0; i < desc->pps_count; ++i)
+		{
+			const int written = h264::write_pps(&pps_array[i], parameter_bytes + parameter_used, (int)sizeof(parameter_bytes) - parameter_used);
+			if (written <= 0)
+			{
+				wilog_error("Metal H264 decoder could not write PPS");
+				return false;
+			}
+			parameter_offsets[parameter_count] = (size_t)parameter_used;
+			parameter_sizes[parameter_count] = (size_t)written;
+			parameter_used += written;
+			++parameter_count;
+		}
+		const uint8_t* parameter_sets[kMaxParameterSets];
+		for (size_t i = 0; i < parameter_count; ++i)
+			parameter_sets[i] = parameter_bytes + parameter_offsets[i];
+		CMVideoFormatDescriptionRef format_desc = nullptr;
+		const OSStatus format_status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+			kCFAllocatorDefault,
+			parameter_count,
+			parameter_sets,
+			parameter_sizes,
+			4,
+			&format_desc
+		);
+		if (format_status != noErr || format_desc == nullptr)
+		{
+			if (format_desc != nullptr)
+				CFRelease(format_desc);
+			wilog_error("CMVideoFormatDescriptionCreateFromH264ParameterSets failed (%d)", (int)format_status);
+			return false;
+		}
+
+		// Age 0 disables eviction. Retained CVMetalTextures keep each surface alive until the GPU copy retires.
+		CVMetalTextureCacheRef texture_cache = nullptr;
+		double texture_age = 0;
+		CFNumberRef age_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &texture_age);
+		const void* cache_keys[] = { kCVMetalTextureCacheMaximumTextureAgeKey };
+		const void* cache_values[] = { age_num };
+		CFDictionaryRef cache_attrs = age_num != nullptr ? CFDictionaryCreate(kCFAllocatorDefault, cache_keys, cache_values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : nullptr;
+		const CVReturn cache_status = CVMetalTextureCacheCreate(kCFAllocatorDefault, cache_attrs, device.get(), nullptr, &texture_cache);
+		if (cache_attrs != nullptr)
+			CFRelease(cache_attrs);
+		if (age_num != nullptr)
+			CFRelease(age_num);
+		if (cache_status != kCVReturnSuccess || texture_cache == nullptr)
+		{
+			if (texture_cache != nullptr)
+				CFRelease((CFTypeRef)texture_cache);
+			CFRelease(format_desc);
+			wilog_error("CVMetalTextureCacheCreate failed (%d)", (int)cache_status);
+			return false;
+		}
+
+		auto internal_state = wi::allocator::make_shared<VideoDecoder_Metal>();
+		internal_state->allocationhandler = allocationhandler;
+		internal_state->format_desc = format_desc;
+		internal_state->texture_cache = texture_cache;
+		internal_state->sample_bytes.reserve((size_t)desc->width * (size_t)desc->height);
+		internal_state->pending_copies.reserve(GraphicsDevice::GetBufferCount() + 1);
+		video_decoder->internal_state = internal_state;
+		video_decoder->desc = *desc;
+		video_decoder->support = VideoDecoderSupportFlags::DPB_AND_OUTPUT_COINCIDE;
+		return true;
 	}
 
 	int GraphicsDevice_Metal::CreateSubresource(Texture* texture, SubresourceType type, uint32_t firstSlice, uint32_t sliceCount, uint32_t firstMip, uint32_t mipCount, const Format* format_change, const ImageAspect* aspect, const Swizzle* swizzle, float min_lod_clamp) const
@@ -2726,14 +3000,31 @@ using namespace metal_internal;
 		{
 			format = *format_change;
 		}
+
+		MTL::Texture* src_texture = internal_state->texture.get();
+		if (texture->GetDesc().format == Format::NV12)
+		{
+			const bool chroma = (aspect != nullptr && *aspect == ImageAspect::CHROMINANCE) || format == Format::R8G8_UNORM;
+			if (chroma)
+			{
+				src_texture = internal_state->texture_chroma.get();
+				if (format == Format::NV12)
+					format = Format::R8G8_UNORM;
+			}
+			else if (format == Format::NV12)
+			{
+				format = Format::R8_UNORM;
+			}
+		}
 		
 		const MTL::PixelFormat pixelformat = _ConvertPixelFormat(format);
 		assert(pixelformat != MTL::PixelFormatInvalid);
+		assert(src_texture != nullptr);
 		
 		sliceCount = std::min(sliceCount, texture->desc.array_size - firstSlice);
 		mipCount = std::min(mipCount, texture->desc.mip_levels - firstMip);
 		
-		MTL::TextureType texture_type = internal_state->texture->textureType();
+		MTL::TextureType texture_type = src_texture->textureType();
 		if (type != SubresourceType::SRV &&
 			(texture_type == MTL::TextureTypeCube || texture_type == MTL::TextureTypeCubeArray)
 			)
@@ -2775,10 +3066,10 @@ using namespace metal_internal;
 						auto& subresource = internal_state->srv;
 						subresource.index = allocationhandler->allocate_resource_index();
 #ifdef USE_TEXTURE_VIEW_POOL
-						MTL::ResourceID resourceID = texture_view_pool->setTextureView(internal_state->texture.get(), view_desc.get(), subresource.index);
+						MTL::ResourceID resourceID = texture_view_pool->setTextureView(src_texture, view_desc.get(), subresource.index);
 						subresource.entry = create_entry(resourceID, min_lod_clamp);
 #else
-						subresource.view = NS::TransferPtr(internal_state->texture->newTextureView(view_desc.get()));
+						subresource.view = NS::TransferPtr(src_texture->newTextureView(view_desc.get()));
 						subresource.entry = create_entry(subresource.view.get());
 #endif // USE_TEXTURE_VIEW_POOL
 						std::memcpy(descriptor_heap_res_data + subresource.index, &subresource.entry, sizeof(subresource.entry));
@@ -2793,10 +3084,10 @@ using namespace metal_internal;
 						auto& subresource = internal_state->subresources_srv.emplace_back();
 						subresource.index = allocationhandler->allocate_resource_index();
 #ifdef USE_TEXTURE_VIEW_POOL
-						MTL::ResourceID resourceID = texture_view_pool->setTextureView(internal_state->texture.get(), view_desc.get(), subresource.index);
+						MTL::ResourceID resourceID = texture_view_pool->setTextureView(src_texture, view_desc.get(), subresource.index);
 						subresource.entry = create_entry(resourceID, min_lod_clamp);
 #else
-						subresource.view = NS::TransferPtr(internal_state->texture->newTextureView(view_desc.get()));
+						subresource.view = NS::TransferPtr(src_texture->newTextureView(view_desc.get()));
 						subresource.entry = create_entry(subresource.view.get());
 #endif // USE_TEXTURE_VIEW_POOL
 						std::memcpy(descriptor_heap_res_data + subresource.index, &subresource.entry, sizeof(subresource.entry));
@@ -2816,10 +3107,10 @@ using namespace metal_internal;
 						auto& subresource = internal_state->uav;
 						subresource.index = allocationhandler->allocate_resource_index();
 #ifdef USE_TEXTURE_VIEW_POOL
-						MTL::ResourceID resourceID = texture_view_pool->setTextureView(internal_state->texture.get(), view_desc.get(), subresource.index);
+						MTL::ResourceID resourceID = texture_view_pool->setTextureView(src_texture, view_desc.get(), subresource.index);
 						subresource.entry = create_entry(resourceID, min_lod_clamp);
 #else
-						subresource.view = NS::TransferPtr(internal_state->texture->newTextureView(view_desc.get()));
+						subresource.view = NS::TransferPtr(src_texture->newTextureView(view_desc.get()));
 						subresource.entry = create_entry(subresource.view.get());
 #endif // USE_TEXTURE_VIEW_POOL
 						std::memcpy(descriptor_heap_res_data + subresource.index, &subresource.entry, sizeof(subresource.entry));
@@ -2834,10 +3125,10 @@ using namespace metal_internal;
 						auto& subresource = internal_state->subresources_uav.emplace_back();
 						subresource.index = allocationhandler->allocate_resource_index();
 #ifdef USE_TEXTURE_VIEW_POOL
-						MTL::ResourceID resourceID = texture_view_pool->setTextureView(internal_state->texture.get(), view_desc.get(), subresource.index);
+						MTL::ResourceID resourceID = texture_view_pool->setTextureView(src_texture, view_desc.get(), subresource.index);
 						subresource.entry = create_entry(resourceID, min_lod_clamp);
 #else
-						subresource.view = NS::TransferPtr(internal_state->texture->newTextureView(view_desc.get()));
+						subresource.view = NS::TransferPtr(src_texture->newTextureView(view_desc.get()));
 						subresource.entry = create_entry(subresource.view.get());
 #endif // USE_TEXTURE_VIEW_POOL
 						std::memcpy(descriptor_heap_res_data + subresource.index, &subresource.entry, sizeof(subresource.entry));
@@ -3162,6 +3453,8 @@ using namespace metal_internal;
 		{
 			auto internal_state = to_internal<Texture>(pResource);
 			internal_state->texture->setLabel(str.get());
+			if (internal_state->texture_chroma.get() != nullptr)
+				internal_state->texture_chroma->setLabel(str.get());
 		}
 		else if (pResource->IsBuffer())
 		{
@@ -3181,6 +3474,16 @@ using namespace metal_internal;
 		NS::SharedPtr<NS::String> str = NS::TransferPtr(NS::String::alloc()->init(name, NS::UTF8StringEncoding));
 		auto internal_state = to_internal(shader);
 		internal_state->library->setLabel(str.get());
+	}
+
+	SizeAlignment GraphicsDevice_Metal::GetDeviceTextureMemoryRequirements(const TextureDesc* desc) const
+	{
+		NS::SharedPtr<MTL::TextureDescriptor> descriptor = _ConvertTextureDesc(*desc, device.get(), textureUlongAtomics);
+		MTL::SizeAndAlign sizealign = device->heapTextureSizeAndAlign(descriptor.get());
+		SizeAlignment ret;
+		ret.size = sizealign.size;
+		ret.alignment = sizealign.align;
+		return ret;
 	}
 
 	CommandList GraphicsDevice_Metal::BeginCommandList(QUEUE_TYPE queue)
@@ -3374,6 +3677,16 @@ using namespace metal_internal;
 		}
 		
 		allocationhandler->Update(FRAMECOUNT, BUFFERCOUNT);
+		
+		// Reusing completed async copies:
+		{
+			std::scoped_lock lck(copyAllocator.locker);
+			while (!copyAllocator.async_worklist.empty() && copyAllocator.async_worklist.front().event->signaledValue() >= copyAllocator.async_worklist.front().fenceValue)
+			{
+				copyAllocator.freelist.push_back(std::move(copyAllocator.async_worklist.front()));
+				copyAllocator.async_worklist.pop_front();
+			}
+		}
 	}
 
 	void GraphicsDevice_Metal::WaitForGPU() const
@@ -3387,6 +3700,10 @@ using namespace metal_internal;
 			queue.queue->signalEvent(event.get(), 1);
 			event->waitUntilSignaledValue(1, ~0ull);
 		}
+
+		event->setSignaledValue(0);
+		copyAllocator.uploadqueue->signalEvent(event.get(), 1);
+		event->waitUntilSignaledValue(1, ~0ull);
 	}
 	void GraphicsDevice_Metal::ClearPipelineStateCache()
 	{
@@ -3424,8 +3741,10 @@ using namespace metal_internal;
 	}
 	bool GraphicsDevice_Metal::IsSwapChainSupportsHDR(const SwapChain* swapchain) const
 	{
-		// TODO
-		return false;
+		auto internal_state = to_internal(swapchain);
+		if (internal_state == nullptr || internal_state->window == nullptr)
+			return false;
+		return wi::apple::IsWindowHDRCapable(internal_state->window);
 	}
 
 	void GraphicsDevice_Metal::SparseUpdate(QUEUE_TYPE queue, const SparseUpdateCommand* commands, uint32_t command_count)
@@ -3487,6 +3806,41 @@ using namespace metal_internal;
 		commandqueue->signalEvent(event.get(), 1);
 		event->waitUntilSignaledValue(1, ~0ull);
 #endif
+	}
+
+	void GraphicsDevice_Metal::CopyBufferAsync(const GPUBufferCopyCommand* commands, uint32_t command_count, const char* name) const
+	{
+		NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init()); // scoped drain!
+		
+		CopyAllocator::CopyCMD cmd = copyAllocator.allocate(0);
+		
+		for (uint32_t i = 0; i < command_count; ++i)
+		{
+			const GPUBufferCopyCommand& command = commands[i];
+			auto dst_internal = to_internal(command.dst);
+			auto src_internal = to_internal(command.src);
+			cmd.encoder->copyFromBuffer(src_internal->buffer.get(), command.src_offset, dst_internal->buffer.get(), command.dst_offset, command.size);
+		}
+
+		copyAllocator.submit(cmd, false);
+	}
+	void GraphicsDevice_Metal::CopyTextureAsync(const TextureCopyCommand* commands, uint32_t command_count, const char* name) const
+	{
+		if (command_count == 0)
+			return;
+		NS::SharedPtr<NS::AutoreleasePool> autorelease_pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init()); // scoped drain!
+
+		CopyAllocator::CopyCMD cmd = copyAllocator.allocate(0);
+
+		for (uint32_t i = 0; i < command_count; ++i)
+		{
+			const TextureCopyCommand& command = commands[i];
+			auto dst_internal = to_internal(command.dst);
+			auto src_internal = to_internal(command.src);
+			cmd.encoder->copyFromTexture(src_internal->texture.get(), command.src_slice, command.src_mip, dst_internal->texture.get(), command.dst_slice, command.dst_mip, 1, 1);
+		}
+
+		copyAllocator.submit(cmd, false);
 	}
 
 	void GraphicsDevice_Metal::WaitCommandList(CommandList cmd, CommandList wait_for)
@@ -3654,9 +4008,12 @@ using namespace metal_internal;
 					{
 						stencil_attachment_descriptor = NS::TransferPtr(MTL::RenderPassStencilAttachmentDescriptor::alloc()->init());
 						stencil_attachment_descriptor->setTexture(internal_state->texture.get());
+						stencil_attachment_descriptor->setLevel(subresource.firstMip);
+						stencil_attachment_descriptor->setSlice(subresource.firstSlice);
 						stencil_attachment_descriptor->setClearStencil(image.texture->desc.clear.depth_stencil.stencil);
 						stencil_attachment_descriptor->setLoadAction(load_action);
 						stencil_attachment_descriptor->setStoreAction(store_action);
+						stencil_attachment_descriptor->setResolveTexture(nullptr);
 						descriptor->setStencilAttachment(stencil_attachment_descriptor.get());
 					}
 					break;
@@ -3676,11 +4033,37 @@ using namespace metal_internal;
 				case RenderPassImage::Type::RESOLVE_DEPTH:
 				{
 					Texture_Metal::Subresource& subresource = image.subresource < 0 ? internal_state->dsv : internal_state->subresources_dsv[image.subresource];
-					depth_attachment_descriptor->setResolveTexture(internal_state->texture.get());
-					depth_attachment_descriptor->setResolveLevel(subresource.firstMip);
-					depth_attachment_descriptor->setResolveSlice(subresource.firstSlice);
-					depth_attachment_descriptor->setStoreAction(depth_attachment_descriptor->storeAction() == MTL::StoreActionStore ? MTL::StoreActionStoreAndMultisampleResolve : MTL::StoreActionMultisampleResolve);
-					descriptor->setDepthAttachment(depth_attachment_descriptor.get());
+					if (image.depth_resolve_mode != RenderPassImage::DepthResolveMode::None)
+					{
+						depth_attachment_descriptor->setResolveTexture(internal_state->texture.get());
+						depth_attachment_descriptor->setResolveLevel(subresource.firstMip);
+						depth_attachment_descriptor->setResolveSlice(subresource.firstSlice);
+						switch (image.depth_resolve_mode)
+						{
+						default:
+						case RenderPassImage::DepthResolveMode::Min:
+							depth_attachment_descriptor->setDepthResolveFilter(MTL::MultisampleDepthResolveFilterMin);
+							break;
+						case RenderPassImage::DepthResolveMode::Max:
+							depth_attachment_descriptor->setDepthResolveFilter(MTL::MultisampleDepthResolveFilterMax);
+							break;
+						}
+						depth_attachment_descriptor->setStoreAction(depth_attachment_descriptor->storeAction() == MTL::StoreActionStore ? MTL::StoreActionStoreAndMultisampleResolve : MTL::StoreActionMultisampleResolve);
+						descriptor->setDepthAttachment(depth_attachment_descriptor.get());
+					}
+					if (image.stencil_resolve_mode != RenderPassImage::StencilResolveMode::None && stencil_attachment_descriptor)
+					{
+						stencil_attachment_descriptor->setResolveTexture(internal_state->texture.get());
+						stencil_attachment_descriptor->setResolveLevel(subresource.firstMip);
+						stencil_attachment_descriptor->setResolveSlice(subresource.firstSlice);
+						stencil_attachment_descriptor->setStencilResolveFilter(
+							image.depth_resolve_mode != RenderPassImage::DepthResolveMode::None ?
+							MTL::MultisampleStencilResolveFilterDepthResolvedSample :
+							MTL::MultisampleStencilResolveFilterSample0
+						);
+						stencil_attachment_descriptor->setStoreAction(stencil_attachment_descriptor->storeAction() == MTL::StoreActionStore ? MTL::StoreActionStoreAndMultisampleResolve : MTL::StoreActionMultisampleResolve);
+						descriptor->setStencilAttachment(stencil_attachment_descriptor.get());
+					}
 					break;
 				}
 				default:
@@ -3912,7 +4295,6 @@ using namespace metal_internal;
 		commandlist.drawargs_required = internal_state->needs_draw_params;
 		commandlist.numthreads_as = internal_state->numthreads_as;
 		commandlist.numthreads_ms = internal_state->numthreads_ms;
-		commandlist.gs_desc = internal_state->gs_desc;
 	}
 	void GraphicsDevice_Metal::BindComputeShader(const Shader* cs, CommandList cmd)
 	{
@@ -3931,54 +4313,13 @@ using namespace metal_internal;
 		CommandList_Metal& commandlist = GetCommandList(cmd);
 		// No valid pipeline bound (its shader failed to load, so the bind/validate was
 		// skipped). Issuing the draw would hit Metal's drawPrimitives with no pipeline set
-		// and crash inside the driver. Skip the draw — it simply renders nothing.
+		// and crash inside the driver. Skip the draw: it simply renders nothing.
 		if (commandlist.active_pso == nullptr || !commandlist.active_pso->IsValid())
 		{
-			return; // no valid pipeline bound — skip draw (would crash Metal's drawPrimitives)
-		}
-
-		if (commandlist.gs_desc.basePipelineDescriptor != nullptr)
-		{
-			// IRRuntimeDrawPrimitivesGeometryEmulation Metal4 port:
-			IRRuntimeDrawInfo drawInfo = IRRuntimeCalculateDrawInfoForGSEmulation(commandlist.ir_primitive_type,
-																				  (indextype_t)-1,
-																				  commandlist.gs_desc.pipelineConfig.gsVertexSizeInBytes,
-																				  commandlist.gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup,
-																				  1);
-			drawInfo.indexType = kIRNonIndexedDraw;
-			
-			mtlsize_t objectThreadgroupCount = IRRuntimeCalculateObjectTgCountForTessellationAndGeometryEmulation(vertexCount,
-																												  drawInfo.objectThreadgroupVertexStride,
-																												  commandlist.ir_primitive_type,
-																												  1);
-			
-			uint32_t objectThreadgroupSize,meshThreadgroupSize;
-			IRRuntimeCalculateThreadgroupSizeForGeometry(commandlist.ir_primitive_type,
-														 commandlist.gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup,
-														 drawInfo.objectThreadgroupVertexStride,
-														 &objectThreadgroupSize,
-														 &meshThreadgroupSize);
-			
-			IRRuntimeDrawArgument da = {
-				.vertexCountPerInstance = vertexCount,
-				.instanceCount = 1,
-				.startVertexLocation = startVertexLocation,
-				.startInstanceLocation = 0
-			};
-			IRRuntimeDrawParams dp = { .draw = da };
-			
-			auto alloc = AllocateGPU(sizeof(drawInfo), cmd);
-			std::memcpy(alloc.data, &drawInfo, sizeof(drawInfo));
-			commandlist.argument_table->setAddress(to_internal(&alloc.buffer)->gpu_address + alloc.offset, kIRArgumentBufferUniformsBindPoint);
-			alloc = AllocateGPU(sizeof(dp), cmd);
-			std::memcpy(alloc.data, &dp, sizeof(dp));
-			commandlist.argument_table->setAddress(to_internal(&alloc.buffer)->gpu_address + alloc.offset, kIRArgumentBufferDrawArgumentsBindPoint);
-			
-			predraw(cmd);
-			commandlist.render_encoder->drawMeshThreadgroups(objectThreadgroupCount, MTL::Size::Make(objectThreadgroupSize, 1, 1), MTL::Size::Make(meshThreadgroupSize, 1, 1));
 			return;
 		}
-		else if (commandlist.drawargs_required)
+
+		if (commandlist.drawargs_required)
 		{
 			commandlist.dirty_drawargs = true;
 			IRRuntimeDrawArgument da = {
@@ -4006,53 +4347,10 @@ using namespace metal_internal;
 		{
 			return; // no valid pipeline bound — skip draw (see Draw())
 		}
-const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
+		const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
 		const uint64_t indexBufferOffset = startIndexLocation * index_stride;
 		
-		if (commandlist.gs_desc.basePipelineDescriptor != nullptr)
-		{
-			// IRRuntimeDrawIndexedPrimitivesGeometryEmulation Metal4 port:
-			IRRuntimeDrawInfo drawInfo = IRRuntimeCalculateDrawInfoForGSEmulation(commandlist.ir_primitive_type,
-																				  commandlist.index_type,
-																				  commandlist.gs_desc.pipelineConfig.gsVertexSizeInBytes,
-																				  commandlist.gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup,
-																				  1);
-			
-			mtlsize_t objectThreadgroupCount = IRRuntimeCalculateObjectTgCountForTessellationAndGeometryEmulation(indexCount,
-																												  drawInfo.objectThreadgroupVertexStride,
-																												  commandlist.ir_primitive_type,
-																												  1);
-			
-			uint32_t objectThreadgroupSize,meshThreadgroupSize;
-			IRRuntimeCalculateThreadgroupSizeForGeometry(commandlist.ir_primitive_type,
-														 commandlist.gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup,
-														 drawInfo.objectThreadgroupVertexStride,
-														 &objectThreadgroupSize,
-														 &meshThreadgroupSize);
-			
-			IRRuntimeDrawIndexedArgument da = {
-				.indexCountPerInstance = indexCount,
-				.instanceCount = 1,
-				.startIndexLocation = startIndexLocation,
-				.baseVertexLocation = baseVertexLocation,
-				.startInstanceLocation = 0
-			};
-			IRRuntimeDrawParams dp = { .drawIndexed = da };
-			
-			drawInfo.indexBuffer = commandlist.index_buffer.bufferAddress + indexBufferOffset;
-			
-			auto alloc = AllocateGPU(sizeof(drawInfo), cmd);
-			std::memcpy(alloc.data, &drawInfo, sizeof(drawInfo));
-			commandlist.argument_table->setAddress(to_internal(&alloc.buffer)->gpu_address + alloc.offset, kIRArgumentBufferUniformsBindPoint);
-			alloc = AllocateGPU(sizeof(dp), cmd);
-			std::memcpy(alloc.data, &dp, sizeof(dp));
-			commandlist.argument_table->setAddress(to_internal(&alloc.buffer)->gpu_address + alloc.offset, kIRArgumentBufferDrawArgumentsBindPoint);
-			
-			predraw(cmd);
-			commandlist.render_encoder->drawMeshThreadgroups(objectThreadgroupCount, MTL::Size::Make(objectThreadgroupSize, 1, 1), MTL::Size::Make(meshThreadgroupSize, 1, 1));
-			return;
-		}
-		else if (commandlist.drawargs_required)
+		if (commandlist.drawargs_required)
 		{
 			commandlist.dirty_drawargs = true;
 			IRRuntimeDrawIndexedArgument da = {
@@ -4079,50 +4377,11 @@ const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? s
 	{
 		CommandList_Metal& commandlist = GetCommandList(cmd);
 		if (commandlist.active_pso == nullptr || !commandlist.active_pso->IsValid())
-			return; // no valid pipeline bound — skip draw (see Draw())
-
-		if (commandlist.gs_desc.basePipelineDescriptor != nullptr)
 		{
-			// IRRuntimeDrawPrimitivesGeometryEmulation Metal4 port:
-			IRRuntimeDrawInfo drawInfo = IRRuntimeCalculateDrawInfoForGSEmulation(commandlist.ir_primitive_type,
-																				  (indextype_t)-1,
-																				  commandlist.gs_desc.pipelineConfig.gsVertexSizeInBytes,
-																				  commandlist.gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup,
-																				  instanceCount);
-			drawInfo.indexType = kIRNonIndexedDraw;
-			
-			mtlsize_t objectThreadgroupCount = IRRuntimeCalculateObjectTgCountForTessellationAndGeometryEmulation(vertexCount,
-																												  drawInfo.objectThreadgroupVertexStride,
-																												  commandlist.ir_primitive_type,
-																												  instanceCount);
-			
-			uint32_t objectThreadgroupSize,meshThreadgroupSize;
-			IRRuntimeCalculateThreadgroupSizeForGeometry(commandlist.ir_primitive_type,
-														 commandlist.gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup,
-														 drawInfo.objectThreadgroupVertexStride,
-														 &objectThreadgroupSize,
-														 &meshThreadgroupSize);
-			
-			IRRuntimeDrawArgument da = {
-				.vertexCountPerInstance = vertexCount,
-				.instanceCount = instanceCount,
-				.startVertexLocation = startVertexLocation,
-				.startInstanceLocation = startInstanceLocation
-			};
-			IRRuntimeDrawParams dp = { .draw = da };
-			
-			auto alloc = AllocateGPU(sizeof(drawInfo), cmd);
-			std::memcpy(alloc.data, &drawInfo, sizeof(drawInfo));
-			commandlist.argument_table->setAddress(to_internal(&alloc.buffer)->gpu_address + alloc.offset, kIRArgumentBufferUniformsBindPoint);
-			alloc = AllocateGPU(sizeof(dp), cmd);
-			std::memcpy(alloc.data, &dp, sizeof(dp));
-			commandlist.argument_table->setAddress(to_internal(&alloc.buffer)->gpu_address + alloc.offset, kIRArgumentBufferDrawArgumentsBindPoint);
-			
-			predraw(cmd);
-			commandlist.render_encoder->drawMeshThreadgroups(objectThreadgroupCount, MTL::Size::Make(objectThreadgroupSize, 1, 1), MTL::Size::Make(meshThreadgroupSize, 1, 1));
-			return;
+			return; // no valid pipeline bound: skip draw (see Draw())
 		}
-		else if (commandlist.drawargs_required)
+
+		if (commandlist.drawargs_required)
 		{
 			commandlist.dirty_drawargs = true;
 			IRRuntimeDrawArgument da = {
@@ -4150,52 +4409,10 @@ const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? s
 		{
 			return; // no valid pipeline bound — skip draw (see Draw())
 		}
-const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
+		const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? sizeof(uint32_t) : sizeof(uint16_t);
 		const uint64_t indexBufferOffset = startIndexLocation * index_stride;
 		
-		if (commandlist.gs_desc.basePipelineDescriptor != nullptr)
-		{
-			// IRRuntimeDrawIndexedPrimitivesGeometryEmulation Metal4 port:
-			IRRuntimeDrawInfo drawInfo = IRRuntimeCalculateDrawInfoForGSEmulation(commandlist.ir_primitive_type,
-																				  commandlist.index_type,
-																				  commandlist.gs_desc.pipelineConfig.gsVertexSizeInBytes,
-																				  commandlist.gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup,
-																				  instanceCount);
-			
-			mtlsize_t objectThreadgroupCount = IRRuntimeCalculateObjectTgCountForTessellationAndGeometryEmulation(indexCount,
-																												  drawInfo.objectThreadgroupVertexStride,
-																												  commandlist.ir_primitive_type,
-																												  instanceCount);
-			
-			uint32_t objectThreadgroupSize,meshThreadgroupSize;
-			IRRuntimeCalculateThreadgroupSizeForGeometry(commandlist.ir_primitive_type,
-														 commandlist.gs_desc.pipelineConfig.gsMaxInputPrimitivesPerMeshThreadgroup,
-														 drawInfo.objectThreadgroupVertexStride,
-														 &objectThreadgroupSize,
-														 &meshThreadgroupSize);
-			
-			IRRuntimeDrawIndexedArgument da = {
-				.indexCountPerInstance = indexCount,
-				.instanceCount = 1,
-				.startIndexLocation = startIndexLocation,
-				.baseVertexLocation = baseVertexLocation,
-				.startInstanceLocation = startInstanceLocation
-			};
-			IRRuntimeDrawParams dp = { .drawIndexed = da };
-			
-			drawInfo.indexBuffer = commandlist.index_buffer.bufferAddress + indexBufferOffset;
-			
-			auto alloc = AllocateGPU(sizeof(drawInfo), cmd);
-			std::memcpy(alloc.data, &drawInfo, sizeof(drawInfo));
-			commandlist.argument_table->setAddress(to_internal(&alloc.buffer)->gpu_address + alloc.offset, kIRArgumentBufferUniformsBindPoint);
-			alloc = AllocateGPU(sizeof(dp), cmd);
-			std::memcpy(alloc.data, &dp, sizeof(dp));
-			commandlist.argument_table->setAddress(to_internal(&alloc.buffer)->gpu_address + alloc.offset, kIRArgumentBufferDrawArgumentsBindPoint);
-			predraw(cmd);
-			commandlist.render_encoder->drawMeshThreadgroups(objectThreadgroupCount, MTL::Size::Make(objectThreadgroupSize, 1, 1), MTL::Size::Make(meshThreadgroupSize, 1, 1));
-			return;
-		}
-		else if (commandlist.drawargs_required)
+		if (commandlist.drawargs_required)
 		{
 			commandlist.dirty_drawargs = true;
 			IRRuntimeDrawIndexedArgument da = {
@@ -4223,8 +4440,6 @@ const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? s
 		auto internal_state = to_internal(args);
 		CommandList_Metal& commandlist = GetCommandList(cmd);
 		
-		assert(commandlist.gs_desc.basePipelineDescriptor == nullptr); // indirect geometry shader emulation not supported because instance count is not available to compute emulation info
-		
 		if (commandlist.drawargs_required)
 		{
 			commandlist.dirty_drawargs = true;
@@ -4241,8 +4456,6 @@ const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? s
 	{
 		auto internal_state = to_internal(args);
 		CommandList_Metal& commandlist = GetCommandList(cmd);
-		
-		assert(commandlist.gs_desc.basePipelineDescriptor == nullptr); // indirect geometry shader emulation not supported because instance count is not available to compute emulation info
 		
 		if (commandlist.drawargs_required)
 		{
@@ -4311,6 +4524,10 @@ const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? s
 			{
 				// Normal texture->texture copy
 				commandlist.compute_encoder->copyFromTexture(src_internal->texture.get(), dst_internal->texture.get());
+				if (src_internal->texture_chroma.get() != nullptr && dst_internal->texture_chroma.get() != nullptr)
+				{
+					commandlist.compute_encoder->copyFromTexture(src_internal->texture_chroma.get(), dst_internal->texture_chroma.get());
+				}
 			}
 			else if(src_internal->texture.get() != nullptr && dst_internal->buffer.get() != nullptr)
 			{
@@ -4548,7 +4765,7 @@ const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? s
 					commandlist.compute_encoder->endEncoding();
 					commandlist.compute_encoder.reset();
 				}
-				commandlist.commandbuffer->resolveCounterHeap(internal_state->counter_heap.get(), {index, count}, {dst_internal->gpu_address, count * sizeof(uint64_t)}, nullptr, nullptr);
+				commandlist.commandbuffer->resolveCounterHeap(internal_state->counter_heap.get(), {index, count}, {dst_internal->gpu_address + dest_offset, count * sizeof(uint64_t)}, nullptr, nullptr);
 				break;
 			default:
 				break;
@@ -4636,6 +4853,308 @@ const uint64_t index_stride = commandlist.index_type == MTL::IndexTypeUInt32 ? s
 	}
 	void GraphicsDevice_Metal::VideoDecode(const VideoDecoder* video_decoder, const VideoDecodeOperation* op, CommandList cmd)
 	{
+		if (video_decoder == nullptr || op == nullptr || !video_decoder->IsValid())
+			return;
+		auto decoder = to_internal(video_decoder);
+		if (decoder == nullptr)
+			return;
+		if (op->stream == nullptr || op->stream->mapped_data == nullptr)
+		{
+			wilog_error("Metal video decoder requires a CPU-visible bitstream buffer");
+			return;
+		}
+		if (op->stream_offset + op->stream_size > op->stream->mapped_size)
+		{
+			wilog_error("Metal video decoder bitstream range is out of bounds");
+			return;
+		}
+		if (decoder->format_desc == nullptr)
+		{
+			wilog_error("Metal video decoder is missing SPS and PPS");
+			return;
+		}
+		if ((op->flags & VideoDecodeOperation::FLAG_SESSION_RESET) && decoder->frames_decoded > 0)
+		{
+			decoder->destroy_session();
+		}
+		if (decoder->session == nullptr)
+		{
+			if (decoder->output_attrs == nullptr)
+			{
+				int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+				CFNumberRef pixel_format_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixel_format);
+				CFDictionaryRef io_surface = CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+				const void* keys[] = {
+					kCVPixelBufferPixelFormatTypeKey,
+					kCVPixelBufferMetalCompatibilityKey,
+					kCVPixelBufferIOSurfacePropertiesKey,
+				};
+				const void* values[] = {
+					pixel_format_num,
+					kCFBooleanTrue,
+					io_surface,
+				};
+				decoder->output_attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, values, arraysize(keys), &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+				CFRelease(io_surface);
+				CFRelease(pixel_format_num);
+			}
+			if (decoder->output_attrs == nullptr)
+			{
+				wilog_error("Metal video decoder session was not created");
+				return;
+			}
+			decoder->destroy_session();
+			VTDecompressionOutputCallbackRecord callback = {};
+			callback.decompressionOutputCallback = video_output_callback;
+			callback.decompressionOutputRefCon = decoder;
+			const OSStatus session_status = VTDecompressionSessionCreate(kCFAllocatorDefault, decoder->format_desc, nullptr, decoder->output_attrs, &callback, &decoder->session);
+			if (session_status != noErr || decoder->session == nullptr)
+			{
+				wilog_error("VTDecompressionSessionCreate failed (%d)", (int)session_status);
+				decoder->session = nullptr;
+				wilog_error("Metal video decoder session was not created");
+				return;
+			}
+		}
+
+		const Texture* target = op->output != nullptr ? op->output : op->DPB;
+		if (target == nullptr || target->desc.format != Format::NV12)
+		{
+			wilog_error("Metal video decoder output must be an NV12 texture");
+			return;
+		}
+		auto target_internal = to_internal(target);
+		if (target_internal->texture.get() == nullptr || target_internal->texture_chroma.get() == nullptr)
+		{
+			wilog_error("Metal video decoder NV12 planes are missing");
+			return;
+		}
+		const uint32_t slice = op->output != nullptr ? 0u : op->current_dpb;
+		if (slice >= target->desc.array_size)
+		{
+			wilog_error("Metal video decoder DPB slot is out of range");
+			return;
+		}
+
+		if (op->stream_size < 4)
+		{
+			wilog_error("Metal video decoder bitstream frame is empty");
+			return;
+		}
+		const uint8_t* src = (const uint8_t*)op->stream->mapped_data + op->stream_offset;
+		const size_t src_size = (size_t)op->stream_size;
+		uint32_t fallback_offset = 0;
+		uint32_t slice_count = op->slice_count;
+		const uint32_t* slice_offsets = op->slice_offsets;
+		if (slice_count == 0 || slice_offsets == nullptr)
+		{
+			slice_count = 1;
+			slice_offsets = &fallback_offset;
+		}
+		// Each slice offset is a 3-byte Annex-B start code. VideoToolbox wants a 4-byte length and the NAL payload.
+		constexpr size_t start_code_size = sizeof(h264::nal_start_code);
+		decoder->sample_bytes.clear();
+		for (uint32_t slice_index = 0; slice_index < slice_count; ++slice_index)
+		{
+			const uint32_t offset = slice_offsets[slice_index];
+			const uint32_t next = (slice_index + 1 < slice_count) ? slice_offsets[slice_index + 1] : (uint32_t)src_size;
+			if (next < offset + start_code_size || next > src_size)
+			{
+				wilog_error("Metal video decoder slice range is out of bounds");
+				return;
+			}
+			const size_t nal_size = (size_t)(next - offset) - start_code_size;
+			const size_t at = decoder->sample_bytes.size();
+			decoder->sample_bytes.resize(at + 4 + nal_size);
+			uint8_t* dst_nal = decoder->sample_bytes.data() + at;
+			dst_nal[0] = (uint8_t)(nal_size >> 24);
+			dst_nal[1] = (uint8_t)(nal_size >> 16);
+			dst_nal[2] = (uint8_t)(nal_size >> 8);
+			dst_nal[3] = (uint8_t)nal_size;
+			std::memcpy(dst_nal + 4, src + offset + start_code_size, nal_size);
+		}
+		const size_t sample_size = decoder->sample_bytes.size();
+		if (sample_size < 5)
+		{
+			wilog_error("Metal video decoder bitstream frame is empty");
+			return;
+		}
+		uint8_t* dst = decoder->sample_bytes.data();
+
+		CMBlockBufferRef block = nullptr;
+		OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+			kCFAllocatorDefault,
+			dst,
+			decoder->sample_bytes.size(),
+			kCFAllocatorNull,
+			nullptr,
+			0,
+			sample_size,
+			0,
+			&block
+		);
+		if (status != noErr || block == nullptr)
+		{
+			wilog_error("CMBlockBufferCreateWithMemoryBlock failed");
+			return;
+		}
+		CMSampleBufferRef sample = nullptr;
+		status = CMSampleBufferCreateReady(
+			kCFAllocatorDefault,
+			block,
+			decoder->format_desc,
+			1,
+			0,
+			nullptr,
+			1,
+			&sample_size,
+			&sample
+		);
+		if (status != noErr || sample == nullptr)
+		{
+			CFRelease(block);
+			wilog_error("CMSampleBufferCreateReady failed");
+			return;
+		}
+
+		{
+			std::scoped_lock lock(decoder->locker);
+			decoder->decode_status = noErr;
+			if (decoder->decoded != nullptr)
+			{
+				CFRelease(decoder->decoded);
+				decoder->decoded = nullptr;
+			}
+		}
+		VTDecodeInfoFlags info_flags = 0;
+		status = VTDecompressionSessionDecodeFrame(decoder->session, sample, 0, nullptr, &info_flags);
+		if (status == noErr)
+		{
+			status = VTDecompressionSessionWaitForAsynchronousFrames(decoder->session);
+		}
+		CFRelease(sample);
+		CFRelease(block);
+		if (status != noErr)
+		{
+			wilog_error("VTDecompressionSessionDecodeFrame failed");
+			return;
+		}
+
+		CVPixelBufferRef frame = nullptr;
+		OSStatus decode_status = noErr;
+		{
+			std::scoped_lock lock(decoder->locker);
+			frame = decoder->decoded;
+			decoder->decoded = nullptr;
+			decode_status = decoder->decode_status;
+		}
+		if (frame == nullptr || decode_status != noErr)
+		{
+			if (frame != nullptr)
+				CFRelease(frame);
+			wilog_error("Metal video decoder produced no output frame");
+			return;
+		}
+		if (!CVPixelBufferIsPlanar(frame) || CVPixelBufferGetPlaneCount(frame) < 2)
+		{
+			CFRelease(frame);
+			wilog_error("Metal video decoder output is not bi-planar NV12");
+			return;
+		}
+		if (decoder->texture_cache == nullptr)
+		{
+			CFRelease(frame);
+			wilog_error("Metal video decoder texture cache is missing");
+			return;
+		}
+
+		CVMetalTextureRef cv_planes[2] = {};
+		MTL::Texture* src_planes[2] = {};
+		MTL::Texture* dst_planes[2] = {
+			target_internal->texture.get(),
+			target_internal->texture_chroma.get(),
+		};
+		const MTL::PixelFormat plane_formats[2] = {
+			MTL::PixelFormatR8Unorm,
+			MTL::PixelFormatRG8Unorm,
+		};
+		NS::UInteger copy_width[2] = {};
+		NS::UInteger copy_height[2] = {};
+		bool planes_ok = true;
+		for (uint32_t i = 0; i < 2; ++i)
+		{
+			const size_t plane_width = CVPixelBufferGetWidthOfPlane(frame, i);
+			const size_t plane_height = CVPixelBufferGetHeightOfPlane(frame, i);
+			if (plane_width == 0 || plane_height == 0)
+			{
+				planes_ok = false;
+				break;
+			}
+			const CVReturn cv_status = CVMetalTextureCacheCreateTextureFromImage(
+				kCFAllocatorDefault,
+				decoder->texture_cache,
+				frame,
+				nullptr,
+				(NS::UInteger)plane_formats[i],
+				plane_width,
+				plane_height,
+				i,
+				&cv_planes[i]
+			);
+			src_planes[i] = cv_planes[i] != nullptr ? (MTL::Texture*)CVMetalTextureGetTexture(cv_planes[i]) : nullptr;
+			if (cv_status != kCVReturnSuccess || src_planes[i] == nullptr)
+			{
+				planes_ok = false;
+				break;
+			}
+			copy_width[i] = std::min(dst_planes[i]->width(), (NS::UInteger)plane_width);
+			copy_height[i] = std::min(dst_planes[i]->height(), (NS::UInteger)plane_height);
+		}
+		if (!planes_ok)
+		{
+			for (uint32_t i = 0; i < 2; ++i)
+			{
+				if (cv_planes[i] != nullptr)
+					CFRelease(cv_planes[i]);
+			}
+			CFRelease(frame);
+			wilog_error("CVMetalTextureCacheCreateTextureFromImage failed");
+			return;
+		}
+
+		for (uint32_t i = 0; i < 2; ++i)
+			allocationhandler->make_resident(src_planes[i]);
+
+		const uint64_t frame_index = GetFrameCount();
+		decoder->release_pending(frame_index, false);
+		VideoDecoder_Metal::PendingCopy pending = {};
+		pending.image = frame;
+		pending.planes[0] = cv_planes[0];
+		pending.planes[1] = cv_planes[1];
+		pending.textures[0] = src_planes[0];
+		pending.textures[1] = src_planes[1];
+		pending.frame = frame_index;
+		decoder->pending_copies.push_back(pending);
+
+		precopy(cmd);
+		CommandList_Metal& commandlist = GetCommandList(cmd);
+		for (uint32_t i = 0; i < 2; ++i)
+		{
+			if (copy_width[i] == 0 || copy_height[i] == 0)
+				continue;
+			commandlist.compute_encoder->copyFromTexture(
+				src_planes[i],
+				0,
+				0,
+				{ 0, 0, 0 },
+				{ copy_width[i], copy_height[i], 1u },
+				dst_planes[i],
+				slice,
+				0,
+				{ 0, 0, 0 }
+			);
+		}
+		decoder->frames_decoded++;
 	}
 
 	void GraphicsDevice_Metal::EventBegin(const char* name, CommandList cmd)

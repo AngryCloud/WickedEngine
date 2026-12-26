@@ -10,6 +10,20 @@ namespace wi::primitive
 	}
 	AABB AABB::transform(const XMMATRIX& mat) const
 	{
+#if 1
+		const XMVECTOR MIN = XMLoadFloat3(&_min);
+		const XMVECTOR MAX = XMLoadFloat3(&_max);
+		const XMVECTOR C = XMVectorScale(XMVectorAdd(MIN, MAX), 0.5f);
+		const XMVECTOR E = XMVectorAbs(XMVectorScale(XMVectorSubtract(MAX, MIN), 0.5f));
+		const XMVECTOR T = XMVector3Transform(C, mat);
+		XMVECTOR H = XMVectorMultiply(XMVectorAbs(mat.r[0]), XMVectorSplatX(E));
+		H = XMVectorMultiplyAdd(XMVectorAbs(mat.r[1]), XMVectorSplatY(E), H);
+		H = XMVectorMultiplyAdd(XMVectorAbs(mat.r[2]), XMVectorSplatZ(E), H);
+		XMFLOAT3 min, max;
+		XMStoreFloat3(&min, XMVectorSubtract(T, H));
+		XMStoreFloat3(&max, XMVectorAdd(T, H));
+		return AABB(min, max);
+#else
 		const XMVECTOR vcorners[8] = {
 			XMVector3Transform(XMLoadFloat3(&_min), mat),
 			XMVector3Transform(XMVectorSet(_min.x, _max.y, _min.z, 1), mat),
@@ -41,6 +55,7 @@ namespace wi::primitive
 		XMStoreFloat3(&min, vmin);
 		XMStoreFloat3(&max, vmax);
 		return AABB(min, max);
+#endif
 	}
 	AABB AABB::transform(const XMFLOAT4X4& mat) const
 	{
@@ -53,14 +68,14 @@ namespace wi::primitive
 	XMFLOAT3 AABB::getHalfWidth() const
 	{
 		XMFLOAT3 center = getCenter();
-		return XMFLOAT3(abs(_max.x - center.x), abs(_max.y - center.y), abs(_max.z - center.z));
+		return XMFLOAT3(std::abs(_max.x - center.x), std::abs(_max.y - center.y), std::abs(_max.z - center.z));
 	}
 	XMFLOAT3 AABB::getExtents() const
 	{
 		XMFLOAT3 center = getCenter();
-		return XMFLOAT3(abs(_max.x - _min.x), abs(_max.y - _min.y), abs(_max.z - _min.z));
+		return XMFLOAT3(std::abs(_max.x - _min.x), std::abs(_max.y - _min.y), std::abs(_max.z - _min.z));
 	}
-	XMMATRIX AABB::AABB::getAsBoxMatrix() const
+	XMMATRIX AABB::getAsBoxMatrix() const
 	{
 		XMFLOAT3 ext = getHalfWidth();
 		XMMATRIX sca = XMMatrixScaling(ext.x, ext.y, ext.z);
@@ -69,12 +84,24 @@ namespace wi::primitive
 
 		return sca * tra;
 	}
-	XMMATRIX AABB::AABB::getUnormRemapMatrix() const
+	XMMATRIX AABB::getUnormRemapMatrix() const
 	{
 		return
 			XMMatrixScaling(_max.x - _min.x, _max.y - _min.y, _max.z - _min.z) *
 			XMMatrixTranslation(_min.x, _min.y, _min.z)
 			;
+	}
+	void AABB::unormRemap(XMMATRIX& mat) const
+	{
+		const XMVECTOR r0 = mat.r[0];
+		const XMVECTOR r1 = mat.r[1];
+		const XMVECTOR r2 = mat.r[2];
+		mat.r[3] = XMVectorMultiplyAdd(r0, XMVectorReplicate(_min.x), mat.r[3]);
+		mat.r[3] = XMVectorMultiplyAdd(r1, XMVectorReplicate(_min.y), mat.r[3]);
+		mat.r[3] = XMVectorMultiplyAdd(r2, XMVectorReplicate(_min.z), mat.r[3]);
+		mat.r[0] = XMVectorScale(r0, _max.x - _min.x);
+		mat.r[1] = XMVectorScale(r1, _max.y - _min.y);
+		mat.r[2] = XMVectorScale(r2, _max.z - _min.z);
 	}
 	float AABB::getArea() const
 	{
@@ -191,6 +218,12 @@ namespace wi::primitive
 		if (!IsValid())
 			return false;
 		return sphere.intersects(*this);
+	}
+	bool AABB::intersects(const Capsule& capsule) const
+	{
+		if (!IsValid())
+			return false;
+		return capsule.intersects(*this);
 	}
 	bool AABB::intersects(const BoundingFrustum& frustum) const
 	{
@@ -329,10 +362,16 @@ namespace wi::primitive
 		XMVECTOR A = XMLoadFloat3(&center);
 		XMVECTOR B = XMLoadFloat3(&b.center);
 		XMVECTOR DIR = A - B;
-		XMVECTOR DIST = XMVector3Length(DIR);
-		DIR = DIR / DIST;
+		dist = XMVectorGetX(XMVector3Length(DIR));
+		if (dist > 1e-6f)
+		{
+			DIR /= dist;
+		}
+		else
+		{
+			DIR = XMVectorSet(0, 1, 0, 0);
+		}
 		XMStoreFloat3(&direction, DIR);
-		dist = XMVectorGetX(DIST);
 		dist = dist - radius - b.radius;
 		return dist < 0;
 	}
@@ -363,7 +402,14 @@ namespace wi::primitive
 		XMVECTOR C = XMLoadFloat3(&center);
 		XMVECTOR D = C - wi::math::ClosestPointOnLineSegment(A, B, C);
 		dist = XMVectorGetX(XMVector3Length(D));
-		D /= dist;
+		if (dist > 1e-6f)
+		{
+			D /= dist;
+		}
+		else
+		{
+			D = XMVectorSet(0, 1, 0, 0);
+		}
 		XMStoreFloat3(&direction, D);
 		dist = dist - radius - b.radius;
 		return dist < 0;
@@ -400,12 +446,12 @@ namespace wi::primitive
 		float B = XMVectorGetX(XMVector3Dot(OC, D));
 		float c = XMVectorGetX(XMVector3Dot(OC, OC)) - radius * radius;
 		float discr = B * B - c;
-		if (discr > 0)
+		if (discr >= 0)
 		{
 			float discrSq = std::sqrt(discr);
 
 			float t = (-B - discrSq);
-			if (t<b.TMax && t>b.TMin)
+			if (t >= b.TMin && t <= b.TMax)
 			{
 				XMVECTOR P = O + D * t;
 				XMVECTOR N = XMVector3Normalize(P - C);
@@ -415,12 +461,13 @@ namespace wi::primitive
 			}
 
 			t = (-B + discrSq);
-			if (t<b.TMax && t>b.TMin)
+			if (t >= b.TMin && t <= b.TMax)
 			{
 				XMVECTOR P = O + D * t;
 				XMVECTOR N = XMVector3Normalize(P - C);
 				dist = t;
 				XMStoreFloat3(&direction, N);
+				return true;
 			}
 		}
 		return false;
@@ -587,6 +634,64 @@ namespace wi::primitive
 		XMVECTOR C = wi::math::ClosestPointOnLineSegment(A, B, P);
 
 		return XMVectorGetX(XMVector3Length(P - C)) <= radius;
+	}
+	bool Capsule::intersects(const AABB& b) const
+	{
+		if (!b.IsValid())
+			return false;
+
+		XMVECTOR Base = XMLoadFloat3(&base);
+		XMVECTOR Tip = XMLoadFloat3(&tip);
+		XMVECTOR Radius = XMVectorReplicate(radius);
+		XMVECTOR Normal = XMVector3Normalize(Tip - Base);
+		XMVECTOR LineEndOffset = Normal * Radius;
+		XMVECTOR A = Base + LineEndOffset;
+		XMVECTOR B = Tip - LineEndOffset;
+
+		const XMVECTOR Min = XMLoadFloat3(&b._min);
+		const XMVECTOR Max = XMLoadFloat3(&b._max);
+		const float radiusSq = radius * radius;
+
+		// Squared distance between the box and a point moving along the capsule's inner segment:
+		auto distanceSq = [&](float t) {
+			XMVECTOR P = XMVectorLerp(A, B, t);
+			XMVECTOR closestPointInAabb = XMVectorClamp(P, Min, Max);
+			return XMVectorGetX(XMVector3LengthSq(P - closestPointInAabb));
+		};
+
+		if (distanceSq(0) < radiusSq || distanceSq(1) < radiusSq)
+			return true;
+
+		// The distance function is convex along the segment, so its minimum can be found with golden section search:
+		static constexpr float invphi = 0.6180339887f;
+		float t0 = 0;
+		float t1 = 1;
+		float c = t1 - (t1 - t0) * invphi;
+		float d = t0 + (t1 - t0) * invphi;
+		float fc = distanceSq(c);
+		float fd = distanceSq(d);
+		for (int i = 0; i < 24; ++i)
+		{
+			if (std::min(fc, fd) < radiusSq)
+				return true;
+			if (fc < fd)
+			{
+				t1 = d;
+				d = c;
+				fd = fc;
+				c = t1 - (t1 - t0) * invphi;
+				fc = distanceSq(c);
+			}
+			else
+			{
+				t0 = c;
+				c = d;
+				fc = fd;
+				d = t0 + (t1 - t0) * invphi;
+				fd = distanceSq(d);
+			}
+		}
+		return std::min(fc, fd) < radiusSq;
 	}
 	XMFLOAT4X4 Capsule::GetPlacementOrientation(const XMFLOAT3& position, const XMFLOAT3& normal) const
 	{

@@ -1,8 +1,10 @@
 #include "wiAppleHelper.h"
+#include "wiGraphics.h"
 #include "wiHelper.h"
 #include "wiInput.h"
 
 #import <Foundation/Foundation.h>
+__asm__(".linker_option \"-framework\", \"Foundation\"");
 
 namespace wi::apple
 {
@@ -32,6 +34,8 @@ std::string GetApplicationSupportPath()
 }
 
 #ifdef PLATFORM_MACOS
+__asm__(".linker_option \"-framework\", \"AppKit\"");
+__asm__(".linker_option \"-framework\", \"CoreGraphics\"");
 #include <AppKit/AppKit.h>
 #include <CoreGraphics/CoreGraphics.h>
 
@@ -341,6 +345,31 @@ void SetClipboardText(const char* str)
 	[pasteboard setString:[NSString stringWithUTF8String:str] forType:NSPasteboardTypeString];
 }
 
+void SetClipboardImagePNG(const void* data, size_t size)
+{
+	if (data == nullptr || size == 0)
+		return;
+
+	auto apply = ^{
+		@autoreleasepool
+		{
+			NSData* png = [NSData dataWithBytes:data length:size];
+			if (png == nil)
+				return;
+
+			NSPasteboard* pasteboard = [NSPasteboard generalPasteboard];
+			[pasteboard clearContents];
+			[pasteboard declareTypes:@[NSPasteboardTypePNG] owner:nil];
+			[pasteboard setData:png forType:NSPasteboardTypePNG];
+		}
+	};
+
+	if ([NSThread isMainThread])
+		apply();
+	else
+		dispatch_sync(dispatch_get_main_queue(), apply);
+}
+
 void* CreateCursorFromARGB8ImageData(const void* data, uint32_t width, uint32_t height, int hotspotX, int hotspotY)
 {
 	const size_t bytesPerRow = width * sizeof(uint32_t);
@@ -378,10 +407,25 @@ void GetSafeArea(void* _window, float& left, float& right, float& top, float& bo
 	
 }
 
+bool IsWindowHDRCapable(void* handle)
+{
+	NSWindow* window = (__bridge NSWindow*)handle;
+	NSScreen* screen = (window && window.screen) ? window.screen : [NSScreen mainScreen];
+	if (!screen)
+		return false;
+	if (@available(macOS 10.15, *))
+	{
+		// This is the headroom the display can reach, independent of the current brightness setting
+		return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0;
+	}
+	return false;
+}
+
 }
 
 #elif defined(PLATFORM_IOS)
 
+__asm__(".linker_option \"-framework\", \"UIKit\"");
 #include <UIKit/UIKit.h>
 #include <QuartzCore/QuartzCore.h>
 
@@ -548,6 +592,29 @@ void SetClipboardText(const char* str)
 	pasteboard.string = [NSString stringWithUTF8String:str];
 }
 
+void SetClipboardImagePNG(const void* data, size_t size)
+{
+	if (data == nullptr || size == 0)
+		return;
+
+	auto apply = ^{
+		@autoreleasepool
+		{
+			NSData* png = [NSData dataWithBytes:data length:size];
+			UIImage* image = [UIImage imageWithData:png];
+			if (image == nil)
+				return;
+
+			[UIPasteboard generalPasteboard].image = image;
+		}
+	};
+
+	if ([NSThread isMainThread])
+		apply();
+	else
+		dispatch_sync(dispatch_get_main_queue(), apply);
+}
+
 void* CreateCursorFromARGB8ImageData(const void* data, uint32_t width, uint32_t height, int hotspotX, int hotspotY)
 {
 	return nullptr;
@@ -570,6 +637,69 @@ void GetSafeArea(void* _window, float& left, float& right, float& top, float& bo
 	right = rightInset;
 	top = topInset;
 	bottom = bottomInset;
+}
+
+bool IsWindowHDRCapable(void* _window)
+{
+	UIWindow* window = (__bridge UIWindow*)_window;
+	UIScreen* screen = (window && window.screen) ? window.screen : [UIScreen mainScreen];
+	if (!screen)
+		return false;
+	if (@available(iOS 16.0, *))
+	{
+		return screen.potentialEDRHeadroom > 1.0;
+	}
+	return false;
+}
+
+} // namespace wi::apple
+#endif
+
+#if defined(PLATFORM_MACOS) || defined(PLATFORM_IOS)
+#import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+namespace wi::apple
+{
+
+bool SetMetalLayerColorSpace(void* _layer, wi::graphics::ColorSpace colorspace)
+{
+	CAMetalLayer* layer = (__bridge CAMetalLayer*)_layer;
+	if (!layer)
+		return false;
+
+	if (@available(macOS 11.0, iOS 16.0, *))
+	{
+		CFStringRef name = nullptr;
+		switch (colorspace)
+		{
+		case wi::graphics::ColorSpace::HDR10_ST2084:
+			name = kCGColorSpaceITUR_2100_PQ;
+			break;
+		case wi::graphics::ColorSpace::HDR_LINEAR:
+			name = kCGColorSpaceExtendedLinearSRGB;
+			break;
+		default:
+			break;
+		}
+		if (name != nullptr)
+		{
+			CGColorSpaceRef cs = CGColorSpaceCreateWithName(name);
+			if (cs != nullptr)
+			{
+				layer.wantsExtendedDynamicRangeContent = YES;
+				layer.colorspace = cs; // retained by the layer
+				CGColorSpaceRelease(cs);
+				return true;
+			}
+		}
+
+		// SDR, or the HDR color space could not be created: reset to default (non-EDR) state
+		layer.wantsExtendedDynamicRangeContent = NO;
+		layer.colorspace = nil;
+	}
+	// Before these OS versions the layer is never modified, so it stays in default SDR state
+	return colorspace == wi::graphics::ColorSpace::SRGB;
 }
 
 } // namespace wi::apple

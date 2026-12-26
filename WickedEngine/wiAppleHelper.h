@@ -3,6 +3,8 @@
 
 #include <string>
 
+namespace wi::graphics { enum class ColorSpace : uint8_t; }
+
 // The purpose of this helper is to expose functionality that is specific to Apple platform and must be implemented in Objective C++
 
 namespace wi::apple
@@ -26,6 +28,9 @@ bool IsWindowFullScreen(void* handle);
 void OpenUrl(const char* url);
 std::string GetClipboardText();
 void SetClipboardText(const char* str);
+void SetClipboardImagePNG(const void* data, size_t size);
 void* CreateCursorFromARGB8ImageData(const void* data, uint32_t width, uint32_t height, int hotspotX, int hotspotY);
 void GetSafeArea(void* window, float& left, float& right, float& top, float& bottom);
+bool IsWindowHDRCapable(void* window);
+bool SetMetalLayerColorSpace(void* layer, wi::graphics::ColorSpace colorspace);
 }

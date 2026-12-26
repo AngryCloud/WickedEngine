@@ -31,6 +31,7 @@ namespace wi
 		};
 	private:
 		float exposure = 1.0f;
+		float hdr_calibration = 1.0f;
 		float brightness = 0.0f;
 		float contrast = 1.0f;
 		float saturation = 1.0f;
@@ -58,7 +59,6 @@ namespace wi
 		float reflectionRoughnessCutoff = 0.6f;
 		float ssgiDepthRejection = 8;
 		wi::renderer::Tonemap tonemap = wi::renderer::Tonemap::ACES;
-		float hdr_calibration = 1;
 		wi::renderer::PostProcessQuality raytracedDiffuseQuality = wi::renderer::PostProcessQuality::Medium;
 		wi::renderer::PostProcessQuality raytracedReflectionsQuality = wi::renderer::PostProcessQuality::Medium;
 		wi::renderer::PostProcessQuality ssrQuality = wi::renderer::PostProcessQuality::Medium;
@@ -94,6 +94,9 @@ namespace wi
 
 		mutable bool first_frame = true;
 		mutable bool prerender_happened = false;
+		bool ocean_visible = false;
+		bool ocean_behind_clouds = false;
+		mutable bool distortion_rendered = false;
 
 		void RenderCameraComponents(wi::jobsystem::context& ctx) const;
 
@@ -125,7 +128,6 @@ namespace wi
 		wi::graphics::Texture rtFSR[2]; // FSR upscaling result (full resolution LDR)
 		wi::graphics::Texture rtOutlineSource; // linear depth but only the regions which have outline stencil
 		wi::graphics::Texture rtOutlineSource_MSAA; // linear depth but only the regions which have outline stencil
-
 		wi::graphics::Texture rtPostprocess; // ping-pong with main scene RT in post-process chain
 
 		wi::graphics::Texture depthBuffer_Main; // used for depth-testing, can be MSAA
@@ -134,6 +136,14 @@ namespace wi
 		wi::graphics::Texture depthBuffer_Reflection; // used for reflection
 		wi::graphics::Texture depthBuffer_Reflection_render; // used for reflection, can be MSAA
 		wi::graphics::Texture reprojectedDepth; // prev frame depth reprojected into current, and downsampled for meshlet occlusion culling
+
+		wi::graphics::GPUBuffer aliasingAllocation; // aliasing memory allocation for textures
+		uint64_t offset_rtPostprocess = 0;
+		uint64_t offset_rtPrimitiveID = 0;
+		uint64_t offset_rtSceneCopy = 0;
+		uint64_t offset_rtParticleDistortion = 0;
+		uint64_t offset_rtAO = 0;
+		uint64_t offset_rtWaterRipple = 0;
 
 		wi::graphics::Texture debugUAV; // debug UAV can be used by some shaders...
 		wi::renderer::TiledLightResources tiledLightResources;
@@ -183,6 +193,14 @@ namespace wi
 		virtual void RenderSceneMIPChain(wi::graphics::CommandList cmd) const;
 		virtual void RenderTransparents(wi::graphics::CommandList cmd) const;
 		virtual void RenderPostprocessChain(wi::graphics::CommandList cmd) const;
+
+		// Extension points for geometry drawn outside the scene (GPU-driven renderers). They do nothing by default.
+		//	Graphics queue, right after the main camera Z-prepass render pass ended. Draw depth into depthBuffer_Main in a render pass of your own.
+		virtual void RenderPrepassCustom(wi::graphics::CommandList cmd) const {}
+		//	Compute queue, right after Visibility_Prepare() and before tiled light culling: depthBuffer_Copy and its mips only hold scene geometry here.
+		virtual void RenderVisibilityCustom(wi::graphics::CommandList cmd) const {}
+		//	Graphics queue, inside the main camera opaque color pass (rtMain_render + depthBuffer_Main bound), after the opaque scene and before the sky.
+		virtual void RenderOpaqueCustom(wi::graphics::CommandList cmd) const {}
 
 		void DeleteGPUResources() override;
 		void ResizeBuffers() override;

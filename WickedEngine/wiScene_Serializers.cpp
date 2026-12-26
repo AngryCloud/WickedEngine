@@ -1407,6 +1407,10 @@ namespace wi::scene
 			{
 				archive >> view_distance;
 			}
+			if (seri.GetVersion() >= 4)
+			{
+				archive >> filter_samplecount;
+			}
 		}
 		else
 		{
@@ -1426,6 +1430,10 @@ namespace wi::scene
 			if (seri.GetVersion() >= 3)
 			{
 				archive << view_distance;
+			}
+			if (seri.GetVersion() >= 4)
+			{
+				archive << filter_samplecount;
 			}
 		}
 	}
@@ -2187,6 +2195,11 @@ namespace wi::scene
 				archive >> currentTimer;
 			}
 
+			if (seri.GetVersion() >= 2)
+			{
+				archive >> volume;
+			}
+
 			wi::jobsystem::Execute(seri.ctx, [&](wi::jobsystem::JobArgs args) {
 				if (!filename.empty())
 				{
@@ -2208,6 +2221,11 @@ namespace wi::scene
 			if (seri.GetVersion() >= 1)
 			{
 				archive << currentTimer;
+			}
+
+			if (seri.GetVersion() >= 2)
+			{
+				archive << volume;
 			}
 
 		}
@@ -2244,6 +2262,12 @@ namespace wi::scene
 				archive >> gravityPower;
 				archive >> gravityDir;
 			}
+			if (seri.GetVersion() >= 2)
+			{
+				archive >> limitAngle;
+				archive >> stretchiness;
+				archive >> inertia;
+			}
 
 			Reset();
 		}
@@ -2259,6 +2283,12 @@ namespace wi::scene
 				archive << hitRadius;
 				archive << gravityPower;
 				archive << gravityDir;
+			}
+			if (seri.GetVersion() >= 2)
+			{
+				archive << limitAngle;
+				archive << stretchiness;
+				archive << inertia;
 			}
 		}
 	}

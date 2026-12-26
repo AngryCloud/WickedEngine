@@ -81,6 +81,15 @@ namespace wi
 		vxgiResources = {};
 		meshblendResources = {};
 
+		aliasingAllocation = {};
+
+		offset_rtPostprocess = 0;
+		offset_rtPrimitiveID = 0;
+		offset_rtSceneCopy = 0;
+		offset_rtParticleDistortion = 0;
+		offset_rtWaterRipple = 0;
+		offset_rtAO = 0;
+
 		RenderPath2D::DeleteGPUResources();
 	}
 
@@ -96,7 +105,121 @@ namespace wi
 		camera->height = (float)internalResolution.y;
 
 		// Render targets:
+		GraphicsDevice::AliasingAllocator aliasing_allocator = device->CreateAliasingAllocator();
 
+		// Aliased texture descriptions:
+		TextureDesc desc_rtPostprocess;
+		{
+			desc_rtPostprocess.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+			desc_rtPostprocess.format = wi::renderer::format_rendertarget_main;
+			desc_rtPostprocess.width = internalResolution.x;
+			desc_rtPostprocess.height = internalResolution.y;
+		}
+		TextureDesc desc_rtPrimitiveID;
+		{
+			desc_rtPrimitiveID.format = wi::renderer::format_idbuffer;
+			desc_rtPrimitiveID.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
+			if (getMSAASampleCount() > 1)
+			{
+				desc_rtPrimitiveID.bind_flags |= BindFlag::UNORDERED_ACCESS;
+			}
+			desc_rtPrimitiveID.width = internalResolution.x;
+			desc_rtPrimitiveID.height = internalResolution.y;
+			desc_rtPrimitiveID.sample_count = 1;
+			desc_rtPrimitiveID.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
+		}
+		TextureDesc desc_rtSceneCopy;
+		{
+			desc_rtSceneCopy.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS | BindFlag::RENDER_TARGET;
+			desc_rtSceneCopy.format = wi::renderer::format_rendertarget_main;
+			desc_rtSceneCopy.width = internalResolution.x / 4;
+			desc_rtSceneCopy.height = internalResolution.y / 4;
+			desc_rtSceneCopy.mip_levels = std::min(8u, (uint32_t)std::log2(std::max(desc_rtSceneCopy.width, desc_rtSceneCopy.height)));
+		}
+		TextureDesc desc_rtParticleDistortion;
+		{
+			desc_rtParticleDistortion.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
+			desc_rtParticleDistortion.format = Format::R16G16_FLOAT;
+			desc_rtParticleDistortion.width = internalResolution.x;
+			desc_rtParticleDistortion.height = internalResolution.y;
+			desc_rtParticleDistortion.sample_count = 1;
+		}
+		TextureDesc desc_rtWaterRipple;
+		{
+			desc_rtWaterRipple.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
+			desc_rtWaterRipple.format = Format::R16G16_FLOAT;
+			desc_rtWaterRipple.width = internalResolution.x / 8;
+			desc_rtWaterRipple.height = internalResolution.y / 8;
+			desc_rtWaterRipple.sample_count = 1;
+		}
+		TextureDesc desc_rtAO;
+		{
+			desc_rtAO.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS | BindFlag::RENDER_TARGET;
+			desc_rtAO.format = Format::R8_UNORM;
+			desc_rtAO.width = internalResolution.x; // max ao res
+			desc_rtAO.height = internalResolution.y; // max ao res
+		}
+
+		// Main allocation for aliasing:
+		offset_rtPostprocess = offset_rtPrimitiveID = offset_rtSceneCopy = aliasing_allocator.Add({ &desc_rtPostprocess, &desc_rtPrimitiveID, &desc_rtSceneCopy });
+		offset_rtParticleDistortion = offset_rtWaterRipple = offset_rtAO = aliasing_allocator.Add({ &desc_rtParticleDistortion, &desc_rtWaterRipple, &desc_rtAO });
+		aliasingAllocation = aliasing_allocator.Commit();
+		device->SetName(&aliasingAllocation, "renderpath3D.aliasingAllocation");
+
+		// Aliasing placements:
+		{
+			device->CreateTexture(&desc_rtPostprocess, nullptr, &rtPostprocess, &aliasingAllocation, offset_rtPostprocess); // Aliased!
+			device->SetName(&rtPostprocess, "renderpath3D.rtPostprocess");
+		}
+		{
+			TextureDesc desc = desc_rtPrimitiveID;
+			device->CreateTexture(&desc, nullptr, &rtPrimitiveID, &aliasingAllocation, offset_rtPrimitiveID); // Aliased!
+			device->SetName(&rtPrimitiveID, "renderpath3D.rtPrimitiveID");
+
+			if (getMSAASampleCount() > 1)
+			{
+				desc.sample_count = getMSAASampleCount();
+				desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
+				desc.misc_flags = ResourceMiscFlag::NONE;
+				desc.layout = ResourceState::SHADER_RESOURCE; // Read by both compute (Visibility_Prepare) and pixel shaders (MSAA volumetric/aerial upsample)
+				device->CreateTexture(&desc, nullptr, &rtPrimitiveID_render);
+				device->SetName(&rtPrimitiveID_render, "renderpath3D.rtPrimitiveID_render");
+			}
+			else
+			{
+				rtPrimitiveID_render = rtPrimitiveID;
+			}
+		}
+		{
+			device->CreateTextureZeroed(&desc_rtSceneCopy, &rtSceneCopy);
+			device->SetName(&rtSceneCopy, "renderpath3D.rtSceneCopy");
+
+			device->CreateTexture(&desc_rtSceneCopy, nullptr, &rtSceneCopy_tmp, &aliasingAllocation, offset_rtSceneCopy); // Aliased!
+			device->SetName(&rtSceneCopy_tmp, "renderpath3D.rtSceneCopy_tmp");
+
+			device->CreateMipgenSubresources(rtSceneCopy);
+			device->CreateMipgenSubresources(rtSceneCopy_tmp);
+		}
+		{
+			TextureDesc desc = desc_rtParticleDistortion;
+			device->CreateTexture(&desc, nullptr, &rtParticleDistortion, &aliasingAllocation, offset_rtParticleDistortion); // Aliased!
+			device->SetName(&rtParticleDistortion, "renderpath3D.rtParticleDistortion");
+			if (getMSAASampleCount() > 1)
+			{
+				desc.sample_count = getMSAASampleCount();
+				desc.bind_flags = BindFlag::RENDER_TARGET;
+				desc.misc_flags = ResourceMiscFlag::TRANSIENT_ATTACHMENT;
+				desc.layout = ResourceState::RENDERTARGET;
+				device->CreateTexture(&desc, nullptr, &rtParticleDistortion_render);
+				device->SetName(&rtParticleDistortion_render, "renderpath3D.rtParticleDistortion_render");
+			}
+			else
+			{
+				rtParticleDistortion_render = rtParticleDistortion;
+			}
+		}
+
+		// Regular texture creations:
 		{
 			TextureDesc desc;
 			desc.format = wi::renderer::format_rendertarget_main;
@@ -122,83 +245,6 @@ namespace wi
 			{
 				rtMain_render = rtMain;
 			}
-		}
-		{
-			TextureDesc desc;
-			desc.format = wi::renderer::format_idbuffer;
-			desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
-			if (getMSAASampleCount() > 1)
-			{
-				desc.bind_flags |= BindFlag::UNORDERED_ACCESS;
-			}
-			desc.width = internalResolution.x;
-			desc.height = internalResolution.y;
-			desc.sample_count = 1;
-			desc.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
-			desc.misc_flags = ResourceMiscFlag::ALIASING_TEXTURE_RT_DS;
-			device->CreateTexture(&desc, nullptr, &rtPrimitiveID);
-			device->SetName(&rtPrimitiveID, "renderpath3D.rtPrimitiveID");
-
-			if (getMSAASampleCount() > 1)
-			{
-				desc.sample_count = getMSAASampleCount();
-				desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
-				desc.misc_flags = ResourceMiscFlag::NONE;
-				device->CreateTexture(&desc, nullptr, &rtPrimitiveID_render);
-				device->SetName(&rtPrimitiveID_render, "renderpath3D.rtPrimitiveID_render");
-			}
-			else
-			{
-				rtPrimitiveID_render = rtPrimitiveID;
-			}
-		}
-		{
-			TextureDesc desc;
-			desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
-			desc.format = Format::R16G16_FLOAT;
-			desc.width = internalResolution.x;
-			desc.height = internalResolution.y;
-			desc.sample_count = 1;
-			desc.misc_flags = ResourceMiscFlag::ALIASING_TEXTURE_RT_DS;
-			device->CreateTexture(&desc, nullptr, &rtParticleDistortion);
-			device->SetName(&rtParticleDistortion, "renderpath3D.rtParticleDistortion");
-			if (getMSAASampleCount() > 1)
-			{
-				desc.sample_count = getMSAASampleCount();
-				desc.misc_flags = ResourceMiscFlag::NONE;
-				device->CreateTexture(&desc, nullptr, &rtParticleDistortion_render);
-				device->SetName(&rtParticleDistortion_render, "renderpath3D.rtParticleDistortion_render");
-			}
-			else
-			{
-				rtParticleDistortion_render = rtParticleDistortion;
-			}
-		}
-		{
-			TextureDesc desc;
-			desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
-			desc.format = wi::renderer::format_rendertarget_main;
-			desc.width = internalResolution.x / 4;
-			desc.height = internalResolution.y / 4;
-			desc.mip_levels = std::min(8u, (uint32_t)std::log2(std::max(desc.width, desc.height)));
-			device->CreateTextureZeroed(&desc, &rtSceneCopy);
-			device->SetName(&rtSceneCopy, "renderpath3D.rtSceneCopy");
-			desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS | BindFlag::RENDER_TARGET; // render target for aliasing
-			device->CreateTexture(&desc, nullptr, &rtSceneCopy_tmp, &rtPrimitiveID);
-			device->SetName(&rtSceneCopy_tmp, "renderpath3D.rtSceneCopy_tmp");
-
-			device->CreateMipgenSubresources(rtSceneCopy);
-			device->CreateMipgenSubresources(rtSceneCopy_tmp);
-		}
-		{
-			TextureDesc desc;
-			desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
-			desc.format = wi::renderer::format_rendertarget_main;
-			desc.width = internalResolution.x;
-			desc.height = internalResolution.y;
-			assert(ComputeTextureMemorySizeInBytes(desc) <= ComputeTextureMemorySizeInBytes(rtPrimitiveID.desc)); // Aliased check
-			device->CreateTexture(&desc, nullptr, &rtPostprocess, &rtPrimitiveID); // Aliased!
-			device->SetName(&rtPostprocess, "renderpath3D.rtPostprocess");
 		}
 		{
 			TextureDesc desc;
@@ -256,18 +302,8 @@ namespace wi
 			device->CreateTexture(&desc, nullptr, &depthBuffer_Copy1);
 			device->SetName(&depthBuffer_Copy1, "renderpath3D.depthBuffer_Copy1");
 
-			for (uint32_t i = 0; i < depthBuffer_Copy.desc.mip_levels; ++i)
-			{
-				int subresource = 0;
-				subresource = device->CreateSubresource(&depthBuffer_Copy, SubresourceType::SRV, 0, 1, i, 1);
-				assert(subresource == i);
-				subresource = device->CreateSubresource(&depthBuffer_Copy, SubresourceType::UAV, 0, 1, i, 1);
-				assert(subresource == i);
-				subresource = device->CreateSubresource(&depthBuffer_Copy1, SubresourceType::SRV, 0, 1, i, 1);
-				assert(subresource == i);
-				subresource = device->CreateSubresource(&depthBuffer_Copy1, SubresourceType::UAV, 0, 1, i, 1);
-				assert(subresource == i);
-			}
+			device->CreateMipgenSubresources(depthBuffer_Copy);
+			device->CreateMipgenSubresources(depthBuffer_Copy1);
 		}
 
 		// Other resources:
@@ -365,16 +401,19 @@ namespace wi
 			camera_reflection = *camera;
 			camera_reflection.jitter = XMFLOAT2(0, 0);
 			camera_reflection.Reflect(visibility_main.reflectionPlane);
-			visibility_reflection.layerMask = getLayerMask();
-			visibility_reflection.scene = scene;
-			visibility_reflection.camera = &camera_reflection;
-			visibility_reflection.flags =
-				wi::renderer::Visibility::ALLOW_OBJECTS |
-				wi::renderer::Visibility::ALLOW_EMITTERS |
-				wi::renderer::Visibility::ALLOW_HAIRS |
-				wi::renderer::Visibility::ALLOW_LIGHTS
-				;
-			wi::renderer::UpdateVisibility(visibility_reflection);
+			if (getReflectionsEnabled())
+			{
+				visibility_reflection.layerMask = getLayerMask();
+				visibility_reflection.scene = scene;
+				visibility_reflection.camera = &camera_reflection;
+				visibility_reflection.flags =
+					wi::renderer::Visibility::ALLOW_OBJECTS |
+					wi::renderer::Visibility::ALLOW_EMITTERS |
+					wi::renderer::Visibility::ALLOW_HAIRS |
+					wi::renderer::Visibility::ALLOW_LIGHTS
+					;
+				wi::renderer::UpdateVisibility(visibility_reflection);
+			}
 		}
 
 		XMUINT2 internalResolution = GetInternalResolution();
@@ -496,8 +535,7 @@ namespace wi
 				desc.format = Format::R16G16_FLOAT;
 				desc.width = internalResolution.x / 8;
 				desc.height = internalResolution.y / 8;
-				assert(ComputeTextureMemorySizeInBytes(desc) <= ComputeTextureMemorySizeInBytes(rtParticleDistortion.desc)); // aliasing check
-				device->CreateTexture(&desc, nullptr, &rtWaterRipple, &rtParticleDistortion); // aliased!
+				device->CreateTexture(&desc, nullptr, &rtWaterRipple, &aliasingAllocation, offset_rtWaterRipple); // aliased!
 				device->SetName(&rtWaterRipple, "renderpath3D.rtWaterRipple");
 			}
 		}
@@ -505,7 +543,6 @@ namespace wi
 		{
 			rtWaterRipple = {};
 		}
-
 		if (wi::renderer::GetSurfelGIEnabled())
 		{
 			if (!surfelGIResources.result.IsValid())
@@ -529,23 +566,18 @@ namespace wi
 		// Check whether reprojected depth is required:
 		if (!first_frame && wi::renderer::IsMeshShaderAllowed() && wi::renderer::IsMeshletOcclusionCullingEnabled())
 		{
-			TextureDesc desc;
-			desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
-			desc.format = Format::R16_UNORM;
-			desc.width = internalResolution.x;
-			desc.height = internalResolution.y;
-			desc.mip_levels = GetMipCount(desc.width, desc.height, 1, 4);
-			desc.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
-			device->CreateTexture(&desc, nullptr, &reprojectedDepth);
-			device->SetName(&reprojectedDepth, "renderpath3D.reprojectedDepth");
-
-			for (uint32_t i = 0; i < reprojectedDepth.desc.mip_levels; ++i)
+			if (!reprojectedDepth.IsValid())
 			{
-				int subresource_index;
-				subresource_index = device->CreateSubresource(&reprojectedDepth, SubresourceType::SRV, 0, 1, i, 1);
-				assert(subresource_index == i);
-				subresource_index = device->CreateSubresource(&reprojectedDepth, SubresourceType::UAV, 0, 1, i, 1);
-				assert(subresource_index == i);
+				TextureDesc desc;
+				desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+				desc.format = Format::R16_UNORM;
+				desc.width = internalResolution.x;
+				desc.height = internalResolution.y;
+				desc.mip_levels = GetMipCount(desc.width, desc.height, 1, 4);
+				desc.layout = ResourceState::SHADER_RESOURCE_COMPUTE;
+				device->CreateTexture(&desc, nullptr, &reprojectedDepth);
+				device->SetName(&reprojectedDepth, "renderpath3D.reprojectedDepth");
+				device->CreateMipgenSubresources(reprojectedDepth);
 			}
 		}
 		else
@@ -616,9 +648,11 @@ namespace wi
 			frameCB.temporalaa_samplerotation = (x & 0x000000FF) | ((y & 0x000000FF) << 8);
 		}
 
+		const bool use_visibility_shading = visibility_shading_in_compute && getMSAASampleCount() == 1;
+
 		// Check whether visibility resources are required:
 		if (
-			visibility_shading_in_compute ||
+			use_visibility_shading ||
 			getSSREnabled() ||
 			getSSGIEnabled() ||
 			getRaytracedReflectionEnabled() ||
@@ -796,6 +830,9 @@ namespace wi
 
 		prerender_happened = true;
 
+		ocean_visible = scene->weather.IsOceanEnabled() && scene->ocean.IsValid() && (!scene->ocean.IsOccluded() || !wi::renderer::GetOcclusionCullingEnabled());
+		ocean_behind_clouds = ocean_visible && scene->weather.IsVolumetricClouds() && camera->Eye.y > scene->weather.volumetricCloudParameters.cloudStartHeight;
+
 		RenderPath2D::PreRender();
 	}
 
@@ -901,7 +938,6 @@ namespace wi
 			wi::renderer::DRAWSCENE_IMPOSTOR |
 			wi::renderer::DRAWSCENE_HAIRPARTICLE |
 			wi::renderer::DRAWSCENE_TESSELLATION |
-			wi::renderer::DRAWSCENE_OCCLUSIONCULLING |
 			wi::renderer::DRAWSCENE_MAINCAMERA
 			;
 
@@ -924,7 +960,7 @@ namespace wi
 			if (reprojectedDepth.IsValid())
 			{
 				wi::renderer::ComputeReprojectedDepthPyramid(
-					depthBuffer_Copy,
+					depthBuffer_Copy1,
 					rtVelocity,
 					reprojectedDepth,
 					cmd
@@ -944,8 +980,8 @@ namespace wi
 					&rtPrimitiveID_render,
 					RenderPassImage::LoadOp::CLEAR,
 					RenderPassImage::StoreOp::STORE,
-					ResourceState::SHADER_RESOURCE_COMPUTE,
-					ResourceState::SHADER_RESOURCE_COMPUTE
+					rtPrimitiveID_render.desc.layout,
+					rtPrimitiveID_render.desc.layout
 				),
 			};
 			device->RenderPassBegin(rp, arraysize(rp), cmd);
@@ -960,18 +996,21 @@ namespace wi
 			vp.width = (float)depthBuffer_Main.GetDesc().width;
 			vp.height = (float)depthBuffer_Main.GetDesc().height;
 
-			// Foreground:
-			vp.min_depth = 1 - foreground_depth_range;
-			vp.max_depth = 1;
-			device->BindViewports(1, &vp, cmd);
-			wi::renderer::DrawScene(
-				visibility_main,
-				RENDERPASS_PREPASS,
-				cmd,
-				wi::renderer::DRAWSCENE_OPAQUE |
-				wi::renderer::DRAWSCENE_FOREGROUND_ONLY |
-				wi::renderer::DRAWSCENE_MAINCAMERA
-			);
+			if (visibility_main.IsForegroundObjectVisible())
+			{
+				// Foreground:
+				vp.min_depth = 1 - foreground_depth_range;
+				vp.max_depth = 1;
+				device->BindViewports(1, &vp, cmd);
+				wi::renderer::DrawScene(
+					visibility_main,
+					RENDERPASS_PREPASS,
+					cmd,
+					wi::renderer::DRAWSCENE_OPAQUE |
+					wi::renderer::DRAWSCENE_FOREGROUND_ONLY |
+					wi::renderer::DRAWSCENE_MAINCAMERA
+				);
+			}
 
 			// Regular:
 			vp.min_depth = 0;
@@ -989,6 +1028,7 @@ namespace wi
 
 			device->RenderPassEnd(cmd);
 
+			RenderPrepassCustom(cmd);
 		});
 
 		// Main camera compute effects:
@@ -996,20 +1036,10 @@ namespace wi
 		//	must finish before "main scene opaque color pass")
 		cmd = device->BeginCommandList(QUEUE_COMPUTE);
 		device->WaitCommandList(cmd, cmd_maincamera_prepass);
-		if (video_cmd.IsValid())
-		{
-			device->WaitCommandList(cmd, video_cmd);
-		}
 		CommandList cmd_maincamera_compute_effects = cmd;
 		wi::jobsystem::Execute(ctx, [this, cmd](wi::jobsystem::JobArgs args) {
 
 			GraphicsDevice* device = wi::graphics::GetDevice();
-
-			for (size_t i = 0; i < scene->videos.GetCount(); ++i)
-			{
-				wi::scene::VideoComponent& video = scene->videos[i];
-				wi::video::ResolveVideoToRGB(&video.videoinstance, cmd);
-			}
 
 			wi::renderer::BindCameraCB(
 				*camera,
@@ -1023,6 +1053,8 @@ namespace wi
 				rtPrimitiveID_render,
 				cmd
 			);
+
+			RenderVisibilityCustom(cmd);
 
 			wi::renderer::ComputeTiledLightCulling(
 				tiledLightResources,
@@ -1111,6 +1143,11 @@ namespace wi
 				wi::renderer::PostProcess_MeshBlend_EdgeProcess(meshblendResources, cmd);
 			}
 
+			if (wi::renderer::GetDebugMeshlets())
+			{
+				wi::renderer::RenderDebugMeshlets(rtPrimitiveID, debugUAV, cmd);
+			}
+
 		});
 
 		// Occlusion culling:
@@ -1176,17 +1213,38 @@ namespace wi
 				device->EventBegin("Planar reflections Z-Prepass", cmd);
 				auto range = wi::profiler::BeginRangeGPU("Planar Reflections Z-Prepass", cmd);
 
-				RenderPassImage rp[] = {
-					RenderPassImage::DepthStencil(
+				RenderPassImage rp[2] = {};
+				uint32_t rp_count = 0;
+				if (depthBuffer_Reflection_render.desc.sample_count > 1)
+				{
+					device->Barrier(GPUBarrier::Image(&depthBuffer_Reflection, ResourceState::UNDEFINED, ResourceState::DEPTHSTENCIL), cmd);
+					rp[rp_count++] = RenderPassImage::DepthStencil(
+						&depthBuffer_Reflection_render,
+						RenderPassImage::LoadOp::CLEAR,
+						RenderPassImage::StoreOp::STORE,
+						depthBuffer_Reflection_render.desc.layout,
+						ResourceState::DEPTHSTENCIL,
+						depthBuffer_Reflection_render.desc.layout
+					);
+					rp[rp_count++] = RenderPassImage::ResolveDepth(
+						&depthBuffer_Reflection,
+						RenderPassImage::DepthResolveMode::Max,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::SHADER_RESOURCE
+					);
+				}
+				else
+				{
+					rp[rp_count++] = RenderPassImage::DepthStencil(
 						&depthBuffer_Reflection_render,
 						RenderPassImage::LoadOp::CLEAR,
 						RenderPassImage::StoreOp::STORE,
 						ResourceState::SHADER_RESOURCE,
 						ResourceState::DEPTHSTENCIL,
 						ResourceState::SHADER_RESOURCE
-					)
-				};
-				device->RenderPassBegin(rp, arraysize(rp), cmd);
+					);
+				}
+				device->RenderPassBegin(rp, rp_count, cmd);
 
 				Viewport vp;
 				vp.width = (float)depthBuffer_Reflection.GetDesc().width;
@@ -1207,11 +1265,6 @@ namespace wi
 
 				device->RenderPassEnd(cmd);
 
-				if (depthBuffer_Reflection_render.desc.sample_count > 1)
-				{
-					wi::renderer::ResolveMSAADepthBuffer(depthBuffer_Reflection, depthBuffer_Reflection_render, cmd);
-				}
-
 				if (scene->weather.IsRealisticSky() && scene->weather.IsRealisticSkyAerialPerspective())
 				{
 					wi::renderer::Postprocess_AerialPerspective(
@@ -1227,7 +1280,7 @@ namespace wi
 		}
 
 		CommandList cmd_ocean;
-		if (scene->weather.IsOceanEnabled() && scene->ocean.IsValid())
+		if (ocean_visible)
 		{
 			// Ocean simulation can be updated async to opaque passes:
 			cmd_ocean = device->BeginCommandList(QUEUE_COMPUTE);
@@ -1328,10 +1381,10 @@ namespace wi
 						RenderPassImage::DepthStencil(
 							&depthBuffer_Reflection_render,
 							RenderPassImage::LoadOp::LOAD,
-							RenderPassImage::StoreOp::STORE,
-							ResourceState::SHADER_RESOURCE,
+							RenderPassImage::StoreOp::DONTCARE,
+							depthBuffer_Reflection_render.desc.layout,
 							ResourceState::DEPTHSTENCIL,
-							ResourceState::SHADER_RESOURCE
+							depthBuffer_Reflection_render.desc.layout
 						),
 					};
 					device->RenderPassBegin(rp, arraysize(rp), cmd);
@@ -1350,9 +1403,9 @@ namespace wi
 							&depthBuffer_Reflection_render,
 							RenderPassImage::LoadOp::LOAD,
 							RenderPassImage::StoreOp::STORE,
-							ResourceState::SHADER_RESOURCE,
+							depthBuffer_Reflection_render.desc.layout,
 							ResourceState::DEPTHSTENCIL,
-							ResourceState::SHADER_RESOURCE
+							depthBuffer_Reflection_render.desc.layout
 						),
 					};
 					device->RenderPassBegin(rp, arraysize(rp), cmd);
@@ -1445,11 +1498,13 @@ namespace wi
 				wi::renderer::VXGI_Resolve(
 					vxgiResources,
 					*scene,
+					depthBuffer_Copy,
 					cmd
 				);
 			}
 
-			if (visibility_shading_in_compute)
+			const bool use_visibility_shading = visibility_shading_in_compute && getMSAASampleCount() == 1;
+			if (use_visibility_shading)
 			{
 				wi::renderer::Visibility_Shade(
 					visibilityResources,
@@ -1500,12 +1555,19 @@ namespace wi
 				device->EventEnd(cmd);
 			}
 
+			const bool mesh_blend_active = getMeshBlendEnabled() && visibility_main.IsMeshBlendVisible();
+
 			RenderPassImage rp[4] = {};
 			uint32_t rp_count = 0;
 			rp[rp_count++] = RenderPassImage::RenderTarget(
 				&rtMain_render,
-				visibility_shading_in_compute ? RenderPassImage::LoadOp::LOAD : RenderPassImage::LoadOp::CLEAR
+				use_visibility_shading ? RenderPassImage::LoadOp::LOAD : RenderPassImage::LoadOp::CLEAR
 			);
+			if (getMSAASampleCount() > 1 && mesh_blend_active)
+			{
+				// MeshBlend resolve copies rtMain, so resolve opaque scene when MSAA is active
+				rp[rp_count++] = RenderPassImage::Resolve(&rtMain);
+			}
 			if (device->CheckCapability(GraphicsDeviceCapability::VARIABLE_RATE_SHADING_TIER2) && rtShadingRate.IsValid())
 			{
 				rp[rp_count++] = RenderPassImage::ShadingRateSource(&rtShadingRate, ResourceState::UNORDERED_ACCESS, ResourceState::UNORDERED_ACCESS);
@@ -1520,7 +1582,7 @@ namespace wi
 			);
 			device->RenderPassBegin(rp, rp_count, cmd, RenderPassFlags::ALLOW_UAV_WRITES);
 
-			if (visibility_shading_in_compute)
+			if (use_visibility_shading)
 			{
 				// In visibility compute shading, the impostors must still be drawn using rasterization:
 				wi::renderer::DrawScene(
@@ -1534,18 +1596,21 @@ namespace wi
 			{
 				auto range = wi::profiler::BeginRangeGPU("Opaque Scene", cmd);
 
-				// Foreground:
-				vp.min_depth = 1 - foreground_depth_range;
-				vp.max_depth = 1;
-				device->BindViewports(1, &vp, cmd);
-				wi::renderer::DrawScene(
-					visibility_main,
-					RENDERPASS_MAIN,
-					cmd,
-					wi::renderer::DRAWSCENE_OPAQUE |
-					wi::renderer::DRAWSCENE_FOREGROUND_ONLY |
-					wi::renderer::DRAWSCENE_MAINCAMERA
-				);
+				if (visibility_main.IsForegroundObjectVisible())
+				{
+					// Foreground:
+					vp.min_depth = 1 - foreground_depth_range;
+					vp.max_depth = 1;
+					device->BindViewports(1, &vp, cmd);
+					wi::renderer::DrawScene(
+						visibility_main,
+						RENDERPASS_MAIN,
+						cmd,
+						wi::renderer::DRAWSCENE_OPAQUE |
+						wi::renderer::DRAWSCENE_FOREGROUND_ONLY |
+						wi::renderer::DRAWSCENE_MAINCAMERA
+					);
+				}
 
 				// Regular:
 				vp.min_depth = 0;
@@ -1560,16 +1625,28 @@ namespace wi
 				wi::profiler::EndRange(range); // Opaque Scene
 			}
 
+			RenderOpaqueCustom(cmd);
+
 			wi::renderer::DrawSky(*scene, cmd, false); // Note: volumetric cloud sampling disabled in sky shader, instead the postprocess will be used for a high quality effect
 
 			RenderOutline(cmd);
 
 			device->RenderPassEnd(cmd);
 
-			if (getMeshBlendEnabled() && visibility_main.IsMeshBlendVisible())
+			if (mesh_blend_active)
 			{
-				rp[0].loadop = RenderPassImage::LoadOp::LOAD;
-				wi::renderer::PostProcess_MeshBlend_Resolve(meshblendResources, rtMain, rp, rp_count, cmd);
+				RenderPassImage rp_meshblend[] = {
+					RenderPassImage::RenderTarget(&rtMain_render, RenderPassImage::LoadOp::LOAD),
+					RenderPassImage::DepthStencil(
+						&depthBuffer_Main,
+						RenderPassImage::LoadOp::LOAD,
+						RenderPassImage::StoreOp::STORE,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::DEPTHSTENCIL
+					),
+				};
+				wi::renderer::PostProcess_MeshBlend_Resolve(meshblendResources, rtMain, rp_meshblend, arraysize(rp_meshblend), cmd);
 			}
 
 			if (rtAO.IsValid())
@@ -1628,15 +1705,16 @@ namespace wi
 			});
 		}
 
-		// Opaque color part 2 - blend weather effects or resolve MSAA:
-		if (cmd_weathereffect.IsValid() || getMSAASampleCount() > 1)
+		// Opaque color part 2 - blend weather effects or resolve MSAA (only if needed before transparents):
+		const bool need_pre_transparent_resolve = getMSAASampleCount() > 1 && getFSR2Enabled();
+		if (cmd_weathereffect.IsValid() || need_pre_transparent_resolve)
 		{
 			cmd = device->BeginCommandList();
 			if (cmd_weathereffect.IsValid())
 			{
 				device->WaitCommandList(cmd, cmd_weathereffect);
 			}
-			wi::jobsystem::Execute(ctx, [this, cmd](wi::jobsystem::JobArgs args) {
+			wi::jobsystem::Execute(ctx, [this, cmd, need_pre_transparent_resolve](wi::jobsystem::JobArgs args) {
 				GraphicsDevice* device = wi::graphics::GetDevice();
 				device->EventBegin("Opaque Scene (weather blend / MSAA resolve)", cmd);
 
@@ -1655,27 +1733,24 @@ namespace wi
 				RenderPassImage rp[4] = {};
 				uint32_t rp_count = 0;
 				rp[rp_count++] = RenderPassImage::RenderTarget(&rtMain_render, RenderPassImage::LoadOp::LOAD);
-				if (getMSAASampleCount() > 1)
+				if (need_pre_transparent_resolve)
 				{
 					rp[rp_count++] = RenderPassImage::Resolve(&rtMain);
 				}
 				device->RenderPassBegin(rp, rp_count, cmd);
 
+				const Texture* primitiveID_msaa = getMSAASampleCount() > 1 ? &rtPrimitiveID_render : nullptr;
+
 				// Blend Aerial Perspective on top:
 				if (scene->weather.IsRealisticSky() && scene->weather.IsRealisticSkyAerialPerspective())
 				{
-					device->EventBegin("Aerial Perspective Blend", cmd);
-					wi::image::Params fx;
-					fx.enableFullScreen();
-					fx.blendFlag = BLENDMODE_PREMULTIPLIED;
-					wi::image::Draw(&aerialperspectiveResources.texture_output, fx, cmd);
-					device->EventEnd(cmd);
+					wi::renderer::Postprocess_AerialPerspective_Blend(aerialperspectiveResources, cmd, primitiveID_msaa);
 				}
 
-				// Blend the volumetric clouds on top:
-				if (scene->weather.IsVolumetricClouds())
+				// Blend the volumetric clouds on top of opaque scene if they will be refracted by ocean:
+				if (scene->weather.IsVolumetricClouds() && !ocean_behind_clouds)
 				{
-					wi::renderer::Postprocess_VolumetricClouds_Upsample(volumetriccloudResources, cmd);
+					wi::renderer::Postprocess_VolumetricClouds_Upsample(volumetriccloudResources, cmd, primitiveID_msaa);
 				}
 
 				device->RenderPassEnd(cmd);
@@ -1703,6 +1778,35 @@ namespace wi
 					scene->terrains[i].WritebackTileRequestsGPU(cmd_writeback_tilerequest);
 				}
 			});
+		}
+
+		// Determine whether distortion pass is needed before dispatching parallel RenderTransparents and RenderPostprocessChain jobs:
+		{
+			bool has_distortion = scene->weather.rain_amount > 0;
+			if (!has_distortion)
+			{
+				for (uint32_t emitterIndex : visibility_main.visibleEmitters)
+				{
+					if (scene->emitters[emitterIndex].shaderType == wi::EmittedParticleSystem::SOFT_DISTORTION)
+					{
+						has_distortion = true;
+						break;
+					}
+				}
+			}
+			if (!has_distortion)
+			{
+				for (size_t i = 0; i < scene->sprites.GetCount(); ++i)
+				{
+					const wi::Sprite& sprite = scene->sprites[i];
+					if (!sprite.IsHidden() && sprite.params.isExtractNormalMapEnabled())
+					{
+						has_distortion = true;
+						break;
+					}
+				}
+			}
+			distortion_rendered = has_distortion;
 		}
 
 		// Transparents, post processes, etc:
@@ -1734,8 +1838,18 @@ namespace wi
 
 		CommandList cmd_postprocess = device->BeginCommandList();
 		cmd = cmd_postprocess;
+		if (video_cmd.IsValid())
+		{
+			device->WaitCommandList(cmd, video_cmd);
+		}
 		wi::jobsystem::Execute(ctx, [this, cmd](wi::jobsystem::JobArgs args) {
 			RenderPostprocessChain(cmd);
+
+			for (size_t i = 0; i < scene->videos.GetCount(); ++i)
+			{
+				wi::scene::VideoComponent& video = scene->videos[i];
+				wi::video::ResolveVideoToRGB(&video.videoinstance, cmd);
+			}
 
 			GraphicsDevice* device = wi::graphics::GetDevice();
 			device->Barrier(GPUBarrier::Image(&debugUAV, ResourceState::UNORDERED_ACCESS, debugUAV.desc.layout), cmd);
@@ -1769,7 +1883,8 @@ namespace wi
 		if (
 			wi::renderer::GetDebugLightCulling() ||
 			wi::renderer::GetVariableRateShadingClassificationDebug() ||
-			wi::renderer::GetSurfelGIDebugEnabled()
+			wi::renderer::GetSurfelGIDebugEnabled() ||
+			wi::renderer::GetDebugMeshlets()
 			)
 		{
 			fx.enableFullScreen();
@@ -1922,43 +2037,20 @@ namespace wi
 
 			device->EventBegin("Light Shafts", cmd);
 
-			const Texture* texture_fullres = nullptr;
-
 			// Render sun stencil cutout:
 			{
-				if (getMSAASampleCount() > 1)
-				{
-					RenderPassImage rp[] = {
-						RenderPassImage::RenderTarget(&rtSun[0], RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::DONTCARE),
-						RenderPassImage::Resolve(&rtSun_resolved),
-						RenderPassImage::DepthStencil(
-							&depthBuffer_Main,
-							RenderPassImage::LoadOp::LOAD,
-							RenderPassImage::StoreOp::STORE,
-							ResourceState::DEPTHSTENCIL,
-							ResourceState::DEPTHSTENCIL,
-							ResourceState::DEPTHSTENCIL
-						),
-					};
-					device->RenderPassBegin(rp, arraysize(rp), cmd);
-					texture_fullres = &rtSun_resolved;
-				}
-				else
-				{
-					RenderPassImage rp[] = {
-						RenderPassImage::DepthStencil(
-							&depthBuffer_Main,
-							RenderPassImage::LoadOp::LOAD,
-							RenderPassImage::StoreOp::STORE,
-							ResourceState::DEPTHSTENCIL,
-							ResourceState::DEPTHSTENCIL,
-							ResourceState::DEPTHSTENCIL
-						),
-						RenderPassImage::RenderTarget(&rtSun[0], RenderPassImage::LoadOp::CLEAR),
-					};
-					device->RenderPassBegin(rp, arraysize(rp), cmd);
-					texture_fullres = &rtSun[0];
-				}
+				RenderPassImage rp[] = {
+					RenderPassImage::DepthStencil(
+						&depthBuffer_Main,
+						RenderPassImage::LoadOp::LOAD,
+						RenderPassImage::StoreOp::STORE,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::DEPTHSTENCIL
+					),
+					RenderPassImage::RenderTarget(&rtSun[0], RenderPassImage::LoadOp::CLEAR),
+				};
+				device->RenderPassBegin(rp, arraysize(rp), cmd);
 
 				Viewport vp;
 				vp.width = (float)depthBuffer_Main.GetDesc().width;
@@ -1979,8 +2071,8 @@ namespace wi
 					1.0f, 1.0f, 0.1f, 1.0f,
 					camera->GetProjection(), camera->GetView(), XMMatrixIdentity());
 				{
-					// Downsample to low res first:
-					wi::renderer::Postprocess_Downsample4x(*texture_fullres, rtSun[2], cmd);
+					// Downsample to low res first (supports MSAA input directly without full-res resolve):
+					wi::renderer::Postprocess_Downsample4x(rtSun[0], rtSun[2], cmd);
 
 					XMFLOAT2 sun;
 					XMStoreFloat2(&sun, sunPos);
@@ -2037,7 +2129,7 @@ namespace wi
 			device->ClearUAV(&rtSceneCopy_tmp, 0, cmd);
 		}
 
-		wi::renderer::Postprocess_Downsample4x(rtMain, rtSceneCopy, cmd);
+		wi::renderer::Postprocess_Downsample4x(rtMain_render, rtSceneCopy, cmd);
 
 		device->Barrier(GPUBarrier::Image(&rtSceneCopy_tmp, ResourceState::UNORDERED_ACCESS, rtSceneCopy_tmp.desc.layout), cmd);
 
@@ -2105,13 +2197,16 @@ namespace wi
 		vp.max_depth = 1;
 		device->BindViewports(1, &vp, cmd);
 
-		RenderPassImage rp[3];
-		uint32_t rp_count = 0;
+		const Texture* primitiveID_msaa = getMSAASampleCount() > 1 ? &rtPrimitiveID_render : nullptr;
+		const bool transparents_visible = visibility_main.IsTransparentsVisible();
+
+		RenderPassImage rp_final[3];
+		uint32_t rp_final_count = 0;
 		if (getMSAASampleCount() > 1)
 		{
-			rp[rp_count++] = RenderPassImage::RenderTarget(&rtMain_render, RenderPassImage::LoadOp::LOAD);
-			rp[rp_count++] = RenderPassImage::Resolve(&rtMain);
-			rp[rp_count++] = RenderPassImage::DepthStencil(
+			rp_final[rp_final_count++] = RenderPassImage::RenderTarget(&rtMain_render, RenderPassImage::LoadOp::LOAD, RenderPassImage::StoreOp::DONTCARE);
+			rp_final[rp_final_count++] = RenderPassImage::Resolve(&rtMain);
+			rp_final[rp_final_count++] = RenderPassImage::DepthStencil(
 				&depthBuffer_Main,
 				RenderPassImage::LoadOp::LOAD,
 				RenderPassImage::StoreOp::STORE,
@@ -2122,9 +2217,8 @@ namespace wi
 		}
 		else
 		{
-
-			rp[rp_count++] = RenderPassImage::RenderTarget(&rtMain_render, RenderPassImage::LoadOp::LOAD);
-			rp[rp_count++] = RenderPassImage::DepthStencil(
+			rp_final[rp_final_count++] = RenderPassImage::RenderTarget(&rtMain_render, RenderPassImage::LoadOp::LOAD);
+			rp_final[rp_final_count++] = RenderPassImage::DepthStencil(
 				&depthBuffer_Main,
 				RenderPassImage::LoadOp::LOAD,
 				RenderPassImage::StoreOp::STORE,
@@ -2135,14 +2229,55 @@ namespace wi
 		}
 
 		// Draw only the ocean first, fog and lightshafts will be blended on top:
-		if (scene->weather.IsOceanEnabled() && scene->ocean.IsValid() && (!scene->ocean.IsOccluded() || !wi::renderer::GetOcclusionCullingEnabled()))
+		if (ocean_visible)
 		{
 			device->EventBegin("Copy scene tex only mip0 for ocean", cmd);
-			wi::renderer::Postprocess_Downsample4x(rtMain, rtSceneCopy, cmd);
+			wi::renderer::Postprocess_Downsample4x(rtMain_render, rtSceneCopy, cmd);
 			device->EventEnd(cmd);
 
-			device->RenderPassBegin(rp, rp_count, cmd);
+			if (transparents_visible)
+			{
+				// Separate pass only when transparents need an updated scene MIP chain after ocean (no MSAA resolve needed)
+				RenderPassImage rp_ocean[] = {
+					RenderPassImage::RenderTarget(&rtMain_render, RenderPassImage::LoadOp::LOAD),
+					RenderPassImage::DepthStencil(
+						&depthBuffer_Main,
+						RenderPassImage::LoadOp::LOAD,
+						RenderPassImage::StoreOp::STORE,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::DEPTHSTENCIL,
+						ResourceState::DEPTHSTENCIL
+					),
+				};
+				device->RenderPassBegin(rp_ocean, arraysize(rp_ocean), cmd);
 
+				wi::renderer::DrawScene(
+					visibility_main,
+					RENDERPASS_MAIN,
+					cmd,
+					wi::renderer::DRAWSCENE_OCEAN
+				);
+
+				// Blend the volumetric clouds on top of ocean if they will NOT be refracted by ocean:
+				if (scene->weather.IsVolumetricClouds() && ocean_behind_clouds)
+				{
+					wi::renderer::Postprocess_VolumetricClouds_Upsample(volumetriccloudResources, cmd, primitiveID_msaa);
+				}
+
+				device->RenderPassEnd(cmd);
+			}
+		}
+
+		if (transparents_visible)
+		{
+			RenderSceneMIPChain(cmd);
+		}
+
+		device->RenderPassBegin(rp_final, rp_final_count, cmd);
+
+		if (ocean_visible && !transparents_visible)
+		{
+			// Merged ocean pass: avoids an extra render pass split and resolve when no transparents are visible
 			wi::renderer::DrawScene(
 				visibility_main,
 				RENDERPASS_MAIN,
@@ -2150,18 +2285,15 @@ namespace wi
 				wi::renderer::DRAWSCENE_OCEAN
 			);
 
-			device->RenderPassEnd(cmd);
+			// Blend the volumetric clouds on top of ocean if they will NOT be refracted by ocean:
+			if (scene->weather.IsVolumetricClouds() && ocean_behind_clouds)
+			{
+				wi::renderer::Postprocess_VolumetricClouds_Upsample(volumetriccloudResources, cmd, primitiveID_msaa);
+			}
 		}
-
-		if (visibility_main.IsTransparentsVisible())
-		{
-			RenderSceneMIPChain(cmd);
-		}
-
-		device->RenderPassBegin(rp, rp_count, cmd);
 
 		// Transparent scene
-		if (visibility_main.IsTransparentsVisible())
+		if (transparents_visible)
 		{
 			auto range = wi::profiler::BeginRangeGPU("Transparent Scene", cmd);
 			device->EventBegin("Transparent Scene", cmd);
@@ -2176,22 +2308,24 @@ namespace wi
 				cmd,
 				wi::renderer::DRAWSCENE_TRANSPARENT |
 				wi::renderer::DRAWSCENE_TESSELLATION |
-				wi::renderer::DRAWSCENE_OCCLUSIONCULLING |
 				wi::renderer::DRAWSCENE_MAINCAMERA
 			);
 
-			// Foreground:
-			vp.min_depth = 1 - foreground_depth_range;
-			vp.max_depth = 1;
-			device->BindViewports(1, &vp, cmd);
-			wi::renderer::DrawScene(
-				visibility_main,
-				RENDERPASS_MAIN,
-				cmd,
-				wi::renderer::DRAWSCENE_TRANSPARENT |
-				wi::renderer::DRAWSCENE_FOREGROUND_ONLY |
-				wi::renderer::DRAWSCENE_MAINCAMERA
-			);
+			if (visibility_main.IsForegroundObjectVisible())
+			{
+				// Foreground:
+				vp.min_depth = 1 - foreground_depth_range;
+				vp.max_depth = 1;
+				device->BindViewports(1, &vp, cmd);
+				wi::renderer::DrawScene(
+					visibility_main,
+					RENDERPASS_MAIN,
+					cmd,
+					wi::renderer::DRAWSCENE_TRANSPARENT |
+					wi::renderer::DRAWSCENE_FOREGROUND_ONLY |
+					wi::renderer::DRAWSCENE_MAINCAMERA
+				);
+			}
 
 			// Reset normal viewport:
 			vp.min_depth = 0;
@@ -2221,7 +2355,8 @@ namespace wi
 				rtMain,
 				cmd,
 				true,
-				1.5f
+				1.5f,
+				primitiveID_msaa
 			);
 			device->EventEnd(cmd);
 		}
@@ -2249,6 +2384,7 @@ namespace wi
 		device->RenderPassEnd(cmd);
 
 		// Distortion particles:
+		if (distortion_rendered)
 		{
 			if (rtWaterRipple.IsValid())
 			{
@@ -2258,7 +2394,7 @@ namespace wi
 			if (getMSAASampleCount() > 1)
 			{
 				RenderPassImage rp[] = {
-					RenderPassImage::RenderTarget(&rtParticleDistortion_render, RenderPassImage::LoadOp::CLEAR),
+					RenderPassImage::RenderTarget(&rtParticleDistortion_render, RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::DONTCARE, ResourceState::RENDERTARGET, ResourceState::RENDERTARGET),
 					RenderPassImage::Resolve(&rtParticleDistortion),
 					RenderPassImage::DepthStencil(
 						&depthBuffer_Main,
@@ -2451,7 +2587,7 @@ namespace wi
 				getSaturation(),
 				getDitherEnabled(),
 				getColorGradingEnabled() ? (scene->weather.colorGradingMap.IsValid() ? &scene->weather.colorGradingMap.GetTexture() : nullptr) : nullptr,
-				&rtParticleDistortion,
+				distortion_rendered ? &rtParticleDistortion : nullptr,
 				getEyeAdaptionEnabled() ? &luminanceResources.luminance : nullptr,
 				getBloomEnabled() ? &bloomResources.texture_bloom : nullptr,
 				colorspace,
@@ -2593,6 +2729,8 @@ namespace wi
 				desc.mip_levels = 1;
 				if (camera.render_to_texture.sample_count > 1)
 				{
+					device->CreateSubresource(&camera.render_to_texture.rendertarget_render, SubresourceType::RTV, 0, 1, 0, 1); // resolve, swapped
+					device->CreateSubresource(&camera.render_to_texture.rendertarget_display, SubresourceType::RTV, 0, 1, 0, 1); // resolve, swapped
 					desc.sample_count = camera.render_to_texture.sample_count;
 					desc.layout = ResourceState::RENDERTARGET;
 					desc.bind_flags = BindFlag::RENDER_TARGET;
@@ -2606,8 +2744,16 @@ namespace wi
 				}
 
 				desc.format = wi::renderer::format_depthbuffer_main;
-				desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
-				desc.layout = ResourceState::SHADER_RESOURCE;
+				if (camera.render_to_texture.sample_count > 1)
+				{
+					desc.bind_flags = BindFlag::DEPTH_STENCIL;
+					desc.layout = ResourceState::DEPTHSTENCIL;
+				}
+				else
+				{
+					desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
+					desc.layout = ResourceState::SHADER_RESOURCE;
+				}
 				success = device->CreateTexture(&desc, nullptr, &camera.render_to_texture.depthstencil);
 				assert(success);
 				device->SetName(&camera.render_to_texture.depthstencil, "CameraComponent::depthstencil");
@@ -2615,9 +2761,9 @@ namespace wi
 				if (camera.render_to_texture.sample_count > 1)
 				{
 					desc.sample_count = 1;
-					desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+					desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
 					desc.layout = ResourceState::SHADER_RESOURCE;
-					desc.format = Format::R32_FLOAT;
+					desc.format = wi::renderer::format_depthbuffer_main;
 					success = device->CreateTexture(&desc, nullptr, &camera.render_to_texture.depthstencil_resolved);
 					assert(success);
 					device->SetName(&camera.render_to_texture.depthstencil_resolved, "CameraComponent::depthstencil_resolved");
@@ -2640,6 +2786,7 @@ namespace wi
 			}
 			camera.width = (float)camera.render_to_texture.resolution.x;
 			camera.height = (float)camera.render_to_texture.resolution.y;
+			camera.sample_count = camera.render_to_texture.sample_count;
 			camera.UpdateCamera();
 
 			if (camera.render_to_texture.depthstencil_resolved.IsValid())
@@ -2686,10 +2833,19 @@ namespace wi
 				device->BindViewports(1, &vp, cmd);
 				// prepass:
 				{
-					RenderPassImage rp[] = {
-						RenderPassImage::DepthStencil(&camera.render_to_texture.depthstencil, RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::STORE, camera.render_to_texture.depthstencil.desc.layout, ResourceState::DEPTHSTENCIL, ResourceState::SHADER_RESOURCE),
-					};
-					device->RenderPassBegin(rp, arraysize(rp), cmd);
+					RenderPassImage rp[2] = {};
+					uint32_t rp_count = 0;
+					if (camera.render_to_texture.depthstencil_resolved.IsValid())
+					{
+						device->Barrier(GPUBarrier::Image(&camera.render_to_texture.depthstencil_resolved, ResourceState::UNDEFINED, ResourceState::DEPTHSTENCIL), cmd);
+						rp[rp_count++] = RenderPassImage::DepthStencil(&camera.render_to_texture.depthstencil, RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::STORE, camera.render_to_texture.depthstencil.desc.layout, ResourceState::DEPTHSTENCIL, camera.render_to_texture.depthstencil.desc.layout);
+						rp[rp_count++] = RenderPassImage::ResolveDepth(&camera.render_to_texture.depthstencil_resolved, RenderPassImage::DepthResolveMode::Max, ResourceState::DEPTHSTENCIL, ResourceState::SHADER_RESOURCE);
+					}
+					else
+					{
+						rp[rp_count++] = RenderPassImage::DepthStencil(&camera.render_to_texture.depthstencil, RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::STORE, camera.render_to_texture.depthstencil.desc.layout, ResourceState::DEPTHSTENCIL, ResourceState::SHADER_RESOURCE);
+					}
+					device->RenderPassBegin(rp, rp_count, cmd);
 					wi::renderer::DrawScene(
 						visibility,
 						RENDERPASS_PREPASS_DEPTHONLY,
@@ -2699,10 +2855,6 @@ namespace wi
 						wi::renderer::DRAWSCENE_HAIRPARTICLE
 					);
 					device->RenderPassEnd(cmd);
-				}
-				if (camera.render_to_texture.depthstencil_resolved.IsValid())
-				{
-					wi::renderer::ResolveMSAADepthBuffer(camera.render_to_texture.depthstencil_resolved, camera.render_to_texture.depthstencil, cmd);
 				}
 				wi::renderer::TiledLightResources tiledres;
 				tiledres.tileCount = camera.render_to_texture.tileCount;
@@ -2721,7 +2873,7 @@ namespace wi
 					{
 						rp[rp_count++] = RenderPassImage::RenderTarget(&camera.render_to_texture.rendertarget_render, RenderPassImage::LoadOp::CLEAR);
 					}
-					rp[rp_count++] = RenderPassImage::DepthStencil(&camera.render_to_texture.depthstencil, RenderPassImage::LoadOp::LOAD, RenderPassImage::StoreOp::DONTCARE, ResourceState::SHADER_RESOURCE, ResourceState::DEPTHSTENCIL, camera.render_to_texture.depthstencil.desc.layout);
+					rp[rp_count++] = RenderPassImage::DepthStencil(&camera.render_to_texture.depthstencil, RenderPassImage::LoadOp::LOAD, RenderPassImage::StoreOp::DONTCARE, camera.render_to_texture.depthstencil.desc.layout, ResourceState::DEPTHSTENCIL, camera.render_to_texture.depthstencil.desc.layout);
 					device->RenderPassBegin(rp, rp_count, cmd);
 					wi::renderer::DrawScene(
 						visibility,
@@ -2826,8 +2978,7 @@ namespace wi
 		}
 
 		GraphicsDevice* device = wi::graphics::GetDevice();
-		assert(ComputeTextureMemorySizeInBytes(desc) <= ComputeTextureMemorySizeInBytes(rtParticleDistortion.desc)); // aliasing check
-		device->CreateTexture(&desc, nullptr, &rtAO, &rtParticleDistortion); // aliasing!
+		device->CreateTexture(&desc, nullptr, &rtAO, &aliasingAllocation, offset_rtAO); // aliasing!
 		device->SetName(&rtAO, "renderpath3D.rtAO");
 	}
 	void RenderPath3D::setSSREnabled(bool value)
@@ -3085,9 +3236,17 @@ namespace wi
 			device->SetName(&rtReflection_render, "renderpath3D.rtReflection_render");
 
 			desc.misc_flags = ResourceMiscFlag::NONE;
-			desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
 			desc.format = wi::renderer::format_depthbuffer_main;
-			desc.layout = ResourceState::SHADER_RESOURCE;
+			if (desc.sample_count > 1)
+			{
+				desc.bind_flags = BindFlag::DEPTH_STENCIL;
+				desc.layout = ResourceState::DEPTHSTENCIL;
+			}
+			else
+			{
+				desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
+				desc.layout = ResourceState::SHADER_RESOURCE;
+			}
 			device->CreateTexture(&desc, nullptr, &depthBuffer_Reflection_render);
 			device->SetName(&depthBuffer_Reflection_render, "renderpath3D.depthBuffer_Reflection_render");
 
@@ -3096,11 +3255,13 @@ namespace wi
 				desc.sample_count = 1;
 				desc.format = wi::renderer::format_rendertarget_main;
 				desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
+				desc.layout = ResourceState::SHADER_RESOURCE;
 				device->CreateTexture(&desc, nullptr, &rtReflection);
 				device->SetName(&rtReflection, "renderpath3D.rtReflection");
 
-				desc.format = Format::R16_UNORM;
-				desc.bind_flags = BindFlag::UNORDERED_ACCESS | BindFlag::SHADER_RESOURCE;
+				desc.format = wi::renderer::format_depthbuffer_main;
+				desc.bind_flags = BindFlag::DEPTH_STENCIL | BindFlag::SHADER_RESOURCE;
+				desc.layout = ResourceState::SHADER_RESOURCE;
 				device->CreateTexture(&desc, nullptr, &depthBuffer_Reflection);
 				device->SetName(&depthBuffer_Reflection, "renderpath3D.depthBuffer_Reflection");
 			}
@@ -3196,15 +3357,7 @@ namespace wi
 			device->CreateTexture(&desc, nullptr, &rtSun[2]);
 			device->SetName(&rtSun[2], "renderpath3D.rtSun[2]");
 
-			if (getMSAASampleCount() > 1)
-			{
-				desc.bind_flags = BindFlag::RENDER_TARGET | BindFlag::SHADER_RESOURCE;
-				desc.width = internalResolution.x;
-				desc.height = internalResolution.y;
-				desc.sample_count = 1;
-				device->CreateTexture(&desc, nullptr, &rtSun_resolved);
-				device->SetName(&rtSun_resolved, "renderpath3D.rtSun_resolved");
-			}
+			rtSun_resolved = {};
 		}
 		else
 		{

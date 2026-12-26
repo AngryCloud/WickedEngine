@@ -123,10 +123,11 @@ namespace wi::graphics
 				inline bool IsValid() const { return commandList != nullptr; }
 			};
 			wi::vector<CopyCMD> freelist;
+			std::deque<CopyCMD> async_worklist;
 
 			void init(GraphicsDevice_DX12* device);
 			CopyCMD allocate(uint64_t staging_size);
-			void submit(CopyCMD cmd);
+			void submit(CopyCMD cmd, bool wait_cpu = true);
 		};
 		mutable CopyAllocator copyAllocator;
 
@@ -216,8 +217,12 @@ namespace wi::graphics
 			ID3D12Resource* resolve_src_ds = nullptr;
 			ID3D12Resource* resolve_dst_ds = nullptr;
 			DXGI_FORMAT resolve_ds_format = {};
+			D3D12_RESOLVE_MODE resolve_ds_mode = D3D12_RESOLVE_MODE_MIN;
+			DXGI_FORMAT resolve_stencil_format = {};
+			D3D12_RESOLVE_MODE resolve_stencil_mode = D3D12_RESOLVE_MODE_MIN;
 			wi::vector<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS> resolve_subresources[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
 			wi::vector<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS> resolve_subresources_dsv = {};
+			wi::vector<D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS> resolve_subresources_stencil = {};
 			wi::vector<D3D12_RESOURCE_BARRIER> resolve_src_barriers;
 
 			void reset(uint32_t bufferindex)
@@ -248,9 +253,12 @@ namespace wi::graphics
 					resolve_subresources[i].clear();
 				}
 				resolve_subresources_dsv.clear();
+				resolve_subresources_stencil.clear();
 				resolve_src_barriers.clear();
 				resolve_src_ds = nullptr;
 				resolve_dst_ds = nullptr;
+				resolve_ds_format = DXGI_FORMAT_UNKNOWN;
+				resolve_stencil_format = DXGI_FORMAT_UNKNOWN;
 				shading_rate_image = nullptr;
 			}
 
@@ -381,6 +389,8 @@ namespace wi::graphics
 			return alignment;
 		}
 
+		SizeAlignment GetDeviceTextureMemoryRequirements(const TextureDesc* desc) const override;
+
 		MemoryUsage GetMemoryUsage() const override
 		{
 			MemoryUsage retval;
@@ -394,6 +404,9 @@ namespace wi::graphics
 		uint32_t GetMaxViewportCount() const override { return D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE; };
 
 		void SparseUpdate(QUEUE_TYPE queue, const SparseUpdateCommand* commands, uint32_t command_count) override;
+
+		void CopyBufferAsync(const GPUBufferCopyCommand* commands, uint32_t command_count, const char* name = nullptr) const override;
+		void CopyTextureAsync(const TextureCopyCommand* commands, uint32_t command_count, const char* name = nullptr) const override;
 
 		const char* GetTag() const override { return "[DX12]"; }
 

@@ -662,6 +662,7 @@ Luna<Scene_BindLua>::FunctionType Scene_BindLua::methods[] = {
 	lunamethod(Scene_BindLua, Entity_GetHumanoidArray),
 	lunamethod(Scene_BindLua, Entity_GetDecalArray),
 	lunamethod(Scene_BindLua, Entity_GetSpriteArray),
+	lunamethod(Scene_BindLua, Entity_GetFontArray),
 	lunamethod(Scene_BindLua, Entity_GetVoxelGridArray),
 	lunamethod(Scene_BindLua, Entity_GetMetadataArray),
 	lunamethod(Scene_BindLua, Entity_GetCharacterArray),
@@ -5140,6 +5141,8 @@ Luna<MeshComponent_BindLua>::FunctionType MeshComponent_BindLua::methods[] = {
 	lunamethod(MeshComponent_BindLua, SetMeshSubsetMaterialID),
 	lunamethod(MeshComponent_BindLua, GetMeshSubsetMaterialID),
 	lunamethod(MeshComponent_BindLua, CreateSubset),
+	lunamethod(MeshComponent_BindLua, SetClusterLODEnabled),
+	lunamethod(MeshComponent_BindLua, IsClusterLODEnabled),
 	{ NULL, NULL }
 };
 Luna<MeshComponent_BindLua>::PropertyType MeshComponent_BindLua::properties[] = {
@@ -5184,6 +5187,34 @@ int MeshComponent_BindLua::GetMeshSubsetMaterialID(lua_State* L)
 int MeshComponent_BindLua::CreateSubset(lua_State* L)
 {
 	wi::lua::SSetInt(L, (int)component->CreateSubset());
+	return 1;
+}
+int MeshComponent_BindLua::SetClusterLODEnabled(lua_State* L)
+{
+	int argc = wi::lua::SGetArgCount(L);
+	if (argc < 1)
+	{
+		wi::lua::SError(L, "SetClusterLODEnabled(bool value) not enough arguments!");
+		return 0;
+	}
+	const bool value = wi::lua::SGetBool(L, 1);
+	if (value != component->IsClusterLODEnabled())
+	{
+		component->SetClusterLODEnabled(value);
+		if (component->generalBuffer.IsValid())
+		{
+			component->CreateRenderData();
+			if (!component->BLASes.empty())
+			{
+				component->CreateRaytracingRenderData();
+			}
+		}
+	}
+	return 0;
+}
+int MeshComponent_BindLua::IsClusterLODEnabled(lua_State* L)
+{
+	wi::lua::SSetBool(L, component->IsClusterLODEnabled());
 	return 1;
 }
 
@@ -5574,6 +5605,7 @@ Luna<LightComponent_BindLua>::FunctionType LightComponent_BindLua::methods[] = {
 	lunamethod(LightComponent_BindLua, SetColor),
 	lunamethod(LightComponent_BindLua, SetCastShadow),
 	lunamethod(LightComponent_BindLua, SetVolumetricsEnabled),
+	lunamethod(LightComponent_BindLua, SetVisualizerEnabled),
 	lunamethod(LightComponent_BindLua, SetOuterConeAngle),
 	lunamethod(LightComponent_BindLua, SetInnerConeAngle),
 	lunamethod(LightComponent_BindLua, GetType),
@@ -5735,6 +5767,20 @@ int LightComponent_BindLua::SetVolumetricsEnabled(lua_State* L)
 
 	return 0;
 }
+int LightComponent_BindLua::SetVisualizerEnabled(lua_State* L)
+{
+	int argc = wi::lua::SGetArgCount(L);
+	if (argc > 0)
+	{
+		component->SetVisualizerEnabled(wi::lua::SGetBool(L, 1));
+	}
+	else
+	{
+		wi::lua::SError(L, "SetVisualizerEnabled(bool value) not enough arguments!");
+	}
+
+	return 0;
+}
 int LightComponent_BindLua::SetFOV(lua_State* L)
 {
 	int argc = wi::lua::SGetArgCount(L);
@@ -5809,6 +5855,7 @@ Luna<ObjectComponent_BindLua>::FunctionType ObjectComponent_BindLua::methods[] =
 	lunamethod(ObjectComponent_BindLua, GetEmissiveColor),
 	lunamethod(ObjectComponent_BindLua, GetUserStencilRef),
 	lunamethod(ObjectComponent_BindLua, GetDrawDistance),
+	lunamethod(ObjectComponent_BindLua, GetLodBias),
 	lunamethod(ObjectComponent_BindLua, IsForeground),
 	lunamethod(ObjectComponent_BindLua, IsNotVisibleInMainCamera),
 	lunamethod(ObjectComponent_BindLua, IsNotVisibleInReflections),
@@ -5826,6 +5873,7 @@ Luna<ObjectComponent_BindLua>::FunctionType ObjectComponent_BindLua::methods[] =
 	lunamethod(ObjectComponent_BindLua, SetEmissiveColor),
 	lunamethod(ObjectComponent_BindLua, SetUserStencilRef),
 	lunamethod(ObjectComponent_BindLua, SetDrawDistance),
+	lunamethod(ObjectComponent_BindLua, SetLodBias),
 	lunamethod(ObjectComponent_BindLua, SetForeground),
 	lunamethod(ObjectComponent_BindLua, SetNotVisibleInMainCamera),
 	lunamethod(ObjectComponent_BindLua, SetNotVisibleInReflections),
@@ -5841,6 +5889,7 @@ Luna<ObjectComponent_BindLua>::PropertyType ObjectComponent_BindLua::properties[
 	lunaproperty(ObjectComponent_BindLua, EmissiveColor),
 	lunaproperty(ObjectComponent_BindLua, UserStencilRef),
 	lunaproperty(ObjectComponent_BindLua, DrawDistance),
+	lunaproperty(ObjectComponent_BindLua, LodBias),
 	{ NULL, NULL }
 };
 
@@ -5878,9 +5927,9 @@ int ObjectComponent_BindLua::GetUserStencilRef(lua_State* L)
 	wi::lua::SSetInt(L, (int)component->userStencilRef);
 	return 1;
 }
-int ObjectComponent_BindLua::GetLodDistanceMultiplier(lua_State* L)
+int ObjectComponent_BindLua::GetLodBias(lua_State* L)
 {
-	wi::lua::SSetInt(L, 0);
+	wi::lua::SSetFloat(L, component->lod_bias);
 	return 1;
 }
 int ObjectComponent_BindLua::GetDrawDistance(lua_State* L)
@@ -6082,7 +6131,7 @@ int ObjectComponent_BindLua::SetUserStencilRef(lua_State* L)
 
 	return 0;
 }
-int ObjectComponent_BindLua::SetLodDistanceMultiplier(lua_State* L)
+int ObjectComponent_BindLua::SetLodBias(lua_State* L)
 {
 	int argc = wi::lua::SGetArgCount(L);
 	if (argc > 0)
@@ -6092,7 +6141,7 @@ int ObjectComponent_BindLua::SetLodDistanceMultiplier(lua_State* L)
 	}
 	else
 	{
-		wi::lua::SError(L, "SetLodDistanceMultiplier(float value) not enough arguments!");
+		wi::lua::SError(L, "SetLodBias(float value) not enough arguments!");
 	}
 
 	return 0;
@@ -6307,6 +6356,9 @@ Luna<SpringComponent_BindLua>::PropertyType SpringComponent_BindLua::properties[
 	lunaproperty(SpringComponent_BindLua, HitRadius),
 	lunaproperty(SpringComponent_BindLua, GravityPower),
 	lunaproperty(SpringComponent_BindLua, GravityDirection),
+	lunaproperty(SpringComponent_BindLua, LimitAngle),
+	lunaproperty(SpringComponent_BindLua, Stretchiness),
+	lunaproperty(SpringComponent_BindLua, Inertia),
 	{ NULL, NULL }
 };
 
@@ -6340,7 +6392,7 @@ int SpringComponent_BindLua::SetDamping(lua_State* L)
 	if (argc > 0)
 	{
 		float value = wi::lua::SGetFloat(L, 1);
-		component->stiffnessForce = value;
+		component->dragForce = value;
 	}
 	else
 	{
@@ -6365,7 +6417,7 @@ int SpringComponent_BindLua::SetWindAffection(lua_State* L)
 int SpringComponent_BindLua::GetWindAffection(lua_State* L)
 {
 	wi::lua::SSetFloat(L, component->windForce);
-	return 0;
+	return 1;
 }
 
 
@@ -6866,6 +6918,10 @@ Luna<WeatherComponent_BindLua>::FunctionType WeatherComponent_BindLua::methods[]
 	lunamethod(WeatherComponent_BindLua, SetRealisticSkyHighQuality),
 	lunamethod(WeatherComponent_BindLua, SetRealisticSkyReceiveShadow),
 	lunamethod(WeatherComponent_BindLua, SetVolumetricCloudsReceiveShadow),
+	lunamethod(WeatherComponent_BindLua, GetSkyMapName),
+	lunamethod(WeatherComponent_BindLua, SetSkyMapName),
+	lunamethod(WeatherComponent_BindLua, GetColorGradingMapName),
+	lunamethod(WeatherComponent_BindLua, SetColorGradingMapName),
 	{ NULL, NULL }
 };
 Luna<WeatherComponent_BindLua>::PropertyType WeatherComponent_BindLua::properties[] = {
@@ -7301,6 +7357,8 @@ Luna<VideoComponent_BindLua>::FunctionType VideoComponent_BindLua::methods[] = {
 	lunamethod(VideoComponent_BindLua, Play),
 	lunamethod(VideoComponent_BindLua, Stop),
 	lunamethod(VideoComponent_BindLua, SetLooped),
+	lunamethod(VideoComponent_BindLua, SetVolume),
+	lunamethod(VideoComponent_BindLua, GetVolume),
 	lunamethod(VideoComponent_BindLua, GetLength),
 	lunamethod(VideoComponent_BindLua, GetCurrentTimer),
 	lunamethod(VideoComponent_BindLua, Seek),
@@ -7348,6 +7406,16 @@ int VideoComponent_BindLua::SetLooped(lua_State* L)
 	component->SetLooped(value);
 
 	return 0;
+}
+int VideoComponent_BindLua::SetVolume(lua_State* L)
+{
+	component->volume = wi::lua::SGetFloat(L, 1);
+	return 0;
+}
+int VideoComponent_BindLua::GetVolume(lua_State* L)
+{
+	wi::lua::SSetFloat(L, component->volume);
+	return 1;
 }
 int VideoComponent_BindLua::GetLength(lua_State* L)
 {

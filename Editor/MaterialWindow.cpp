@@ -40,20 +40,24 @@ void AddTexturePropertiesString(const wi::graphics::TextureDesc& desc, std::stri
 
 MaterialComponent* get_material(Scene& scene, PickResult x)
 {
-	MaterialComponent* material = scene.materials.GetComponent(x.entity);
-	if (material == nullptr)
+	MaterialComponent* material = nullptr;
+	if (x.subsetIndex >= 0)
 	{
 		// Material could be selected indirectly as part of selected subset:
 		ObjectComponent* object = scene.objects.GetComponent(x.entity);
 		if (object != nullptr && object->meshID != INVALID_ENTITY)
 		{
 			MeshComponent* mesh = scene.meshes.GetComponent(object->meshID);
-			if (mesh != nullptr)
+			if (mesh != nullptr && x.subsetIndex < (int)mesh->subsets.size())
 			{
 				Entity materialID = mesh->subsets[x.subsetIndex].materialID;
 				material = scene.materials.GetComponent(materialID);
 			}
 		}
+	}
+	if (material == nullptr)
+	{
+		material = scene.materials.GetComponent(x.entity);
 	}
 	return material;
 };
@@ -476,7 +480,7 @@ void MaterialWindow::Create(EditorComponent* _editor)
 	shaderTypeComboBox.OnSelect(forEachSelected([this] (auto material, auto args) {
 		if (args.iValue >= MaterialComponent::SHADERTYPE_COUNT)
 		{
-			material->SetCustomShaderID(args.iValue - MaterialComponent::SHADERTYPE_COUNT);
+			material->SetCustomShaderID((int)args.userdata);
 			blendModeComboBox.SetEnabled(false);
 		}
 		else
@@ -1230,13 +1234,18 @@ void MaterialWindow::SetEntity(Entity entity)
 		shaderTypeComboBox.AddItem("Cartoon", MaterialComponent::SHADERTYPE_CARTOON);
 		shaderTypeComboBox.AddItem("Unlit", MaterialComponent::SHADERTYPE_UNLIT);
 		shaderTypeComboBox.AddItem("Interior", MaterialComponent::SHADERTYPE_INTERIORMAPPING);
+		int customShaderSelection = -1;
+		int customShaderItem = MaterialComponent::SHADERTYPE_COUNT;
 		for (auto& x : wi::renderer::GetCustomShaders())
 		{
-			shaderTypeComboBox.AddItem("*" + x.name);
+			shaderTypeComboBox.AddItem("*" + x.name, (uint64_t)x.id);
+			if (x.id == material->GetCustomShaderID())
+				customShaderSelection = customShaderItem;
+			customShaderItem++;
 		}
-		if (material->GetCustomShaderID() >= 0)
+		if (customShaderSelection >= 0)
 		{
-			shaderTypeComboBox.SetSelectedWithoutCallback(MaterialComponent::SHADERTYPE_COUNT + material->GetCustomShaderID());
+			shaderTypeComboBox.SetSelectedWithoutCallback(customShaderSelection);
 		}
 		else
 		{

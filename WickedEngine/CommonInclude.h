@@ -51,6 +51,9 @@ template <typename T>
 constexpr T pow4(T x) { return sqr(sqr(x)); }
 
 template <typename T>
+constexpr T pow8(T x) { return sqr(pow4(x)); }
+
+template <typename T>
 constexpr T clamp(T x, T a, T b)
 {
 	return x < a ? a : (x > b ? b : x);
@@ -143,8 +146,7 @@ struct StackVector
 };
 
 // CPU intrinsics:
-#if defined(_WIN32)
-// Windows, Xbox:
+#if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #if defined(_M_ARM64)
 #include <arm64intr.h>
@@ -181,6 +183,57 @@ inline long long AtomicAdd(volatile long long* ptr, long long val)
 {
 	return _InterlockedExchangeAdd64(ptr, val);
 }
+#if _MSC_VER >= 1950 // _InterlockedMin/Max intrinsics were added in VS 2026
+inline long AtomicMin(volatile long* ptr, long val)
+{
+	return _InterlockedMin(ptr, val);
+}
+inline long long AtomicMin(volatile long long* ptr, long long val)
+{
+	return _InterlockedMin64(ptr, val);
+}
+inline long AtomicMax(volatile long* ptr, long val)
+{
+	return _InterlockedMax(ptr, val);
+}
+inline long long AtomicMax(volatile long long* ptr, long long val)
+{
+	return _InterlockedMax64(ptr, val);
+}
+#else
+inline long AtomicMin(volatile long* ptr, long val)
+{
+	long old = *ptr;
+	long prev;
+	while (val < old && (prev = _InterlockedCompareExchange(ptr, val, old)) != old)
+		old = prev;
+	return old;
+}
+inline long long AtomicMin(volatile long long* ptr, long long val)
+{
+	long long old = *ptr;
+	long long prev;
+	while (val < old && (prev = _InterlockedCompareExchange64(ptr, val, old)) != old)
+		old = prev;
+	return old;
+}
+inline long AtomicMax(volatile long* ptr, long val)
+{
+	long old = *ptr;
+	long prev;
+	while (val > old && (prev = _InterlockedCompareExchange(ptr, val, old)) != old)
+		old = prev;
+	return old;
+}
+inline long long AtomicMax(volatile long long* ptr, long long val)
+{
+	long long old = *ptr;
+	long long prev;
+	while (val > old && (prev = _InterlockedCompareExchange64(ptr, val, old)) != old)
+		old = prev;
+	return old;
+}
+#endif
 inline unsigned int countbits(unsigned int value)
 {
 	return __popcnt(value);
@@ -248,7 +301,6 @@ inline unsigned long firstbitlow(unsigned long long value)
 	return 0;
 }
 #else
-// Linux, PlayStation:
 inline long AtomicAnd(volatile long* ptr, long mask)
 {
 	return __atomic_fetch_and(ptr, mask, __ATOMIC_SEQ_CST);
@@ -281,6 +333,65 @@ inline long long AtomicAdd(volatile long long* ptr, long long val)
 {
 	return __atomic_fetch_add(ptr, val, __ATOMIC_SEQ_CST);
 }
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 17) // AtomicMin and AtomicMax are different for Clang and GCC
+inline long AtomicMin(volatile long* ptr, long val)
+{
+	return __atomic_fetch_min(ptr, val, __ATOMIC_SEQ_CST);
+}
+inline long long AtomicMin(volatile long long* ptr, long long val)
+{
+	return __atomic_fetch_min(ptr, val, __ATOMIC_SEQ_CST);
+}
+inline long AtomicMax(volatile long* ptr, long val)
+{
+	return __atomic_fetch_max(ptr, val, __ATOMIC_SEQ_CST);
+}
+inline long long AtomicMax(volatile long long* ptr, long long val)
+{
+	return __atomic_fetch_max(ptr, val, __ATOMIC_SEQ_CST);
+}
+#else
+inline long AtomicMin(volatile long* ptr, long val)
+{
+	long old = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+	long newval;
+	do {
+		newval = old < val ? old : val;
+	} while (!__atomic_compare_exchange_n(ptr, &old, newval, false,
+		__ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+	return old;
+}
+inline long long AtomicMin(volatile long long* ptr, long long val)
+{
+	long long old = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+	long long newval;
+	do {
+		newval = old < val ? old : val;
+	} while (!__atomic_compare_exchange_n(ptr, &old, newval, false,
+		__ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+	return old;
+}
+inline long AtomicMax(volatile long* ptr, long val)
+{
+	long old = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+	long newval;
+	do {
+		newval = old > val ? old : val;
+	} while (!__atomic_compare_exchange_n(ptr, &old, newval, false,
+		__ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+	return old;
+}
+inline long long AtomicMax(volatile long long* ptr, long long val)
+{
+	long long old = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+	long long newval;
+	do {
+		newval = old > val ? old : val;
+	} while (!__atomic_compare_exchange_n(ptr, &old, newval, false,
+		__ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+	return old;
+}
+#endif
 inline unsigned int countbits(unsigned int value)
 {
 	return __builtin_popcount(value);

@@ -2,13 +2,39 @@
 
 static const uint THREADCOUNT = 64;
 
-RWStructuredBuffer<ShaderMeshlet> output_meshlets : register(u0);
+struct PushConstantsMeshletPrepare
+{
+	int instances;
+	uint instance_offset;
+	uint startInstance;
+};
+PUSHCONSTANT(push, PushConstantsMeshletPrepare);
+
+RWStructuredBuffer<ShaderMeshInstance> output_instances : register(u0);
+RWStructuredBuffer<ShaderMeshlet> output_meshlets : register(u1);
+RWStructuredBuffer<uint> counterBuffer : register(u2);
+
+groupshared uint globalMeshletOffset;
 
 [numthreads(1, THREADCOUNT, 1)]
 void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
-	uint instanceIndex = Gid.x;
-	ShaderMeshInstance inst = load_instance(instanceIndex);
+	const uint instanceIndex = bindless_buffers[descriptor_index(push.instances)].Load(push.instance_offset + (push.startInstance + Gid.x) * sizeof(uint));
+	ShaderMeshInstance inst = output_instances[instanceIndex];
+	if (inst.meshletCount == 0)
+		return;
+	const float dist2 = distance_squared(GetCamera().position, inst.center);
+	const bool distance_culled = dist2 > sqr(inst.fadeDistance + inst.radius);
+	if (distance_culled)
+		return;
+
+	if (groupIndex == 0)
+	{
+		InterlockedAdd(counterBuffer[0], inst.meshletCount, globalMeshletOffset);
+		output_instances[instanceIndex].meshletOffset = globalMeshletOffset;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	
 	ShaderGeometry mesh = load_geometry(inst.baseGeometryOffset);
 
 	for (uint i = 0; i < inst.baseGeometryCount; ++i)
@@ -30,10 +56,11 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 			}
 			else
 			{
-				meshlet.primitiveOffset = (geometry.meshletOffset + j - mesh.meshletOffset) << 7u;
+				uint clusterID = geometry.meshletOffset + j - mesh.meshletOffset;
+				meshlet.primitiveOffset = bindless_structured_cluster[descriptor_index(mesh.vb_clu)][clusterID].triangleOffset;
 			}
 
-			uint meshletIndex = inst.meshletOffset + geometry.meshletOffset + j;
+			uint meshletIndex = globalMeshletOffset + geometry.meshletOffset + j;
 			output_meshlets[meshletIndex] = meshlet;
 		}
 	}

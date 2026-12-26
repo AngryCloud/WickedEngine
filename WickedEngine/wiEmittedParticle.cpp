@@ -171,11 +171,7 @@ namespace wi
 			bd.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
 			bd.stride = sizeof(uint32_t);
 			bd.size = bd.stride * MAX_PARTICLES;
-			auto init_distances = [&](void* dest) {
-				float* distances = (float*)dest;
-				std::fill(distances, distances + MAX_PARTICLES, 0.0f);
-			};
-			device->CreateBuffer2(&bd, init_distances, &distanceBuffer);
+			device->CreateBufferZeroed(&bd, &distanceBuffer);
 			device->SetName(&distanceBuffer, "EmittedParticleSystem::distanceBuffer");
 		}
 
@@ -904,7 +900,7 @@ namespace wi
 		device->EventEnd(cmd);
 	}
 
-	void EmittedParticleSystem::DrawForShadowmap(const MaterialComponent& material, CommandList cmd) const
+	void EmittedParticleSystem::DrawForShadowmap(const MaterialComponent& material, CommandList cmd, uint16_t camera_mask) const
 	{
 		if (IsInactive())
 			return;
@@ -925,7 +921,14 @@ namespace wi
 		};
 		device->BindResources(res, 0, arraysize(res), cmd);
 
-		device->DrawInstancedIndirect(&indirectBuffers, offsetof(EmitterIndirectArgs, draw_all), cmd);
+		uint32_t camera_bits = camera_mask;
+		while (camera_bits != 0)
+		{
+			const uint camera_index = firstbitlow(camera_bits);
+			camera_bits ^= 1u << camera_index;
+			device->PushConstants(&camera_index, sizeof(camera_index), cmd);
+			device->DrawInstancedIndirect(&indirectBuffers, offsetof(EmitterIndirectArgs, draw_all), cmd);
+		}
 
 		device->EventEnd(cmd);
 	}
@@ -1060,7 +1063,11 @@ namespace wi
 				desc.rs = &rasterizerState_shadow;
 				desc.dss = &depthStencilState_shadow;
 
-				device->CreatePipelineState(&desc, &PSO_shadow);
+				RenderPassInfo renderpass_info;
+				renderpass_info.rt_count = 1;
+				renderpass_info.rt_formats[0] = wi::renderer::format_rendertarget_shadowmap;
+				renderpass_info.ds_format = wi::renderer::format_depthbuffer_shadowmap;
+				device->CreatePipelineState(&desc, &PSO_shadow, &renderpass_info);
 			}
 
 		}

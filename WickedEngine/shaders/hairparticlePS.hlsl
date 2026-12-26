@@ -2,17 +2,21 @@
 #define DISABLE_ENVMAPS
 #define SHADOW_MASK_ENABLED
 #include "globals.hlsli"
-#include "objectHF.hlsli"
+#include "shadingHF.hlsli"
 #include "hairparticleHF.hlsli"
+
+struct HairShadowPush
+{
+	uint camera_index;
+};
+PUSHCONSTANT(push, HairShadowPush);
 
 [earlydepthstencil]
 float4 main(VertexToPixel input) : SV_Target
 {
-	ShaderCamera camera = GetCamera();
+	ShaderCamera camera = GetCameraIndexed(push.camera_index);
 	ShaderMaterial material = HairGetMaterial();
 	ShaderMeshInstance meshinstance = HairGetInstance();
-	
-	write_mipmap_feedback(HairGetGeometry().materialIndex, ddx_coarse(input.tex.xyxy), ddy_coarse(input.tex.xyxy));
 
 	half4 color = 1;
 
@@ -67,8 +71,11 @@ float4 main(VertexToPixel input) : SV_Target
 
 	surface.update();
 
+	half3 ambient = GetAmbient(surface.N);
+	ambient = lerp(ambient, ambient * surface.sss.rgb, saturate(surface.sss.a) * 0.25);
+
 	Lighting lighting;
-	lighting.create(0, 0, GetAmbient(surface.N), 0);
+	lighting.create(0, 0, ambient, 0);
 
 	TiledLighting(surface, lighting, GetFlatTileIndex(pixel, camera), camera);
 	

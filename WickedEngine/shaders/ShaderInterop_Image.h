@@ -2,6 +2,13 @@
 #define WI_SHADERINTEROP_IMAGE_H
 #include "ShaderInterop.h"
 
+#if defined(__metal__) || (defined(__cplusplus) && defined(__APPLE__))
+static constexpr float HDR_REFERENCE_WHITE = 100.0f;
+#else
+static constexpr float HDR_REFERENCE_WHITE = 80.0f;
+#endif
+static constexpr float HDR_REFERENCE_WHITE_DIV10000 = HDR_REFERENCE_WHITE / 10000.0f;
+
 enum IMAGE_FLAGS
 {
 	IMAGE_FLAG_EXTRACT_NORMALMAP = 1u << 0u,
@@ -19,7 +26,18 @@ enum IMAGE_FLAGS
 	IMAGE_FLAG_GRADIENT_LINEAR = 1u << 12u,
 	IMAGE_FLAG_GRADIENT_LINEAR_REFLECTED = 1u << 13u,
 	IMAGE_FLAG_GRADIENT_CIRCULAR = 1u << 14u,
+
+	FONT_FLAG_ISFONT = 1u << 15u,
+	FONT_FLAG_SDF_RENDERING = 1u << 16u,
 };
+
+namespace SDF
+{
+	static const uint padding = 5;
+	static const uint onedge_value = 127;
+	static const float onedge_value_unorm = float(onedge_value) / 255.0f;
+	static const float pixel_dist_scale = float(onedge_value) / float(padding);
+}
 
 struct alignas(16) ImageConstants
 {
@@ -58,7 +76,15 @@ struct alignas(16) ImageConstants
 	uint2 gradient_color; // packed half4
 	uint gradient_uv_start; // packed half2
 	uint gradient_uv_end; // packed half2
+
+	float4x4 transform;
+
+	inline bool IsFont() { return flags & FONT_FLAG_ISFONT; }
 };
+#ifdef __cplusplus
+static_assert(sizeof(ImageConstants) <= 256); // fit into one cb alloc dx12
+#endif // __cplusplus
+
 CONSTANTBUFFER(image, ImageConstants, CBSLOT_IMAGE);
 
 #endif // WI_SHADERINTEROP_IMAGE_H

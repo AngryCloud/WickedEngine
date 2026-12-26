@@ -22,8 +22,6 @@ namespace wi
 	public:
 		wi::graphics::GPUBuffer constantBuffer;
 		wi::graphics::GPUBuffer generalBuffer;
-		wi::allocator::PageAllocator::Allocation generalBufferOffsetAllocation;
-		wi::graphics::GPUBuffer generalBufferOffsetAllocationAlias;
 		wi::scene::MeshComponent::BufferView simulation_view;
 		wi::scene::MeshComponent::BufferView vb_pos[2];
 		wi::scene::MeshComponent::BufferView vb_nor;
@@ -73,7 +71,8 @@ namespace wi
 		void Draw(
 			const wi::scene::MaterialComponent& material,
 			wi::enums::RENDERPASS renderPass,
-			wi::graphics::CommandList cmd
+			wi::graphics::CommandList cmd,
+			uint16_t camera_mask = 1
 		) const;
 
 		wi::ecs::Entity meshID = wi::ecs::INVALID_ENTITY;
@@ -127,6 +126,10 @@ namespace wi
 		// Cached constant buffer last uploaded to the GPU, used to skip
 		// redundant per-frame uploads while the contents are unchanged.
 		mutable HairParticleCB constantBufferData = {};
+		uint32_t meshletCount = 0;
+		mutable wi::scene::OcclusionResult occlusion;
+
+		wi::allocator::shared_ptr<void> background_generation;
 
 		void Serialize(wi::Archive& archive, wi::ecs::EntitySerializer& seri);
 

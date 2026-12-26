@@ -11,12 +11,12 @@ struct alignas(16) ShaderScene
 	int instancebuffer;
 	int geometrybuffer;
 	int materialbuffer;
-	int meshletbuffer;
+	int impostorInstanceOffset;
 
 	int texturestreamingbuffer;
 	int globalenvmap; // static sky, not guaranteed to be cubemap, mipmaps or format, just whatever is imported
 	int globalprobe; // rendered probe with guaranteed mipmaps, hdr, etc.
-	int impostorInstanceOffset;
+	uint globalprobe_mipcount16f; // force fp16 load
 
 	int TLAS;
 	int BVH_counter;
@@ -58,6 +58,20 @@ struct alignas(16) ShaderScene
 		float smooth_backface;
 	};
 	DDGI ddgi;
+
+	// World-space handles to the surfel GI cache, so shaders OUTSIDE the surfel
+	// passes (which bind the cache explicitly) can gather it too - specifically
+	// the forward TRANSPARENT path (water), which cannot read the screen-space
+	// surfel GI texture (that texture is keyed to opaque pixels). All -1 when
+	// surfel GI is inactive. See SampleSurfelGI in ShaderInterop_SurfelGI.h.
+	struct alignas(16) SurfelGI
+	{
+		int buffer;      // StructuredBuffer<Surfel> bindless SRV index
+		int gridbuffer;  // StructuredBuffer<SurfelGridCell> bindless SRV index
+		int cellbuffer;  // StructuredBuffer<uint> bindless SRV index
+		int padding;
+	};
+	SurfelGI surfelgi;
 
 	ShaderTerrain terrain;
 
@@ -137,11 +151,11 @@ static const uint2 SVT_PACKED_MIP_OFFSETS[SVT_PACKED_MIP_COUNT] = {
 };
 
 #ifndef __cplusplus
-#ifdef TEXTURE_SLOT_NONUNIFORM
-#define UniformTextureSlot(x) NonUniformResourceIndex(descriptor_index(x))
+#if defined(TEXTURE_SLOT_NONUNIFORM) && !defined(PRIMITIVEID_UNIFORM)
+#define MakeUniformResourceIndex(x) NonUniformResourceIndex(descriptor_index(x))
 #else
-#define UniformTextureSlot(x) descriptor_index(x)
-#endif // TEXTURE_SLOT_NONUNIFORM
+#define MakeUniformResourceIndex(x) descriptor_index(x)
+#endif // defined(TEXTURE_SLOT_NONUNIFORM) && !defined(PRIMITIVEID_UNIFORM)
 
 inline float get_lod(in uint2 dim, in float2 uv_dx, in float2 uv_dy, uint anisotropy = 0)
 {
@@ -185,7 +199,7 @@ struct alignas(16) ShaderTextureSlot
 	int sparse_residencymap_descriptor;
 	int sparse_feedbackmap_descriptor;
 
-	inline void init()
+	constexpr void init()
 	{
 		uvset_aniso_lodclamp = 0;
 		texture_descriptor = -1;
@@ -213,7 +227,19 @@ struct alignas(16) ShaderTextureSlot
 	}
 	Texture2D<half4> GetTexture()
 	{
-		return bindless_textures_half4[UniformTextureSlot(texture_descriptor)];
+		return bindless_textures_half4[MakeUniformResourceIndex(texture_descriptor)];
+	}
+	void get_virtual_atlas_gradients(in float2 uv_dx, in float2 uv_dy, in float2 virtual_lod_dim, in float2 atlas_dim_rcp, out float2 dx, out float2 dy)
+	{
+		const float max_footprint = SVT_TILE_BORDER * 2 - 1;
+		dx = uv_dx * virtual_lod_dim;
+		dy = uv_dy * virtual_lod_dim;
+		const float len_dx = length(dx);
+		const float len_dy = length(dy);
+		dx *= len_dx > max_footprint ? max_footprint / len_dx : 1;
+		dy *= len_dy > max_footprint ? max_footprint / len_dy : 1;
+		dx *= atlas_dim_rcp;
+		dy *= atlas_dim_rcp;
 	}
 	half4 SampleVirtual(
 		in Texture2D<half4> tex,
@@ -222,16 +248,19 @@ struct alignas(16) ShaderTextureSlot
 		in Texture2D<uint4> residency_map,
 		in uint2 virtual_tile_count,
 		in uint2 virtual_image_dim,
-		in float virtual_lod
+		in float virtual_lod,
+		in float2 uv_dx = 0,
+		in float2 uv_dy = 0
 	)
 	{
 		virtual_lod = max(0, virtual_lod);
+		const bool use_gradients = any(uv_dx) || any(uv_dy);
 
 #ifdef SVT_FEEDBACK
 		[branch]
 		if (sparse_feedbackmap_descriptor >= 0)
 		{
-			RWTexture2D<uint> feedback_map = bindless_rwtextures_uint[UniformTextureSlot(sparse_feedbackmap_descriptor)];
+			RWTexture2D<uint> feedback_map = bindless_rwtextures_uint_atomic[MakeUniformResourceIndex(sparse_feedbackmap_descriptor)];
 			uint2 pixel = uv * virtual_tile_count;
 			InterlockedMin(feedback_map[pixel], uint(virtual_lod));
 		}
@@ -261,7 +290,17 @@ struct alignas(16) ShaderTextureSlot
 			float2 virtual_tile_pixel = fmod(virtual_pixel, SVT_TILE_SIZE);
 			float2 atlas_tile_pixel = tile_pixel_upperleft + 0.5 + virtual_tile_pixel;
 			float2 atlas_uv = atlas_tile_pixel * atlas_dim_rcp;
-			value0 = tex.SampleLevel(sam, atlas_uv, 0);
+			[branch]
+			if (use_gradients)
+			{
+				float2 dx, dy;
+				get_virtual_atlas_gradients(uv_dx, uv_dy, virtual_lod_dim, atlas_dim_rcp, dx, dy);
+				value0 = tex.SampleGrad(sam, atlas_uv, dx, dy);
+			}
+			else
+			{
+				value0 = tex.SampleLevel(sam, atlas_uv, 0);
+			}
 		}
 
 		// Mip - less detailed:
@@ -278,7 +317,17 @@ struct alignas(16) ShaderTextureSlot
 			float2 virtual_tile_pixel = fmod(virtual_pixel, SVT_TILE_SIZE);
 			float2 atlas_tile_pixel = tile_pixel_upperleft + 0.5 + virtual_tile_pixel;
 			float2 atlas_uv = atlas_tile_pixel * atlas_dim_rcp;
-			value1 = tex.SampleLevel(sam, atlas_uv, 0);
+			[branch]
+			if (use_gradients)
+			{
+				float2 dx, dy;
+				get_virtual_atlas_gradients(uv_dx, uv_dy, virtual_lod_dim, atlas_dim_rcp, dx, dy);
+				value1 = tex.SampleGrad(sam, atlas_uv, dx, dy);
+			}
+			else
+			{
+				value1 = tex.SampleLevel(sam, atlas_uv, 0);
+			}
 		}
 
 		return lerp(value0, value1, (half)frac(clamped_lod)); // custom trilinear filtering
@@ -292,12 +341,14 @@ struct alignas(16) ShaderTextureSlot
 		[branch]
 		if (sparse_residencymap_descriptor >= 0)
 		{
-			Texture2D<uint4> residency_map = bindless_textures_uint4[UniformTextureSlot(sparse_residencymap_descriptor)];
+			Texture2D<uint4> residency_map = bindless_textures_uint4[MakeUniformResourceIndex(sparse_residencymap_descriptor)];
 			float2 virtual_tile_count;
 			residency_map.GetDimensions(virtual_tile_count.x, virtual_tile_count.y);
 			float2 virtual_image_dim = virtual_tile_count * SVT_TILE_SIZE;
-			float virtual_lod = get_lod(virtual_image_dim, ddx_coarse(uv), ddy_coarse(uv), GetAnisotropy()) + SVT_MIP_BIAS;
-			return SampleVirtual(tex, sam, uv, residency_map, virtual_tile_count, virtual_image_dim, virtual_lod);
+			const float2 uv_dx = ddx_coarse(uv);
+			const float2 uv_dy = ddy_coarse(uv);
+			float virtual_lod = get_lod(virtual_image_dim, uv_dx, uv_dy, GetAnisotropy()) + SVT_MIP_BIAS;
+			return SampleVirtual(tex, sam, uv, residency_map, virtual_tile_count, virtual_image_dim, virtual_lod, uv_dx, uv_dy);
 		}
 #endif // DISABLE_SVT
 
@@ -311,14 +362,14 @@ struct alignas(16) ShaderTextureSlot
 
 #ifndef DISABLE_SVT
 		[branch]
-		if (sparse_residencymap_descriptor >= 0)
-		{
-			Texture2D<uint4> residency_map = bindless_textures_uint4[UniformTextureSlot(sparse_residencymap_descriptor)];
-			float2 virtual_tile_count;
-			residency_map.GetDimensions(virtual_tile_count.x, virtual_tile_count.y);
-			float2 virtual_image_dim = virtual_tile_count * SVT_TILE_SIZE;
-			return SampleVirtual(tex, sam, uv, residency_map, virtual_tile_count, virtual_image_dim, lod);
-		}
+			if (sparse_residencymap_descriptor >= 0)
+			{
+				Texture2D<uint4> residency_map = bindless_textures_uint4[MakeUniformResourceIndex(sparse_residencymap_descriptor)];
+				float2 virtual_tile_count;
+				residency_map.GetDimensions(virtual_tile_count.x, virtual_tile_count.y);
+				float2 virtual_image_dim = virtual_tile_count * SVT_TILE_SIZE;
+				return SampleVirtual(tex, sam, uv, residency_map, virtual_tile_count, virtual_image_dim, lod);
+			}
 #endif // DISABLE_SVT
 
 		return tex.SampleLevel(sam, uv, lod);
@@ -333,13 +384,15 @@ struct alignas(16) ShaderTextureSlot
 		[branch]
 		if (sparse_residencymap_descriptor >= 0)
 		{
-			Texture2D<uint4> residency_map = bindless_textures_uint4[UniformTextureSlot(sparse_residencymap_descriptor)];
+			Texture2D<uint4> residency_map = bindless_textures_uint4[MakeUniformResourceIndex(sparse_residencymap_descriptor)];
 			float2 virtual_tile_count;
 			residency_map.GetDimensions(virtual_tile_count.x, virtual_tile_count.y);
 			float2 virtual_image_dim = virtual_tile_count * SVT_TILE_SIZE;
-			float virtual_lod = get_lod(virtual_image_dim, ddx_coarse(uv), ddy_coarse(uv), GetAnisotropy()) + SVT_MIP_BIAS;
+			const float2 uv_dx = ddx_coarse(uv);
+			const float2 uv_dy = ddy_coarse(uv);
+			float virtual_lod = get_lod(virtual_image_dim, uv_dx, uv_dy, GetAnisotropy()) + SVT_MIP_BIAS;
 			virtual_lod += bias;
-			return SampleVirtual(tex, sam, uv, residency_map, virtual_tile_count, virtual_image_dim, virtual_lod + bias);
+			return SampleVirtual(tex, sam, uv, residency_map, virtual_tile_count, virtual_image_dim, virtual_lod, uv_dx, uv_dy);
 		}
 #endif // DISABLE_SVT
 
@@ -357,21 +410,41 @@ struct alignas(16) ShaderTextureSlot
 		[branch]
 		if (sparse_residencymap_descriptor >= 0)
 		{
-			Texture2D<uint4> residency_map = bindless_textures_uint4[UniformTextureSlot(sparse_residencymap_descriptor)];
+			Texture2D<uint4> residency_map = bindless_textures_uint4[MakeUniformResourceIndex(sparse_residencymap_descriptor)];
 			float2 virtual_tile_count;
 			residency_map.GetDimensions(virtual_tile_count.x, virtual_tile_count.y);
 			float2 virtual_image_dim = virtual_tile_count * SVT_TILE_SIZE;
 			float virtual_lod = get_lod(virtual_image_dim, uv_dx, uv_dy, GetAnisotropy()) + SVT_MIP_BIAS;
-			return SampleVirtual(tex, sam, uv, residency_map, virtual_tile_count, virtual_image_dim, virtual_lod);
+			return SampleVirtual(tex, sam, uv, residency_map, virtual_tile_count, virtual_image_dim, virtual_lod, uv_dx, uv_dy);
 		}
 #endif // DISABLE_SVT
 
 		return tex.SampleGrad(sam, uv, uv_dx, uv_dy);
 	}
+	void WriteVirtualFeedback(in float4 uvsets, in float4 uvsets_dx, in float4 uvsets_dy)
+	{
+#ifndef DISABLE_SVT
+		[branch]
+		if (sparse_feedbackmap_descriptor >= 0 && sparse_residencymap_descriptor >= 0)
+		{
+			float2 uv = GetUVSet() == 0 ? uvsets.xy : uvsets.zw;
+			float2 uv_dx = GetUVSet() == 0 ? uvsets_dx.xy : uvsets_dx.zw;
+			float2 uv_dy = GetUVSet() == 0 ? uvsets_dy.xy : uvsets_dy.zw;
+			Texture2D<uint4> residency_map = bindless_textures_uint4[MakeUniformResourceIndex(sparse_residencymap_descriptor)];
+			float2 virtual_tile_count;
+			residency_map.GetDimensions(virtual_tile_count.x, virtual_tile_count.y);
+			float2 virtual_image_dim = virtual_tile_count * SVT_TILE_SIZE;
+			float virtual_lod = max(0, get_lod(virtual_image_dim, uv_dx, uv_dy, GetAnisotropy()) + SVT_MIP_BIAS);
+			RWTexture2D<uint> feedback_map = bindless_rwtextures_uint_atomic[MakeUniformResourceIndex(sparse_feedbackmap_descriptor)];
+			uint2 pixel = uv * virtual_tile_count;
+			InterlockedMin(feedback_map[pixel], uint(virtual_lod));
+		}
+#endif // DISABLE_SVT
+	}
 #endif // __cplusplus
 };
 
-struct alignas(32) ShaderMaterial
+struct alignas(16) ShaderMaterial
 {
 	uint2 baseColor;
 	uint2 normalmap_pom_alphatest_displacement;
@@ -380,7 +453,7 @@ struct alignas(32) ShaderMaterial
 	uint2 emissive_cloak;
 
 	uint2 subsurfaceScattering;
-	uint2 subsurfaceScattering_inv;
+	uint2 padding;
 
 	uint2 specular_chromatic;
 	uint2 sheenColor_saturation;
@@ -399,9 +472,7 @@ struct alignas(32) ShaderMaterial
 
 	ShaderTextureSlot textures[TEXTURESLOT_COUNT];
 
-	float4 padding;
-
-	inline void init()
+	constexpr void init()
 	{
 		baseColor = uint2(0, 0);
 		normalmap_pom_alphatest_displacement = uint2(0, 0);
@@ -410,7 +481,7 @@ struct alignas(32) ShaderMaterial
 		emissive_cloak = uint2(0, 0);
 
 		subsurfaceScattering = uint2(0, 0);
-		subsurfaceScattering_inv = uint2(0, 0);
+		padding = uint2(0, 0);
 
 		specular_chromatic = uint2(0, 0);
 		sheenColor_saturation = uint2(0, 0);
@@ -426,24 +497,23 @@ struct alignas(32) ShaderMaterial
 		shaderType_meshblend = 0;
 
 		userdata = uint4(0, 0, 0, 0);
-		padding = float4(0, 0, 0, 0);
 
 		for (int i = 0; i < TEXTURESLOT_COUNT; ++i)
 		{
 			textures[i].init();
 		}
 	}
-	static ShaderMaterial get_null()
+
+#ifdef __cplusplus
+	constexpr static ShaderMaterial get_null()
 	{
-		ShaderMaterial ret;
+		ShaderMaterial ret = {};
 		ret.init();
 		return ret;
 	}
-
-#ifndef __cplusplus
+#else
 	inline half4 GetBaseColor() { return unpack_half4(baseColor); }
 	inline half4 GetSSS() { return unpack_half4(subsurfaceScattering); }
-	inline half4 GetSSSInverse() { return unpack_half4(subsurfaceScattering_inv); }
 	inline half3 GetEmissive() { return unpack_half4(emissive_cloak).rgb; }
 	inline half GetCloak() { return unpack_half4(emissive_cloak).a; }
 	inline half3 GetSpecular() { return unpack_half3(specular_chromatic); }
@@ -467,8 +537,8 @@ struct alignas(32) ShaderMaterial
 	inline half GetAnisotropyCos() { return unpack_half4(aniso_anisosin_anisocos_terrainblend).z; }
 	inline half GetTerrainBlendRcp() { return unpack_half4(aniso_anisosin_anisocos_terrainblend).w; }
 	inline half3 GetInteriorScale() { return unpack_half3(subsurfaceScattering); }
-	inline half3 GetInteriorOffset() { return unpack_half3(subsurfaceScattering_inv); }
-	inline half2 GetInteriorSinCos() { return half2(unpack_half4(subsurfaceScattering).w, unpack_half4(subsurfaceScattering_inv).w); }
+	inline half3 GetInteriorOffset() { return unpack_half3(specular_chromatic); }
+	inline half2 GetInteriorSinCos() { return half2(unpack_half4(subsurfaceScattering).w, unpack_half4(specular_chromatic).w); }
 	inline uint GetStencilRef() { return options_stencilref >> 24u; }
 	inline uint GetShaderType() { return shaderType_meshblend & 0xFFFF; }
 	inline half GetMeshBlend() { return f16tof32(shaderType_meshblend >> 16u); }
@@ -491,7 +561,6 @@ struct alignas(32) ShaderMaterial
 #endif // __cplusplus
 };
 #ifdef __cplusplus
-static_assert(sizeof(ShaderMaterial) == 384);
 inline static const ShaderMaterial shader_material_null = ShaderMaterial::get_null();
 #endif // __cplusplus
 
@@ -505,7 +574,7 @@ struct PrimitiveVisibilityTile
 
 struct VisibilityTile
 {
-	uint64_t shaderType_or_primitiveID; // divergent tiles: shaderType | uniform tiles: primitiveID
+	uint shaderType_or_primitiveID; // divergent tiles: shaderType | uniform tiles: primitiveID
 	uint visibility_tile_id;
 };
 
@@ -549,11 +618,11 @@ struct alignas(32) ShaderGeometry
 	int vb_bou;
 
 	int ib_reorder;
-	int padding0;
+	int vb_lod; // optional cluster LOD hierarchy, ShaderClusterLOD per cluster (raw buffer)
 	int padding1;
 	int padding2;
 
-	inline void init()
+	constexpr void init()
 	{
 		ib = -1;
 		ib_reorder = -1;
@@ -566,6 +635,7 @@ struct alignas(32) ShaderGeometry
 		vb_pre = -1;
 		vb_clu = -1;
 		vb_bou = -1;
+		vb_lod = -1;
 		materialIndex = 0;
 		meshletOffset = 0;
 		meshletCount = 0;
@@ -582,16 +652,17 @@ struct alignas(32) ShaderGeometry
 		indexOffset = 0;
 		indexCount = 0;
 
-		padding0 = 0;
 		padding1 = 0;
 		padding2 = 0;
 	}
-	static ShaderGeometry get_null()
+#ifdef __cplusplus
+	constexpr static ShaderGeometry get_null()
 	{
-		ShaderGeometry ret;
+		ShaderGeometry ret = {};
 		ret.init();
 		return ret;
 	}
+#endif // __cplusplus
 };
 #ifdef __cplusplus
 static_assert(sizeof(ShaderGeometry) == 128);
@@ -612,32 +683,41 @@ struct alignas(16) ShaderMeshlet
 	uint materialIndex_shaderType; // 24bit materialIndex | 8bit shaderType
 };
 
-struct ShaderClusterTriangle
-{
-	uint raw;
-	void init(uint i0, uint i1, uint i2, uint flags = 0u)
-	{
-		raw = 0;
-		raw |= i0 & 0xFF;
-		raw |= (i1 & 0xFF) << 8u;
-		raw |= (i2 & 0xFF) << 16u;
-		raw |= (flags & 0xFF) << 24u;
-	}
-	uint i0() { return raw & 0xFF; }
-	uint i1() { return (raw >> 8u) & 0xFF; }
-	uint i2() { return (raw >> 16u) & 0xFF; }
-	uint3 tri() { return uint3(i0(), i1(), i2()); }
-	uint flags() { return raw >> 24u; }
-};
 struct alignas(16) ShaderCluster
 {
-	uint triangleCount;
-	uint vertexCount;
-	uint padding0;
-	uint padding1;
-
 	uint vertices[MESHLET_VERTEX_COUNT];
-	ShaderClusterTriangle triangles[MESHLET_TRIANGLE_COUNT];
+	uint triangles[(MESHLET_TRIANGLE_COUNT * 3u + 3u) / 4u]; // 8-bit local indices packed tightly
+	uint triangleCount_vertexCount; // 16bit triangleCount | 16bit vertexCount
+	uint triangleOffset;
+	uint padding0;
+
+	inline uint GetTriangleCount() { return triangleCount_vertexCount & 0xFFFFu; }
+	inline uint GetVertexCount() { return triangleCount_vertexCount >> 16u; }
+	inline uint3 GetTriangle(uint ti)
+	{
+		const uint byteOffset = ti * 3u;
+		const uint wordIndex = byteOffset >> 2u;
+		const uint bitShift = (byteOffset & 3u) << 3u;
+		uint packed = triangles[wordIndex] >> bitShift;
+		if (bitShift > 8u)
+		{
+			packed |= triangles[wordIndex + 1u] << (32u - bitShift);
+		}
+		return uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+	}
+#ifdef __cplusplus
+	inline void SetCounts(uint triangleCount, uint vertexCount)
+	{
+		triangleCount_vertexCount = (triangleCount & 0xFFFFu) | ((vertexCount & 0xFFFFu) << 16u);
+	}
+	inline void SetTriangle(uint ti, uint i0, uint i1, uint i2)
+	{
+		uint8_t* bytes = (uint8_t*)triangles;
+		bytes[ti * 3u + 0u] = uint8_t(i0);
+		bytes[ti * 3u + 1u] = uint8_t(i1);
+		bytes[ti * 3u + 2u] = uint8_t(i2);
+	}
+#endif // __cplusplus
 };
 
 struct alignas(16) ShaderSphere
@@ -652,6 +732,21 @@ struct alignas(16) ShaderClusterBounds
 
 	float3 cone_axis;
 	float cone_cutoff;
+};
+
+// Cluster LOD hierarchy (DAG) node data, one per cluster. Bounds are in mesh space, errors are absolute in mesh space.
+//	A cluster is selected when its simplified version is too coarse, but its refined source is not:
+//		!ClusterLODCoarseEnough(simplified, simplified_error) && ClusterLODCoarseEnough(refined, refined_error)
+//	simplified: bounds and error of the coarser replacement of this cluster's group (simplified_error is FLT_MAX if the group can't be simplified further)
+//	refined: bounds and error of the finer group that this cluster was simplified from (refined_error is 0 for original geometry)
+struct alignas(16) ShaderClusterLOD
+{
+	ShaderSphere simplified;
+	ShaderSphere refined;
+	float simplified_error;
+	float refined_error;
+	uint padding0;
+	uint padding1;
 };
 
 struct alignas(16) ShaderTransform
@@ -722,7 +817,8 @@ struct alignas(32) ShaderMeshInstance
 	ShaderTransform transformPrev; // Note: this could contain quantization remapping from UNORM -> FLOAT depending on vertex position format
 	ShaderTransform transformRaw; // Note: this is the world matrix without any quantization remapping
 
-	float4 padding; // xyz: local camera-obstruction focus, w: aperture radius
+	float3 padding; // DMO fork: the camera-obstruction focus (its radius and strength are in the flags)
+	uint meshletCount;	// for whole instance including all subsets and LODs
 
 	inline void init()
 	{
@@ -750,13 +846,8 @@ struct alignas(32) ShaderMeshInstance
 		transform.init();
 		transformPrev.init();
 		transformRaw.init();
-		padding = float4(0, 0, 0, 0);
-	}
-	static ShaderMeshInstance get_null()
-	{
-		ShaderMeshInstance ret;
-		ret.init();
-		return ret;
+		padding = float3(0, 0, 0);
+		meshletCount = 0;
 	}
 
 	inline void SetUserStencilRef(uint stencilRef)
@@ -767,17 +858,36 @@ struct alignas(32) ShaderMeshInstance
 	{
 		return flags >> 24u;
 	}
-	// Low eight flag bits are reserved for non-serialized camera fade strength.
-	// Reuses reserved padding; ShaderMeshInstance stays 256 bytes.
+	// DMO fork: non-serialized local camera fade. xyz of the focus are in the reserved padding; the low eight
+	// flag bits hold the strength and the next sixteen the aperture radius (1/4096 m, up to 16 m), so
+	// ShaderMeshInstance stays 256 bytes.
 	inline void SetCameraObstruction(float4 focusRadius, float amount)
 	{
-		padding = focusRadius;
+		padding = float3(focusRadius.x, focusRadius.y, focusRadius.z);
 		amount = amount < 0 ? 0 : (amount > 1 ? 1 : amount);
-		flags = (flags & ~255u) | uint(amount * 255.0f + 0.5f);
+		float radius16 = focusRadius.w * 4096.0f + 0.5f;
+		radius16 = radius16 < 0 ? 0 : (radius16 > 65535.0f ? 65535.0f : radius16);
+		flags = (flags & 0xFF000000u) | uint(amount * 255.0f + 0.5f) | (uint(radius16) << 8u);
 	}
 	inline float GetCameraObstructionAmount() { return float(flags & 255u) / 255.0f; }
+	inline float4 GetCameraObstruction() { return float4(padding.x, padding.y, padding.z, float((flags >> 8u) & 0xFFFFu) / 4096.0f); }
 
-#ifndef __cplusplus
+	ShaderSphere GetSphere()
+	{
+		ShaderSphere sphere;
+		sphere.center = center;
+		sphere.radius = radius;
+		return sphere;
+	}
+
+#ifdef __cplusplus
+	inline static ShaderMeshInstance get_null()
+	{
+		ShaderMeshInstance ret = {};
+		ret.init();
+		return ret;
+	}
+#else
 	inline half4 GetColor() { return unpack_half4(color); }
 	inline half3 GetEmissive() { return unpack_half3(emissive); }
 	inline half GetAlphaTest() { return unpack_half2(alphaTest_size).x; }
@@ -943,6 +1053,10 @@ struct alignas(16) ShaderEntity
 	{
 		return (half)f16tof32(remap >> 16u);
 	}
+	inline half GetCubemapMipcount()
+	{
+		return (half)f16tof32(remap);
+	}
 	inline half4 GetColor()
 	{
 		half4 retVal;
@@ -1050,6 +1164,10 @@ struct alignas(16) ShaderEntity
 	inline void SetCubeRemapFar(float value)
 	{
 		remap |= XMConvertFloatToHalf(value) << 16u;
+	}
+	inline void SetCubemapMipcount(float value)
+	{
+		remap |= XMConvertFloatToHalf(value);
 	}
 	inline void SetIndices(uint matrixIndex, uint textureIndex)
 	{
@@ -1288,7 +1406,12 @@ struct alignas(16) FrameCB
 	int			texture_skyluminancelut_index;
 	int			texture_cameravolumelut_index;
 	int			texture_wind_index;
-	int			texture_wind_prev_index;
+	int			meshletbuffer;
+
+	float		cluster_lod_threshold; // pixels of allowed screen space error for cluster LOD selection
+	float		padding_clusterlod0;
+	float		padding_clusterlod1;
+	float		padding_clusterlod2;
 
 	float4		rain_blocker_mad;
 	float4x4	rain_blocker_matrix;
@@ -1337,7 +1460,7 @@ struct alignas(16) ShaderCamera
 	float4x4	view_projection;
 
 	float3		position;
-	uint		output_index; // viewport or rendertarget array index
+	float		padding0;
 
 	float4		clip_plane;
 	float4		reflection_plane; // not clip plane (not reversed when camera is under), but the original plane
@@ -1407,7 +1530,7 @@ struct alignas(16) ShaderCamera
 	int texture_depth_index;
 	int texture_velocity_index;
 	int texture_normal_roughness_index;
-	int padding0;
+	int padding1;
 
 	int texture_reflection_index;
 	int texture_reflection_depth_index;
@@ -1429,11 +1552,10 @@ struct alignas(16) ShaderCamera
 	uint options;
 
 #ifdef __cplusplus
-	inline void init()
+	constexpr void init()
 	{
 		view_projection = {};
 		position = {};
-		output_index = 0;
 		clip_plane = {};
 		reflection_plane = float4(0, 1, 0, 0);
 		forward = {};
@@ -1499,7 +1621,12 @@ struct alignas(16) ShaderCamera
 		texture_reprojected_depth_index = -1;
 
 		options = 0;
+
+		padding0 = 0;
+		padding1 = 0;
 	}
+
+	inline bool IsOrtho() const { return options & SHADERCAMERA_OPTION_ORTHO; }
 
 #else
 	inline float2 clamp_uv_to_scissor(in float2 uv)
@@ -1582,17 +1709,24 @@ struct alignas(16) CameraCB
 	ShaderCamera cameras[16];
 
 #ifdef __cplusplus
-	inline void init()
+	constexpr void init()
 	{
-		for (int i = 0; i < 16; ++i)
+		for (int i = 0; i < arraysize(cameras); ++i)
 		{
 			cameras[i].init();
 		}
+	}
+	constexpr static CameraCB get_null()
+	{
+		CameraCB ret = {};
+		ret.init();
+		return ret;
 	}
 #endif // __cplusplus
 };
 #ifdef __cplusplus
 static_assert(sizeof(CameraCB) <= 64 * 1024); // constant buffer can be max 64k sized
+inline static constexpr CameraCB camera_cb_null = CameraCB::get_null();
 #endif // __cplusplus
 
 CONSTANTBUFFER(g_xFrame, FrameCB, CBSLOT_RENDERER_FRAME);
@@ -1620,6 +1754,17 @@ struct LensFlarePush
 	float xLensFlareOffset;
 	float2 xLensFlareSize;
 	uint2 xLensFlareDirectionalLight;
+};
+
+struct ImpostorPreparePush
+{
+	uint count;
+	int static_impostors;	// -1: process scene instances, otherwise: bindless raw buffer of static impostors (float4: xyz = position, w = packed half2(rotationY, scale))
+	int slice_offset;		// static impostors only: impostor texture slice offset
+	float radius;			// static impostors only: mesh bounding sphere radius
+
+	float3 center;			// static impostors only: mesh bounding sphere center in mesh space
+	uint padding;
 };
 
 struct WetmapPush
@@ -1891,6 +2036,28 @@ struct alignas(16) DDGIProbe
 {
 	SH::L1_RGB::Packed radiance;
 	uint2 offset;
+};
+
+// This per-surfel surfel structure will be accessed rapidly on GI lookup, so
+// keep it as small as possible But also ensure that it is 16-byte aligned for
+// structured buffer access performance
+struct alignas(16) Surfel
+{
+	SH::L1_RGB::Packed radiance;
+	uint2 normal;
+	float3 position;
+	uint radius_packed; // 16-bit half: per-surfel world radius (distance scaled)
+
+#ifndef __cplusplus
+	inline float GetRadius() { return f16tof32(radius_packed); }
+	inline void SetRadius(float value) { radius_packed = f32tof16(value); }
+#endif // __cplusplus
+};
+
+struct SurfelGridCell
+{
+	uint count;
+	uint offset;
 };
 
 #endif // WI_SHADERINTEROP_RENDERER_H

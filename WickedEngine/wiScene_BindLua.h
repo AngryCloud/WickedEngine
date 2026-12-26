@@ -626,6 +626,8 @@ namespace wi::lua::scene
 		int SetMeshSubsetMaterialID(lua_State* L);
 		int GetMeshSubsetMaterialID(lua_State* L);
 		int CreateSubset(lua_State* L);
+		int SetClusterLODEnabled(lua_State* L);
+		int IsClusterLODEnabled(lua_State* L);
 	};
 
 	class EmitterComponent_BindLua
@@ -840,6 +842,7 @@ namespace wi::lua::scene
 
 		int SetCastShadow(lua_State* L);
 		int SetVolumetricsEnabled(lua_State* L);
+		int SetVisualizerEnabled(lua_State* L);
 
 		int IsCastShadow(lua_State* L);
 		int IsVolumetricsEnabled(lua_State* L);
@@ -870,7 +873,7 @@ namespace wi::lua::scene
 		int GetAlphaRef(lua_State* L);
 		int GetEmissiveColor(lua_State* L);
 		int GetUserStencilRef(lua_State* L);
-		int GetLodDistanceMultiplier(lua_State* L);
+		int GetLodBias(lua_State* L);
 		int GetDrawDistance(lua_State* L);
 		int IsForeground(lua_State* L);
 		int IsNotVisibleInMainCamera(lua_State* L);
@@ -888,7 +891,7 @@ namespace wi::lua::scene
 		int SetAlphaRef(lua_State* L);
 		int SetEmissiveColor(lua_State* L);
 		int SetUserStencilRef(lua_State* L);
-		int SetLodDistanceMultiplier(lua_State* L);
+		int SetLodBias(lua_State* L);
 		int SetDrawDistance(lua_State* L);
 		int SetForeground(lua_State* L);
 		int SetNotVisibleInMainCamera(lua_State* L);
@@ -938,6 +941,9 @@ namespace wi::lua::scene
 			HitRadius = FloatProperty(&component->hitRadius);
 			GravityPower = FloatProperty(&component->gravityPower);
 			GravityDirection = VectorProperty(&component->gravityDir);
+			LimitAngle = FloatProperty(&component->limitAngle);
+			Stretchiness = FloatProperty(&component->stretchiness);
+			Inertia = FloatProperty(&component->inertia);
 		}
 		
 		SpringComponent_BindLua(wi::scene::SpringComponent* component) :component(component)
@@ -952,12 +958,18 @@ namespace wi::lua::scene
 		FloatProperty DragForce;
 		FloatProperty HitRadius;
 		FloatProperty GravityPower;
+		FloatProperty LimitAngle;
+		FloatProperty Stretchiness;
+		FloatProperty Inertia;
 		VectorProperty GravityDirection;
 		
 		PropertyFunction(DragForce)
 		PropertyFunction(HitRadius)
 		PropertyFunction(GravityPower)
 		PropertyFunction(GravityDirection)
+		PropertyFunction(LimitAngle)
+		PropertyFunction(Stretchiness)
+		PropertyFunction(Inertia)
 
 		int SetStiffness(lua_State* L);
 		int SetDamping(lua_State* L);
@@ -1819,6 +1831,7 @@ namespace wi::lua::scene
 		int Play(lua_State* L);
 		int Stop(lua_State* L);
 		int SetLooped(lua_State* L);
+		int SetVolume(lua_State* L);
 		int GetLength(lua_State* L);
 		int GetCurrentTimer(lua_State* L);
 		int Seek(lua_State* L);
@@ -1826,6 +1839,7 @@ namespace wi::lua::scene
 		int SetVideoInstance(lua_State* L);
 		int GetVideo(lua_State* L);
 		int GetVideoInstance(lua_State* L);
+		int GetVolume(lua_State* L);
 	};
 
 	class ColliderComponent_BindLua

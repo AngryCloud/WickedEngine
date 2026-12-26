@@ -22,7 +22,7 @@ WIN32_EXECUTABLE YES
 )
 
 if(WICKED_ENABLE_IPO)
-set_target_properties(${PROJEC_NAME} PROPERTIES
+set_target_properties(${PROJECT_NAME} PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION ON
     INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF
 )
@@ -39,6 +39,6 @@ message(STATUS "startup lua found at ${STARTUP_LUA}")
 # NOTE: this wont work because client never has prvileges to copy files
 add_custom_command(
     TARGET ${PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${LIBDXCOMPILER_PATH} ${CMAKE_CURRENT_BINARY_DIR}
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${LIBDXCOMPILER_PATH} $<TARGET_FILE_DIR:${PROJECT_NAME}>
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${STARTUP_LUA} ${CMAKE_CURRENT_BINARY_DIR}/startup.lua
 )

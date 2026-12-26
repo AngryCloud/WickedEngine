@@ -13,7 +13,12 @@ inline void LightMapping(in int lightmap, in float2 ATLAS, inout Lighting lighti
 	[branch]
 	if (lightmap >= 0)
 	{
+#ifdef PRIMITIVEID_UNIFORM
+		Texture2D<half4> texture_lightmap = bindless_textures_half4[descriptor_index(lightmap)];
+#else
 		Texture2D<half4> texture_lightmap = bindless_textures_half4[NonUniformResourceIndex(descriptor_index(lightmap))];
+#endif // PRIMITIVEID_UNIFORM
+
 #ifdef LIGHTMAP_QUALITY_BICUBIC
 		lighting.indirect.diffuse = SampleTextureCatmullRom(texture_lightmap, sampler_linear_clamp, ATLAS).rgb;
 #else
@@ -65,8 +70,10 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 			uint bucket_bits = load_entitytile(camera, flatTileIndex + bucket);
 			bucket_bits = iterator.mask_entity(bucket, bucket_bits);
 			
+#ifndef SURFACE_LOAD_QUAD_DERIVATIVES
 			// Bucket scalarizer - Siggraph 2017 - Improved Culling [Michal Drobot]:
 			bucket_bits = WaveReadLaneFirst(WaveActiveBitOr(bucket_bits));
+#endif // SURFACE_LOAD_QUAD_DERIVATIVES
 
 			[loop]
 			while (WaveActiveAnyTrue(bucket_bits != 0 && envmapAccumulation.a < 0.99))
@@ -122,10 +129,18 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 	}
 
 	[branch]
-	if (!surface.IsGIApplied() && GetFrame().options & OPTION_BIT_SURFELGI_ENABLED && camera.texture_surfelgi_index >= 0 && surfel_cellvalid(surfel_cell(surface.P, 0)))
+	if (!surface.IsGIApplied() && (GetFrame().options & OPTION_BIT_SURFELGI_ENABLED))
 	{
-		lighting.indirect.diffuse = bindless_textures_half4[descriptor_index(camera.texture_surfelgi_index)][surface.pixel].rgb;
-		surface.SetGIApplied(true);
+		if (camera.texture_surfelgi_index >= 0 && surfel_cellvalid(surfel_cell(surface.P, 0)))
+		{
+			lighting.indirect.diffuse = bindless_textures_half4[descriptor_index(camera.texture_surfelgi_index)][surface.pixel].rgb;
+			surface.SetGIApplied(true);
+		}
+		else if (camera.texture_surfelgi_index < 0 && GetScene().surfelgi.buffer >= 0)
+		{
+			lighting.indirect.diffuse = SampleSurfelGI(surface.P, surface.N);
+			surface.SetGIApplied(true);
+		}
 	}
 
 	[branch]
@@ -139,6 +154,15 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 	{
 		half4 vxgi_specular = bindless_textures_half4[descriptor_index(camera.texture_vxgi_specular_index)][surface.pixel];
 		lighting.indirect.specular = vxgi_specular.rgb * surface.F + lighting.indirect.specular * (1 - vxgi_specular.a);
+	}
+#endif // TRANSPARENT
+
+#ifdef TRANSPARENT
+	[branch]
+	if (!surface.IsGIApplied() && (GetFrame().options & OPTION_BIT_SURFELGI_ENABLED) && GetScene().surfelgi.buffer >= 0)
+	{
+		lighting.indirect.diffuse = SampleSurfelGI(surface.P, surface.N);
+		surface.SetGIApplied(true);
 	}
 #endif // TRANSPARENT
 
@@ -166,6 +190,8 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 		for (uint entity_index = iterator.first_item(); entity_index < iterator.end_item(); ++entity_index)
 		{
 			ShaderEntity light = load_entity(entity_index);
+			if (light.IsStaticLight())
+				continue;
 
 			half shadow_mask = 1;
 #if defined(SHADOW_MASK_ENABLED) && !defined(TRANSPARENT)
@@ -194,8 +220,10 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 			uint bucket_bits = load_entitytile(camera, flatTileIndex + bucket);
 			bucket_bits = iterator.mask_entity(bucket, bucket_bits);
 			
+#ifndef SURFACE_LOAD_QUAD_DERIVATIVES
 			// Bucket scalarizer - Siggraph 2017 - Improved Culling [Michal Drobot]:
 			bucket_bits = WaveReadLaneFirst(WaveActiveBitOr(bucket_bits));
+#endif // SURFACE_LOAD_QUAD_DERIVATIVES
 
 			[loop]
 			while (bucket_bits != 0)
@@ -236,8 +264,10 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 			uint bucket_bits = load_entitytile(camera, flatTileIndex + bucket);
 			bucket_bits = iterator.mask_entity(bucket, bucket_bits);
 			
+#ifndef SURFACE_LOAD_QUAD_DERIVATIVES
 			// Bucket scalarizer - Siggraph 2017 - Improved Culling [Michal Drobot]:
 			bucket_bits = WaveReadLaneFirst(WaveActiveBitOr(bucket_bits));
+#endif // SURFACE_LOAD_QUAD_DERIVATIVES
 
 			[loop]
 			while (bucket_bits != 0)
@@ -278,8 +308,10 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 			uint bucket_bits = load_entitytile(camera, flatTileIndex + bucket);
 			bucket_bits = iterator.mask_entity(bucket, bucket_bits);
 			
+#ifndef SURFACE_LOAD_QUAD_DERIVATIVES
 			// Bucket scalarizer - Siggraph 2017 - Improved Culling [Michal Drobot]:
 			bucket_bits = WaveReadLaneFirst(WaveActiveBitOr(bucket_bits));
+#endif // SURFACE_LOAD_QUAD_DERIVATIVES
 
 			[loop]
 			while (bucket_bits != 0)
@@ -325,9 +357,11 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 		{
 			uint bucket_bits = load_entitytile(camera, flatTileIndex + bucket);
 			bucket_bits = iterator.mask_entity(bucket, bucket_bits);
-			
+
+#ifndef SURFACE_LOAD_QUAD_DERIVATIVES
 			// Bucket scalarizer - Siggraph 2017 - Improved Culling [Michal Drobot]:
 			bucket_bits = WaveReadLaneFirst(WaveActiveBitOr(bucket_bits));
+#endif // SURFACE_LOAD_QUAD_DERIVATIVES
 
 			[loop]
 			while (bucket_bits != 0)
@@ -375,128 +409,7 @@ inline void TiledLighting(inout Surface surface, inout Lighting lighting, uint f
 
 inline void TiledDecals(inout Surface surface, inout half4 surfaceMap, SamplerState sam, uint flatTileIndex, ShaderCamera camera)
 {
-#ifndef DISABLE_DECALS
-	[branch]
-	if (decals().empty())
-		return;
-	if (camera.buffer_entitytiles_index < 0)
-		return;
-		
-	// decals are enabled, loop through them first:
-	half4 decalAccumulation = 0;
-	half4 decalBumpAccumulation = 0;
-	half4 decalSurfaceAccumulation = 0;
-	half decalSurfaceAccumulationAlpha = 0;
-
-#ifdef SURFACE_LOAD_QUAD_DERIVATIVES
-	const float3 P_dx = surface.P_dx;
-	const float3 P_dy = surface.P_dy;
-#else
-	const float3 P_dx = ddx_coarse(surface.P);
-	const float3 P_dy = ddy_coarse(surface.P);
-#endif // SURFACE_LOAD_QUAD_DERIVATIVES
-
-	// Loop through decal buckets in the tile:
-	ShaderEntityIterator iterator = decals();
-	for (uint bucket = iterator.first_bucket(); bucket <= iterator.last_bucket(); ++bucket)
-	{
-		uint bucket_bits = load_entitytile(camera, flatTileIndex + bucket);
-		bucket_bits = iterator.mask_entity(bucket, bucket_bits);
-		
-		// This is the wave scalarizer from Improved Culling - Siggraph 2017 [Drobot]:
-		bucket_bits = WaveReadLaneFirst(WaveActiveBitOr(bucket_bits));
-
-		[loop]
-		while (WaveActiveAnyTrue(bucket_bits != 0 && decalAccumulation.a < 1 && decalBumpAccumulation.a < 1 && decalSurfaceAccumulationAlpha < 1))
-		{
-			// Retrieve global entity index from local bucket, then remove bit from local bucket:
-			const uint bucket_bit_index = firstbitlow(bucket_bits);
-			bucket_bits ^= 1u << bucket_bit_index;
-			
-			const uint entity_index = bucket * 32 + bucket_bit_index;
-			ShaderEntity decal = load_entity(entity_index);
-
-			float4x4 decalProjection = load_entitymatrix(entity_index); // note: straight entity-matrix mapping ok
-			const int decalTexture = asint(decalProjection[3][0]);
-			const int decalNormal = asint(decalProjection[3][1]);
-			const int decalSurfacemap = asint(decalProjection[3][2]);
-			const int decalDisplacementmap = asint(decalProjection[3][3]);
-				
-			// under here will be VGPR!
-			if ((decal.layerMask & surface.layerMask) == 0)
-				continue;
-			const float3 clipSpacePos = mul((float3x4)decalProjection, float4(surface.P, 1)).xyz;
-			float3 uvw = box_to_uv(clipSpacePos.xyz);
-			[branch]
-			if (is_saturated(uvw))
-			{
-				uvw.xy = mad(uvw.xy, decal.shadowAtlasMulAdd.xy, decal.shadowAtlasMulAdd.zw);
-				// mipmapping needs to be performed by hand:
-				const float2 decalDX = mul(P_dx, (float3x3)decalProjection).xy;
-				const float2 decalDY = mul(P_dy, (float3x3)decalProjection).xy;
-				half4 decalColor = decal.GetColor();
-				// blend out if close to cube Z:
-				const half edgeBlend = 1 - pow8(saturate(abs((half)clipSpacePos.z)));
-				const half slopeBlend = decal.GetConeAngleCos() > 0 ? pow(saturate(dot((half3)surface.N, decal.GetDirection())), decal.GetConeAngleCos()) : 1;
-				decalColor.a *= edgeBlend * slopeBlend;
-				[branch]
-				if (decalDisplacementmap >= 0)
-				{
-					const half3 t = (half3)get_right(decalProjection);
-					const half3 b = -(half3)get_up(decalProjection);
-					const half3 n = (half3)surface.N;
-					const half3x3 tbn = half3x3(t, b, n);
-					float4 inoutuv = uvw.xyxy;
-					ParallaxOcclusionMapping_Impl(
-						inoutuv,
-						surface.V,
-						tbn,
-						decal.GetLength(),
-						bindless_textures_half4[descriptor_index(decalDisplacementmap)],
-						uvw.xy,
-						decalDX,
-						decalDY,
-						sampler_linear_clamp
-					);
-					uvw.xy = inoutuv.xy;
-				}
-				[branch]
-				if (decalTexture >= 0)
-				{
-					decalColor *= bindless_textures_half4[descriptor_index(decalTexture)].SampleGrad(sam, uvw.xy, decalDX, decalDY);
-					if ((decal.GetFlags() & ENTITY_FLAG_DECAL_BASECOLOR_ONLY_ALPHA) == 0)
-					{
-						// perform manual blending of decals:
-						//  NOTE: they are sorted top-to-bottom, but blending is performed bottom-to-top
-						decalAccumulation.rgb = mad(1 - decalAccumulation.a, decalColor.a * decalColor.rgb, decalAccumulation.rgb);
-						decalAccumulation.a = mad(1 - decalColor.a, decalAccumulation.a, decalColor.a);
-					}
-				}
-				[branch]
-				if (decalNormal >= 0)
-				{
-					half3 decalBumpColor = half3(bindless_textures_half4[descriptor_index(decalNormal)].SampleGrad(sam, uvw.xy, decalDX, decalDY).rg, 1);
-					decalBumpColor = decalBumpColor * 2 - 1;
-					decalBumpColor.rg *= decal.GetAngleScale();
-					decalBumpAccumulation.rgb = mad(1 - decalBumpAccumulation.a, decalColor.a * decalBumpColor.rgb, decalBumpAccumulation.rgb);
-					decalBumpAccumulation.a = mad(1 - decalColor.a, decalBumpAccumulation.a, decalColor.a);
-				}
-				[branch]
-				if (decalSurfacemap >= 0)
-				{
-					half4 decalSurfaceColor = (half4)bindless_textures_half4[descriptor_index(decalSurfacemap)].SampleGrad(sam, uvw.xy, decalDX, decalDY);
-					decalSurfaceAccumulation = mad(1 - decalSurfaceAccumulationAlpha, decalColor.a * decalSurfaceColor, decalSurfaceAccumulation);
-					decalSurfaceAccumulationAlpha = mad(1 - decalColor.a, decalSurfaceAccumulationAlpha, decalColor.a);
-				}
-			}
-
-		}
-	}
-
-	surface.baseColor.rgb = mad(surface.baseColor.rgb, 1 - decalAccumulation.a, decalAccumulation.rgb);
-	surface.bumpColor.rgb = mad(surface.bumpColor.rgb, 1 - decalBumpAccumulation.a, decalBumpAccumulation.rgb);
-	surfaceMap = mad(surfaceMap, 1 - decalSurfaceAccumulationAlpha, decalSurfaceAccumulation);
-#endif // DISABLE_DECALS
+	surface.apply_tiled_decals(surfaceMap, sam, flatTileIndex, camera);
 }
 
 inline void ApplyFog(in float distance, float3 V, inout half4 color)

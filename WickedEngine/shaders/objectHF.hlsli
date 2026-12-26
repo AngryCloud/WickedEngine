@@ -26,10 +26,6 @@
 #define EARLY_DEPTH_STENCIL
 #endif // DISABLE_ALPHATEST
 
-#ifdef EARLY_DEPTH_STENCIL
-#define SVT_FEEDBACK
-#endif // EARLY_DEPTH_STENCIL
-
 #ifdef TERRAINBLENDED
 #define TEXTURE_SLOT_NONUNIFORM
 #endif // TERRAINBLENDED
@@ -142,7 +138,12 @@ struct VertexInput
 	uint GetPrimitiveID()
 	{
 		// For prepass the meshopt_generateProvokingIndexBuffer is used to emulate SV_PrimitiveID via provoking vertex
-		return vertexID;
+		PrimitiveID prim;
+		prim.init();
+		prim.primitiveIndex = vertexID - GetMesh().indexOffset / 3;
+		prim.instanceIndex = GetInstancePointer().GetInstanceIndex();
+		prim.subsetIndex = push.geometryIndex - GetInstance().geometryOffset;
+		return prim.pack(GetInstance(), GetMesh());
 	}
 #endif // OBJECTSHADER_USE_PROVOKING_INDEX_BUFFER
 
@@ -261,7 +262,6 @@ struct VertexSurface
 		ShaderMeshInstance inst = input.GetInstance();
 		float4 pos_wind = input.GetPositionWind();
 		position = float4(pos_wind.xyz, 1);
-		normal = input.GetNormal();
 		color = half4(material.GetBaseColor() * inst.GetColor());
 
 		[branch]
@@ -295,11 +295,13 @@ struct VertexSurface
 			ao = 1;
 		}
 
-		normal = mul(inst.transformRaw.GetMatrixAdjoint(), normal);
+		float3x3 adjoint = inst.transformRaw.GetMatrixAdjoint();
+		normal = input.GetNormal();
+		normal = mul(adjoint, normal);
 		normal = any(normal) ? normalize(normal) : 0;
 
 		tangent = input.GetTangent();
-		tangent.xyz = mul(inst.transformRaw.GetMatrixAdjoint(), tangent.xyz);
+		tangent.xyz = mul(adjoint, tangent.xyz);
 		tangent.xyz = any(tangent.xyz) ? normalize(tangent.xyz) : 0;
 		
 		uvsets = input.GetUVSets();
@@ -321,6 +323,10 @@ struct VertexSurface
 	}
 };
 
+#if defined(PREPASS) && (defined(OBJECTSHADER_COMPILE_MS) || defined(MESH_SHADER))
+#define OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES
+#endif // defined(PREPASS) && (defined(OBJECTSHADER_COMPILE_MS) || defined(MESH_SHADER))
+
 struct PixelInput
 {
 	precise float4 pos : SV_Position;
@@ -328,25 +334,25 @@ struct PixelInput
 #ifdef OBJECTSHADER_USE_COLOR
 	half4 color : COLOR;
 #endif // OBJECTSHADER_USE_COLOR
-	
-#ifndef OBJECTSHADER_COMPILE_MS // Per-primitive params are handled separately by mesh shader
+
+#ifndef OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES // Per-primitive params are handled separately by mesh shader in prepass
+#if defined(PREPASS)
+	nointerpolation uint primitiveID : PRIMITIVEID;
+#endif // defined(PREPASS)
+#endif // !OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES
+
 #if defined(OBJECTSHADER_USE_INSTANCEINDEX) || defined(OBJECTSHADER_USE_DITHERING) || defined(OBJECTSHADER_USE_CAMERAINDEX)
-	uint poi : INSTANCEPOINTER;
+	nointerpolation uint poi : INSTANCEPOINTER;
 #endif // OBJECTSHADER_USE_INSTANCEINDEX || OBJECTSHADER_USE_DITHERING || OBJECTSHADER_USE_CAMERAINDEX
 
-#if defined(PREPASS)
-	uint primitiveID : PRIMITIVEID;
-#endif // defined(PREPASS)
-#endif // OBJECTSHADER_COMPILE_MS
+#ifdef OBJECTSHADER_USE_UVSETS
+	float4 uvsets : UVSETS;
+#endif // OBJECTSHADER_USE_UVSETS
 
 #ifdef OBJECTSHADER_USE_COMMON
 	float2 atl : ATLAS;
 	half2 ao_wet : COMMON;
 #endif // OBJECTSHADER_USE_COMMON
-
-#ifdef OBJECTSHADER_USE_UVSETS
-	float4 uvsets : UVSETS;
-#endif // OBJECTSHADER_USE_UVSETS
 
 #ifdef OBJECTSHADER_USE_TANGENT
 	float4 tan : TANGENT;
@@ -395,13 +401,13 @@ struct PixelInput
 
 	inline uint GetCameraIndex()
 	{
-#ifdef OBJECTSHADER_USE_CAMERAINDEX
+#if defined(OBJECTSHADER_USE_CAMERAINDEX) && !defined(OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES)
 		ShaderMeshInstancePointer pointer;
 		pointer.data = poi;
 		return pointer.GetCameraIndex();
 #else
 		return 0;
-#endif // OBJECTSHADER_USE_CAMERAINDEX
+#endif // OBJECTSHADER_USE_CAMERAINDEX && !OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES
 	}
 	
 #ifdef OBJECTSHADER_USE_UVSETS
@@ -467,31 +473,31 @@ PixelInput vertex_to_pixel_export(VertexInput input)
 
 #ifdef OBJECTSHADER_USE_COMMON
 	Out.atl = surface.atlas;
-	Out.ao_wet = half2(surface.ao, surface.wet);
+	Out.ao_wet = float2(surface.ao, surface.wet);
 #endif // OBJECTSHADER_USE_COMMON
 
 #ifdef OBJECTSHADER_USE_TANGENT
 	Out.tan = surface.tangent;
 #endif // OBJECTSHADER_USE_TANGENT
 
+#if defined(OBJECTSHADER_USE_INSTANCEINDEX) || defined(OBJECTSHADER_USE_DITHERING) || defined(OBJECTSHADER_USE_CAMERAINDEX)
+	Out.poi = input.GetInstancePointer().data;
+#endif // OBJECTSHADER_USE_INSTANCEINDEX || OBJECTSHADER_USE_DITHERING || OBJECTSHADER_USE_CAMERAINDEX
+
 // Per-primitive attribute export can go below here (excluded in mesh shaders)
 
 #ifndef OBJECTSHADER_COMPILE_MS
 
-#if defined(OBJECTSHADER_USE_INSTANCEINDEX) || defined(OBJECTSHADER_USE_DITHERING) || defined(OBJECTSHADER_USE_CAMERAINDEX)
-	Out.poi = input.GetInstancePointer().data;
-#endif // OBJECTSHADER_USE_INSTANCEINDEX || OBJECTSHADER_USE_DITHERING || OBJECTSHADER_USE_CAMERAINDEX
-	
-#if defined(PREPASS) && defined(OBJECTSHADER_USE_PROVOKING_INDEX_BUFFER)
+#if defined(PREPASS) && defined(OBJECTSHADER_USE_PROVOKING_INDEX_BUFFER) && !defined(OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES)
 	Out.primitiveID = input.GetPrimitiveID();
-#endif // defined(PREPASS) && defined(OBJECTSHADER_USE_PROVOKING_INDEX_BUFFER)
+#endif // defined(PREPASS) && defined(OBJECTSHADER_USE_PROVOKING_INDEX_BUFFER) && !defined(OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES)
 
 #if !defined(OBJECTSHADER_COMPILE_PS)
 #ifdef OBJECTSHADER_USE_RENDERTARGETARRAYINDEX
-	Out.RTIndex = camera.output_index;
+	Out.RTIndex = input.GetInstancePointer().GetCameraIndex();
 #endif // OBJECTSHADER_USE_RENDERTARGETARRAYINDEX
 #ifdef OBJECTSHADER_USE_VIEWPORTARRAYINDEX
-	Out.VPIndex = camera.output_index;
+	Out.VPIndex = input.GetInstancePointer().GetCameraIndex();
 #endif // OBJECTSHADER_USE_VIEWPORTARRAYINDEX
 #endif // !defined(OBJECTSHADER_COMPILE_PS)
 
@@ -542,6 +548,28 @@ PixelInput main(VertexInput input)
 #define APPEND_COVERAGE_OUTPUT , out uint coverage : SV_Coverage
 #endif // DISABLE_ALPHATEST
 
+#ifdef OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES
+struct PixelPrimitiveInput
+{
+#ifndef DEPTHONLY
+#ifdef __spirv__
+	[[vk::ext_decorate(5271)]] // SpvDecorationPerPrimitiveEXT
+#endif // __spirv__
+	nointerpolation uint primitiveID : PRIMITIVEID;
+#endif // DEPTHONLY
+};
+#define APPEND_PRIMITIVE_INPUT , PixelPrimitiveInput prim_input
+#define PRIMITIVE_INPUT prim_input
+#else
+#define APPEND_PRIMITIVE_INPUT
+#define PRIMITIVE_INPUT input
+#endif // OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES
+
+#if defined(OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES) && defined(__spirv__)
+[[vk::ext_capability(5283)]] // SpvCapabilityMeshShadingEXT
+[[vk::ext_extension("SPV_EXT_mesh_shader")]]
+#endif // defined(OBJECTSHADER_USE_PER_PRIMITIVE_ATTRIBUTES) && defined(__spirv__)
+
 #ifdef EARLY_DEPTH_STENCIL
 [earlydepthstencil]
 #endif // EARLY_DEPTH_STENCIL
@@ -549,9 +577,9 @@ PixelInput main(VertexInput input)
 // entry point:
 #ifdef PREPASS
 #ifdef DEPTHONLY
-void main(PixelInput input APPEND_COVERAGE_OUTPUT)
+void main(PixelInput input APPEND_PRIMITIVE_INPUT APPEND_COVERAGE_OUTPUT)
 #else
-uint main(PixelInput input APPEND_COVERAGE_OUTPUT) : SV_Target
+uint main(PixelInput input APPEND_PRIMITIVE_INPUT APPEND_COVERAGE_OUTPUT) : SV_Target
 #endif // DEPTHONLY
 #else
 float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVERAGE_OUTPUT) : SV_Target
@@ -581,10 +609,6 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #ifdef OBJECTSHADER_USE_UVSETS
 	float4 uvsets = input.GetUVSets();
 #endif // OBJECTSHADER_USE_UVSETS
-
-#ifdef TILEDFORWARD
-	write_mipmap_feedback(push.materialIndex, ddx_coarse(uvsets), ddy_coarse(uvsets));
-#endif // TILEDFORWARD
 
 #ifdef OBJECTSHADER_USE_INSTANCEINDEX
 	ShaderMeshInstance meshinstance = load_instance(input.GetInstanceIndex());
@@ -955,12 +979,12 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	[branch]
 	if (material.textures[SHEENCOLORMAP].IsValid())
 	{
-		surface.sheen.color = material.textures[SHEENCOLORMAP].Sample(sampler_objectshader, uvsets).rgb;
+		surface.sheen.color *= material.textures[SHEENCOLORMAP].Sample(sampler_objectshader, uvsets).rgb;
 	}
 	[branch]
 	if (material.textures[SHEENROUGHNESSMAP].IsValid())
 	{
-		surface.sheen.roughness = material.textures[SHEENROUGHNESSMAP].Sample(sampler_objectshader, uvsets).a;
+		surface.sheen.roughness *= material.textures[SHEENROUGHNESSMAP].Sample(sampler_objectshader, uvsets).a;
 	}
 #endif // OBJECTSHADER_USE_UVSETS
 #endif // SHEEN
@@ -975,12 +999,12 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	[branch]
 	if (material.textures[CLEARCOATMAP].IsValid())
 	{
-		surface.clearcoat.factor = material.textures[CLEARCOATMAP].Sample(sampler_objectshader, uvsets).r;
+		surface.clearcoat.factor *= material.textures[CLEARCOATMAP].Sample(sampler_objectshader, uvsets).r;
 	}
 	[branch]
 	if (material.textures[CLEARCOATROUGHNESSMAP].IsValid())
 	{
-		surface.clearcoat.roughness = material.textures[CLEARCOATROUGHNESSMAP].Sample(sampler_objectshader, uvsets).g;
+		surface.clearcoat.roughness *= material.textures[CLEARCOATROUGHNESSMAP].Sample(sampler_objectshader, uvsets).g;
 	}
 #ifdef OBJECTSHADER_USE_TANGENT
 	[branch]
@@ -998,7 +1022,6 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #endif // CLEARCOAT
 
 	surface.sss = material.GetSSS();
-	surface.sss_inv = material.GetSSSInverse();
 
 #ifdef WATER
 	surface.extinction = material.GetSheenColor().rgb; // Note: sheen color is repurposed as extinction color for water
@@ -1013,7 +1036,7 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 #if !defined(ENVMAPRENDERING) && !defined(WATER) && !defined(UNLIT) && !defined(PREPASS)
 	ambient = SplatProbeAmbient(surface.P, surface.N, ambient);
 #endif
-	ambient = lerp(ambient, ambient * surface.sss.rgb, saturate(surface.sss.a));
+	ambient = lerp(ambient, ambient * surface.sss.rgb, saturate(surface.sss.a) * 0.25);
 
 	Lighting lighting;
 	lighting.create(0, 0, ambient, 0);
@@ -1251,7 +1274,7 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 		float3 face = cross(ddx(surface.P), ddy(surface.P));
 		float faceLength2 = dot(face, face);
 		float facing = faceLength2 > 1e-12 ? abs(dot(face, surface.V)) * rsqrt(faceLength2) : 1;
-		float localDither = CameraObstructionDither(surface.P, camera.position, meshinstance.padding,
+		float localDither = CameraObstructionDither(surface.P, camera.position, meshinstance.GetCameraObstruction(),
 			meshinstance.GetCameraObstructionAmount(), facing);
 		dithering = 1 - (1 - dithering) * (1 - localDither);
 	}
@@ -1266,12 +1289,7 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	// end point:
 #ifdef PREPASS
 #ifndef DEPTHONLY
-	PrimitiveID prim;
-	prim.init();
-	prim.primitiveIndex = input.primitiveID - GetMesh().indexOffset / 3;
-	prim.instanceIndex = input.GetInstanceIndex();
-	prim.subsetIndex = push.geometryIndex - meshinstance.geometryOffset;
-	return prim.pack();
+	return PRIMITIVE_INPUT.primitiveID;
 #endif // DEPTHONLY
 #else
 	return color;

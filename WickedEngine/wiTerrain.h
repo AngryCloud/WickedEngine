@@ -218,12 +218,34 @@ namespace wi::terrain
 	struct ChunkData
 	{
 		wi::ecs::Entity entity = wi::ecs::INVALID_ENTITY;
-		wi::ecs::Entity grass_entity = wi::ecs::INVALID_ENTITY;
-		wi::ecs::Entity props_entity = wi::ecs::INVALID_ENTITY;
-		float prop_density_current = 1;
+		wi::ecs::Entity grass_entity = wi::ecs::INVALID_ENTITY; // single grass patch for earlier terrain version
+		wi::ecs::Entity props_entity_old = wi::ecs::INVALID_ENTITY; // prop entity for earlier terrain version
+		float prop_density_current = 1; // prop density that the prop placements were computed with
 		float grass_density_current = 1;
+
+		struct PropCell
+		{
+			wi::ecs::Entity entity = wi::ecs::INVALID_ENTITY; // valid when objects are placed
+			bool demote = false; // objects will be removed when the static impostors that include this cell are swapped in
+			wi::vector<wi::vector<wi::scene::ImpostorComponent::StaticImpostor>> placements; // placement points per prop (not serialized)
+		};
+		wi::vector<PropCell> prop_cells;
+		bool props_placed = false; // placements of prop_cells are computed (not serialized)
+		bool prop_objects = false; // any of the prop_cells can have objects placed
+
+		struct GrassPatch
+		{
+			wi::ecs::Entity entity = wi::ecs::INVALID_ENTITY;
+			uint32_t base_strand_count = 0;
+			uint32_t x0 = 0;
+			uint32_t z0 = 0;
+			uint32_t x1 = 0;
+			uint32_t z1 = 0;
+			uint32_t region = MATERIAL_BASE;
+		};
+		wi::vector<GrassPatch> grass_patches;
 		const XMFLOAT3* mesh_vertex_positions = nullptr;
-		wi::HairParticleSystem grass;
+		wi::vector<float> grass_region_lengths[MATERIAL_COUNT];
 		wi::vector<BlendmapLayer> blendmap_layers;
 		wi::vector<BlendmapLayer> spline_blendmap_layers;
 		wi::graphics::Texture blendmap;
@@ -248,13 +270,12 @@ namespace wi::terrain
 	{
 		wi::vector<uint8_t> data; // serialized component data storage
 		wi::ecs::Entity source_entity = wi::ecs::INVALID_ENTITY; // the original entity that this prop was serialized from
-		int min_count_per_chunk = 0; // a chunk will try to generate min this many props of this type
-		int max_count_per_chunk = 10; // a chunk will try to generate max this many props of this type
+		float density = 10; // target count on one unscaled chunk
+		float clumping = 0; // clumping of distribution
+		float clump_spacing = 64; // spacing of clumps
+		uint32_t seed = 0; // placement distribuiton seed
 		int region = 0; // region selection in range [0,3] (0: base/grass, 1: slopes, 2: low altitude (bottom level-0), 3: high altitude (0-top level))
 		float region_power = 1; // region weight affection power factor
-		float noise_frequency = 1; // perlin noise's frequency for placement factor
-		float noise_power = 1; // perlin noise's power
-		float threshold = 0.5f; // the chance of placement (higher is less chance)
 		float min_size = 1; // scaling randomization range min
 		float max_size = 1; // scaling randomization range max
 		float min_y_offset = 0; // min randomized offset on Y axis
@@ -283,10 +304,12 @@ namespace wi::terrain
 		wi::scene::Scene* scene = nullptr;
 		wi::vector<wi::ecs::Entity> materialEntities;
 		wi::vector<wi::ecs::Entity> splineMaterialEntities;
-		wi::ecs::Entity grassEntity = wi::ecs::INVALID_ENTITY;
+		wi::ecs::Entity grassEntities[MATERIAL_COUNT] = {}; // grass per region index; base is [MATERIAL_BASE]
 		wi::scene::WeatherComponent weather;
-		wi::HairParticleSystem grass_properties;
+		wi::HairParticleSystem grass_properties; // base grass, edited by the length and distance sliders
 		wi::scene::MaterialComponent grass_material;
+		wi::HairParticleSystem grass_region_properties[MATERIAL_COUNT];
+		wi::scene::MaterialComponent grass_region_materials[MATERIAL_COUNT];
 		wi::unordered_map<Chunk, ChunkData> chunks;
 		Chunk center_chunk;
 		wi::noise::Perlin perlin_noise;
@@ -375,6 +398,45 @@ namespace wi::terrain
 	private:
 		wi::vector<wi::scene::MaterialComponent> materials; // temp storage allocation
 		float chunk_scale_rcp = 1.0f / chunk_scale;
+		float cam_height = 0;
+		float cam_x = 0;
+		float cam_z = 0;
+
+		void ComputePropPlacements(const Chunk& chunk, ChunkData& chunk_data); // computes the prop placement points of the chunk's prop cells from the chunk surface
+		wi::vector<wi::ecs::Entity> prop_entities_old; // prop entities of earlier terrain version, they are removed after loading
+
+		// Prop static impostors:
+		struct PropImpostorPart
+		{
+			wi::ecs::Entity meshID = wi::ecs::INVALID_ENTITY;
+			XMFLOAT4X4 matrix = wi::math::IDENTITY_MATRIX; // object matrix relative to prop placement
+			bool has_impostor = false;
+			uint32_t buffer_index = 0; // index into prop_impostor_buffers
+		};
+		struct PropImpostorCache
+		{
+			wi::vector<uint8_t> data; // copy of Prop::data that the parts were created from
+			wi::vector<PropImpostorPart> parts;
+		};
+		wi::vector<PropImpostorCache> prop_impostor_cache;
+		// Static impostor buffers per impostor mesh, double buffered: the front buffer is used by the ImpostorComponent, the back buffer is refilled on the generation thread
+		struct PropImpostorBuffer
+		{
+			wi::ecs::Entity meshID = wi::ecs::INVALID_ENTITY;
+			wi::graphics::GPUBuffer buffers[2];
+			uint32_t counts[2] = {};
+			wi::graphics::GPUBuffer upload; // CPU writable staging buffer, copied into the back buffer with async copy
+		};
+		wi::vector<PropImpostorBuffer> prop_impostor_buffers;
+		int prop_impostor_front = 0; // index of the double buffers that is in use by ImpostorComponents
+		uint64_t prop_impostor_swap_frame = 0; // device frame when the double buffers were last swapped
+		bool prop_impostor_back_free = true; // back buffer is not in use by GPU, it can be refilled, otherwise new back buffers are allocated
+		bool prop_impostors_ready = false; // back buffer was refilled, waiting to be swapped
+		bool prop_impostors_dirty = false;
+		void RefreshPropImpostorParts();
+		void UpdatePropStaticImpostors(); // fills the back buffers, runs on generation thread
+		bool SwapPropStaticImpostors(); // swaps the double buffers if refilled and removes objects of demoted chunks (returns true if objects were removed), runs on main thread
+		void ClearPropStaticImpostors(); // removes static impostors from ImpostorComponents immediately, runs on main thread
 	};
 
 	struct Modifier
@@ -474,32 +536,49 @@ namespace wi::terrain
 	};
 	struct HeightmapModifier : public Modifier
 	{
-		float amount = 0.1f; // multiplier for height values
+		float amount = 1.0f; // multiplier for height values
 
 		wi::vector<uint8_t> data;
 		int width = 0;
 		int height = 0;
 
-		HeightmapModifier() { type = Type::Heightmap; SetScale(1.0f); }
+		HeightmapModifier() { type = Type::Heightmap; SetScale(1.0f); weight = 1.0f; }
 		void Apply(const XMFLOAT2& world_pos, float& height) override
 		{
 			XMFLOAT2 p = world_pos;
 			p.x *= frequency;
 			p.y *= frequency;
-			XMFLOAT2 pixel = XMFLOAT2(p.x + this->width * 0.5f, p.y + this->height * 0.5f);
-			if (pixel.x >= 0 && pixel.x < this->width && pixel.y >= 0 && pixel.y < this->height)
+			const XMFLOAT2 pixel = XMFLOAT2(p.x + this->width * 0.5f, float(this->height - 1) - (p.y + this->height * 0.5f));
+			if (pixel.x >= 0 && pixel.x < this->width - 1 && pixel.y >= 0 && pixel.y < this->height - 1)
 			{
-				const int idx = int(pixel.x) + int(pixel.y) * this->width;
-				float value = 0;
-				if (data.size() == this->width * this->height * sizeof(uint8_t))
+				const XMFLOAT2 pixel_frac = XMFLOAT2(frac(pixel.x), frac(pixel.y));
+				const XMUINT2 pixel_tl = XMUINT2((uint32_t)std::floor(pixel.x), (uint32_t)std::floor(pixel.y));
+				const XMUINT2 pixel_tr = XMUINT2((uint32_t)std::ceil(pixel.x), (uint32_t)std::floor(pixel.y));
+				const XMUINT2 pixel_bl = XMUINT2((uint32_t)std::floor(pixel.x), (uint32_t)std::ceil(pixel.y));
+				const XMUINT2 pixel_br = XMUINT2((uint32_t)std::ceil(pixel.x), (uint32_t)std::ceil(pixel.y));
+				const bool is_8bit = data.size() == this->width * this->height * sizeof(uint8_t);
+				XMFLOAT4 gather;
+				if (is_8bit)
 				{
-					value = ((float)data[idx] / 255.0f);
+					const float remap = 1.0f / 255.0f;
+					const uint8_t* src = data.data();
+					const float tl = (float)src[pixel_tl.x + pixel_tl.y * this->width] * remap;
+					const float tr = (float)src[pixel_tr.x + pixel_tr.y * this->width] * remap;
+					const float bl = (float)src[pixel_bl.x + pixel_bl.y * this->width] * remap;
+					const float br = (float)src[pixel_br.x + pixel_br.y * this->width] * remap;
+					gather = XMFLOAT4(bl, br, tr, tl);
 				}
-				else if (data.size() == this->width * this->height * sizeof(uint16_t))
+				else
 				{
-					value = ((float)((uint16_t*)data.data())[idx] / 65535.0f);
+					const float remap = 1.0f / 65535.0f;
+					const uint16_t* src = (const uint16_t*)data.data();
+					const float tl = (float)src[pixel_tl.x + pixel_tl.y * this->width] * remap;
+					const float tr = (float)src[pixel_tr.x + pixel_tr.y * this->width] * remap;
+					const float bl = (float)src[pixel_bl.x + pixel_bl.y * this->width] * remap;
+					const float br = (float)src[pixel_br.x + pixel_br.y * this->width] * remap;
+					gather = XMFLOAT4(bl, br, tr, tl);
 				}
-				Blend(height, value * amount);
+				Blend(height, bilinear(gather, pixel_frac) * amount);
 			}
 		}
 	};

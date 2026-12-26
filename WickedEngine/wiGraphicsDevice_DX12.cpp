@@ -865,6 +865,84 @@ namespace dx12_internal
 	{
 		return D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(_ConvertComponentSwizzle(value.r), _ConvertComponentSwizzle(value.g), _ConvertComponentSwizzle(value.b), _ConvertComponentSwizzle(value.a));
 	}
+	constexpr D3D12_RESOURCE_DESC _ConvertTextureDesc(const TextureDesc& desc, bool casting_fully_typed_formats)
+	{
+		bool require_format_casting = has_flag(desc.misc_flags, ResourceMiscFlag::TYPED_FORMAT_CASTING);
+
+		D3D12_RESOURCE_DESC resourcedesc = {};
+		resourcedesc.Format = _ConvertFormat(desc.format);
+		resourcedesc.Width = desc.width;
+		resourcedesc.Height = desc.height;
+		resourcedesc.MipLevels = GetMipCount(desc);
+		resourcedesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+		resourcedesc.DepthOrArraySize = (UINT16)desc.array_size;
+		resourcedesc.SampleDesc.Count = desc.sample_count;
+		resourcedesc.SampleDesc.Quality = 0;
+		resourcedesc.Alignment = 0;
+		resourcedesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		if (has_flag(desc.bind_flags, BindFlag::DEPTH_STENCIL))
+		{
+			resourcedesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+			if (has_flag(desc.bind_flags, BindFlag::SHADER_RESOURCE))
+			{
+				require_format_casting = true;
+			}
+			else
+			{
+				resourcedesc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+			}
+		}
+		if (has_flag(desc.bind_flags, BindFlag::RENDER_TARGET))
+		{
+			resourcedesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		}
+		if (has_flag(desc.bind_flags, BindFlag::UNORDERED_ACCESS))
+		{
+			resourcedesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		}
+		if (!has_flag(desc.bind_flags, BindFlag::DEPTH_STENCIL) && resourcedesc.SampleDesc.Count <= 1)
+		{
+			// The copy and video queues have much stricter requirements to supported resource states, but they support
+			//	implicit promotion from COMMON state. Because user is not allowed to set resource to COMMON state, we use this flag
+			//	so textures automatically decay to COMMON state at the queue submit when they are left in a read-only state
+			resourcedesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+		}
+
+#ifndef PLATFORM_XBOX
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE_DPB_ONLY))
+		{
+			resourcedesc.Flags = D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+		}
+#endif // PLATFORM_XBOX
+
+		switch (desc.type)
+		{
+		case TextureDesc::Type::TEXTURE_1D:
+			resourcedesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+			break;
+		case TextureDesc::Type::TEXTURE_2D:
+			resourcedesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+			break;
+		case TextureDesc::Type::TEXTURE_3D:
+			resourcedesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+			resourcedesc.DepthOrArraySize = (UINT16)desc.depth;
+			break;
+		default:
+			assert(0);
+			break;
+		}
+
+		if ((!casting_fully_typed_formats && require_format_casting) || has_flag(desc.misc_flags, ResourceMiscFlag::TYPELESS_FORMAT_CASTING))
+		{
+			resourcedesc.Format = _ConvertFormatToTypeless(resourcedesc.Format);
+		}
+
+#ifdef PLATFORM_XBOX
+		wi::graphics::xbox::ApplyTextureCreationFlags(desc, resourcedesc.Flags, D3D12_HEAP_FLAG_NONE);
+#endif // PLATFORM_XBOX
+
+		return resourcedesc;
+	}
 
 	// Native -> Engine converters
 	constexpr Format _ConvertFormat_Inv(DXGI_FORMAT value)
@@ -1528,6 +1606,7 @@ namespace dx12_internal
 		wi::allocator::shared_ptr<GraphicsDevice_DX12::AllocationHandler> allocationhandler;
 		ComPtr<ID3D12VideoDecoderHeap> decoder_heap;
 		ComPtr<ID3D12VideoDecoder> decoder;
+		wi::vector<DXVA_Slice_H264_Short> slice_infos;
 
 		~VideoDecoder_DX12()
 		{
@@ -1656,13 +1735,16 @@ std::mutex queue_locker;
 			dx12_check(device->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, PPV_ARGS(cmd.fence)));
 			dx12_check(cmd.fence->SetName(L"CopyAllocator::fence"));
 
-			GPUBufferDesc uploaddesc;
-			uploaddesc.size = wi::math::GetNextPowerOfTwo(staging_size);
-			uploaddesc.size = std::max(uploaddesc.size, uint64_t(65536));
-			uploaddesc.usage = Usage::UPLOAD;
-			bool upload_success = device->CreateBuffer(&uploaddesc, nullptr, &cmd.uploadbuffer);
-			assert(upload_success);
-			device->SetName(&cmd.uploadbuffer, "CopyAllocator::uploadBuffer");
+			if (staging_size > 0)
+			{
+				GPUBufferDesc uploaddesc;
+				uploaddesc.size = wi::math::GetNextPowerOfTwo(staging_size);
+				uploaddesc.size = std::max(uploaddesc.size, uint64_t(65536));
+				uploaddesc.usage = Usage::UPLOAD;
+				bool upload_success = device->CreateBuffer(&uploaddesc, nullptr, &cmd.uploadbuffer);
+				assert(upload_success);
+				device->SetName(&cmd.uploadbuffer, "CopyAllocator::uploadBuffer");
+			}
 		}
 
 		// begin command list in valid state:
@@ -1671,7 +1753,7 @@ std::mutex queue_locker;
 
 		return cmd;
 	}
-	void GraphicsDevice_DX12::CopyAllocator::submit(CopyCMD cmd)
+	void GraphicsDevice_DX12::CopyAllocator::submit(CopyCMD cmd, bool wait_cpu)
 	{
 		dx12_check(cmd.commandList->Close());
 		ID3D12CommandList* commandlists[] = {
@@ -1689,10 +1771,29 @@ std::mutex queue_locker;
 			dx12_check(queue->Signal(cmd.fence.Get(), cmd.fenceValue));
 		}
 
-		dx12_check(cmd.fence->SetEventOnCompletion(cmd.fenceValue, nullptr));
+		if (wait_cpu)
+		{
+			dx12_check(cmd.fence->SetEventOnCompletion(cmd.fenceValue, nullptr));
 
-		std::scoped_lock lock(locker);
-		freelist.push_back(cmd);
+			std::scoped_lock lock(locker);
+			freelist.push_back(cmd);
+		}
+		else
+		{
+#ifdef PLATFORM_XBOX
+			std::scoped_lock lock(queue_locker); // queue operations are not thread-safe on XBOX
+#endif // PLATFORM_XBOX
+			for (int q = 0; q < QUEUE_COUNT; ++q)
+			{
+				CommandQueue& queue = device->queues[q];
+				if (queue.queue == nullptr)
+					continue;
+				queue.queue->Wait(cmd.fence.Get(), cmd.fenceValue);
+			}
+
+			std::scoped_lock lock(locker);
+			async_worklist.push_back(cmd);
+		}
 	}
 
 	void GraphicsDevice_DX12::DescriptorBinder::init(GraphicsDevice_DX12* device)
@@ -3158,7 +3259,7 @@ std::mutex queue_locker;
 				break;
 			case Format::R16G16B16A16_FLOAT:
 				// This format is HDR (Linear):
-				colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+				colorSpace = hdr ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 				break;
 			default:
 				// Anything else will be SDR (SRGB):
@@ -3263,6 +3364,13 @@ std::mutex queue_locker;
 		{
 			allocationDesc.HeapType = D3D12_HEAP_TYPE_UPLOAD;
 			resourceState = D3D12_RESOURCE_STATE_GENERIC_READ;
+
+			if (CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA))
+			{
+				// Allow GPU write on UMA upload buffer
+				allocationDesc.CustomPool = allocationhandler->uma_pool.Get();
+				resourceState = D3D12_RESOURCE_STATE_COMMON;
+			}
 		}
 
 #ifdef PLATFORM_XBOX
@@ -3453,8 +3561,6 @@ std::mutex queue_locker;
 		texture->sparse_properties = nullptr;
 		texture->desc = *desc;
 
-		bool require_format_casting = has_flag(desc->misc_flags, ResourceMiscFlag::TYPED_FORMAT_CASTING);
-
 		texture->desc.mip_levels = GetMipCount(texture->desc);
 
 		HRESULT hr = E_FAIL;
@@ -3462,53 +3568,7 @@ std::mutex queue_locker;
 		D3D12MA::ALLOCATION_DESC allocationDesc = {};
 		allocationDesc.HeapType = D3D12_HEAP_TYPE_DEFAULT;
 
-		D3D12_RESOURCE_DESC resourcedesc;
-		resourcedesc.Format = _ConvertFormat(desc->format);
-		resourcedesc.Width = desc->width;
-		resourcedesc.Height = desc->height;
-		resourcedesc.MipLevels = texture->desc.mip_levels;
-		resourcedesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-		resourcedesc.DepthOrArraySize = (UINT16)desc->array_size;
-		resourcedesc.SampleDesc.Count = desc->sample_count;
-		resourcedesc.SampleDesc.Quality = 0;
-		resourcedesc.Alignment = 0;
-		resourcedesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-		if (has_flag(desc->bind_flags, BindFlag::DEPTH_STENCIL))
-		{
-			resourcedesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-			//allocationDesc.Flags |= D3D12MA::ALLOCATION_FLAG_COMMITTED;
-			if (has_flag(desc->bind_flags, BindFlag::SHADER_RESOURCE))
-			{
-				require_format_casting = true;
-			}
-			else
-			{
-				resourcedesc.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-			}
-		}
-		if (has_flag(desc->bind_flags, BindFlag::RENDER_TARGET))
-		{
-			resourcedesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-			//allocationDesc.Flags |= D3D12MA::ALLOCATION_FLAG_COMMITTED;
-		}
-		if (has_flag(desc->bind_flags, BindFlag::UNORDERED_ACCESS))
-		{
-			resourcedesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-		}
-		if (!has_flag(desc->bind_flags, BindFlag::DEPTH_STENCIL) && resourcedesc.SampleDesc.Count <= 1)
-		{
-			// The copy and video queues have much stricter requirements to supported resource states, but they support
-			//	implicit promotion from COMMON state. Because user is not allowed to set resource to COMMON state, we use this flag
-			//	so textures automatically decay to COMMON state at the queue submit when they are left in a read-only state
-			resourcedesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-		}
-
-#ifndef PLATFORM_XBOX
-		if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE_DPB_ONLY))
-		{
-			resourcedesc.Flags = D3D12_RESOURCE_FLAG_VIDEO_DECODE_REFERENCE_ONLY | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-		}
-#endif // PLATFORM_XBOX
+		D3D12_RESOURCE_DESC resourcedesc = _ConvertTextureDesc(texture->desc, casting_fully_typed_formats);
 
 		if (
 			has_flag(texture->desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE) ||
@@ -3519,23 +3579,6 @@ std::mutex queue_locker;
 			allocationDesc.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
 		}
 
-		switch (texture->desc.type)
-		{
-		case TextureDesc::Type::TEXTURE_1D:
-			resourcedesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-			break;
-		case TextureDesc::Type::TEXTURE_2D:
-			resourcedesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-			break;
-		case TextureDesc::Type::TEXTURE_3D:
-			resourcedesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-			resourcedesc.DepthOrArraySize = (UINT16)desc->depth;
-			break;
-		default:
-			assert(0);
-			break;
-		}
-
 		D3D12_CLEAR_VALUE optimizedClearValue = {};
 		optimizedClearValue.Color[0] = texture->desc.clear.color[0];
 		optimizedClearValue.Color[1] = texture->desc.clear.color[1];
@@ -3543,14 +3586,8 @@ std::mutex queue_locker;
 		optimizedClearValue.Color[3] = texture->desc.clear.color[3];
 		optimizedClearValue.DepthStencil.Depth = texture->desc.clear.depth_stencil.depth;
 		optimizedClearValue.DepthStencil.Stencil = texture->desc.clear.depth_stencil.stencil;
-		optimizedClearValue.Format = resourcedesc.Format; // Typed
-		bool useClearValue = has_flag(desc->bind_flags, BindFlag::RENDER_TARGET) || has_flag(desc->bind_flags, BindFlag::DEPTH_STENCIL);
-
-		if ((!casting_fully_typed_formats && require_format_casting) || has_flag(texture->desc.misc_flags, ResourceMiscFlag::TYPELESS_FORMAT_CASTING))
-		{
-			// Fallback to TYPELESS, must be AFTER optimizedClearValue.Format was set:
-			resourcedesc.Format = _ConvertFormatToTypeless(resourcedesc.Format);
-		}
+		optimizedClearValue.Format = _ConvertFormat(texture->desc.format); // _ConvertFormat again because _ConvertTextureDesc might change it to _TYPELESS
+		const bool useClearValue = has_flag(desc->bind_flags, BindFlag::RENDER_TARGET) || has_flag(desc->bind_flags, BindFlag::DEPTH_STENCIL);
 
 		D3D12_RESOURCE_STATES resourceState = _ParseResourceState(texture->desc.layout);
 
@@ -3608,10 +3645,6 @@ std::mutex queue_locker;
 			//	It will be used with WriteToSubresource to avoid GPU copy from UPLOAD to DEAFULT
 			allocationDesc.CustomPool = allocationhandler->uma_pool.Get();
 		}
-#endif // PLATFORM_XBOX
-
-#ifdef PLATFORM_XBOX
-		wi::graphics::xbox::ApplyTextureCreationFlags(texture->desc, resourcedesc.Flags, allocationDesc.ExtraHeapFlags);
 #endif // PLATFORM_XBOX
 
 		if (has_flag(desc->misc_flags, ResourceMiscFlag::ALIASING_BUFFER) ||
@@ -3776,6 +3809,8 @@ std::mutex queue_locker;
 				for (size_t i = 0; i < internal_state->footprints.size(); ++i)
 				{
 					const SubresourceData& data = initial_data[i];
+					if (data.data_ptr == nullptr)
+						continue; // skip initialization of this subresource
 
 					hr = dx12_check(internal_state->resource->WriteToSubresource(
 						(UINT)i,
@@ -3804,6 +3839,8 @@ std::mutex queue_locker;
 
 				for (size_t i = 0; i < internal_state->footprints.size(); ++i)
 				{
+					if (initial_data[i].data_ptr == nullptr)
+						continue; // skip initialization of this subresource
 					D3D12_SUBRESOURCE_DATA data = _ConvertSubresourceData(initial_data[i]);
 
 					if (internal_state->rowSizesInBytes[i] > (SIZE_T)-1)
@@ -5245,6 +5282,16 @@ std::mutex queue_locker;
 		}
 	}
 
+	SizeAlignment GraphicsDevice_DX12::GetDeviceTextureMemoryRequirements(const TextureDesc* desc) const
+	{
+		D3D12_RESOURCE_DESC resourcedesc = _ConvertTextureDesc(*desc, casting_fully_typed_formats);
+		D3D12_RESOURCE_ALLOCATION_INFO allocationInfo = device->GetResourceAllocationInfo(0, 1, &resourcedesc);
+		SizeAlignment ret;
+		ret.size = allocationInfo.SizeInBytes;
+		ret.alignment = allocationInfo.Alignment;
+		return ret;
+	}
+
 	CommandList GraphicsDevice_DX12::BeginCommandList(QUEUE_TYPE queue)
 	{
 		HRESULT hr;
@@ -5510,6 +5557,16 @@ std::mutex queue_locker;
 		}
 
 		allocationhandler->Update(FRAMECOUNT, BUFFERCOUNT);
+
+		// Reusing completed async copies:
+		{
+			std::scoped_lock lck(copyAllocator.locker);
+			while (!copyAllocator.async_worklist.empty() && copyAllocator.async_worklist.front().fence->GetCompletedValue() >= copyAllocator.async_worklist.front().fenceValue)
+			{
+				copyAllocator.freelist.push_back(std::move(copyAllocator.async_worklist.front()));
+				copyAllocator.async_worklist.pop_front();
+			}
+		}
 	}
 
 	void GraphicsDevice_DX12::OnDeviceRemoved()
@@ -5773,13 +5830,14 @@ std::mutex queue_locker;
 		{
 			if (queue.queue == nullptr)
 				continue;
-			dx12_check(queue.queue->Signal(fence.Get(), 1));
-			if (fence->GetCompletedValue() < 1)
-			{
-				dx12_check(fence->SetEventOnCompletion(1, nullptr));
-			}
 			fence->Signal(0);
+			dx12_check(queue.queue->Signal(fence.Get(), 1));
+			dx12_check(fence->SetEventOnCompletion(1, nullptr));
 		}
+
+		fence->Signal(0);
+		dx12_check(copyAllocator.queue->Signal(fence.Get(), 1));
+		dx12_check(fence->SetEventOnCompletion(1, nullptr));
 	}
 
 	void GraphicsDevice_DX12::ClearPipelineStateCache()
@@ -5947,6 +6005,59 @@ std::mutex queue_locker;
 		}
 	}
 
+	void GraphicsDevice_DX12::CopyBufferAsync(const GPUBufferCopyCommand* commands, uint32_t command_count, const char* name) const
+	{
+		CopyAllocator::CopyCMD cmd = copyAllocator.allocate(0);
+		if (name != nullptr)
+		{
+			wchar_t text[128];
+			if (wi::helper::StringConvert(name, text, arraysize(text)) > 0)
+			{
+				PIXBeginEvent(cmd.commandList.Get(), 0xFF000000, text);
+			}
+		}
+		for (uint32_t i = 0; i < command_count; ++i)
+		{
+			const GPUBufferCopyCommand& command = commands[i];
+			auto dst_internal = to_internal(command.dst);
+			auto src_internal = to_internal(command.src);
+			cmd.commandList->CopyBufferRegion(dst_internal->resource.Get(), command.dst_offset, src_internal->resource.Get(), command.src_offset, command.size);
+		}
+		if (name != nullptr)
+		{
+			PIXEndEvent(cmd.commandList.Get());
+		}
+		copyAllocator.submit(cmd, false);
+	}
+	void GraphicsDevice_DX12::CopyTextureAsync(const TextureCopyCommand* commands, uint32_t command_count, const char* name) const
+	{
+		if (command_count == 0)
+			return;
+		CopyAllocator::CopyCMD cmd = copyAllocator.allocate(0);
+		if (name != nullptr)
+		{
+			wchar_t text[128];
+			if (wi::helper::StringConvert(name, text, arraysize(text)) > 0)
+			{
+				PIXBeginEvent(cmd.commandList.Get(), 0xFF000000, text);
+			}
+		}
+		for (uint32_t i = 0; i < command_count; ++i)
+		{
+			const TextureCopyCommand& command = commands[i];
+			const TextureDesc& dst_desc = command.dst->GetDesc();
+			const TextureDesc& src_desc = command.src->GetDesc();
+			CD3DX12_TEXTURE_COPY_LOCATION dst(to_internal(command.dst)->resource.Get(), D3D12CalcSubresource(command.dst_mip, command.dst_slice, 0, dst_desc.mip_levels, dst_desc.array_size));
+			CD3DX12_TEXTURE_COPY_LOCATION src(to_internal(command.src)->resource.Get(), D3D12CalcSubresource(command.src_mip, command.src_slice, 0, src_desc.mip_levels, src_desc.array_size));
+			cmd.commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+		}
+		if (name != nullptr)
+		{
+			PIXEndEvent(cmd.commandList.Get());
+		}
+		copyAllocator.submit(cmd, false);
+	}
+
 	void GraphicsDevice_DX12::WaitCommandList(CommandList cmd, CommandList wait_for)
 	{
 		CommandList_DX12& commandlist = GetCommandList(cmd);
@@ -6017,8 +6128,11 @@ std::mutex queue_locker;
 			commandlist.resolve_src[rt] = nullptr;
 		}
 		commandlist.resolve_subresources_dsv.clear();
+		commandlist.resolve_subresources_stencil.clear();
 		commandlist.resolve_dst_ds = nullptr;
 		commandlist.resolve_src_ds = nullptr;
+		commandlist.resolve_ds_format = DXGI_FORMAT_UNKNOWN;
+		commandlist.resolve_stencil_format = DXGI_FORMAT_UNKNOWN;
 
 		uint32_t rt_count = 0;
 		D3D12_RENDER_PASS_RENDER_TARGET_DESC RTVs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
@@ -6174,43 +6288,108 @@ std::mutex queue_locker;
 			case RenderPassImage::Type::RESOLVE_DEPTH:
 			{
 				descriptor = subresource < 0 ? internal_state->dsv : internal_state->subresources_dsv[subresource];
-				DSV.DepthEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
-				DSV.DepthEndingAccess.Resolve.Format = clear_value.Format;
-				switch (image.depth_resolve_mode)
+				commandlist.resolve_dst_ds = internal_state->resource.Get();
+				commandlist.resolve_src_ds = DS_resolve_src_info.resource;
+
+				if (image.depth_resolve_mode != RenderPassImage::DepthResolveMode::None)
 				{
-				default:
-				case RenderPassImage::DepthResolveMode::Min:
-					DSV.DepthEndingAccess.Resolve.ResolveMode = D3D12_RESOLVE_MODE_MIN;
-					break;
-				case RenderPassImage::DepthResolveMode::Max:
-					DSV.DepthEndingAccess.Resolve.ResolveMode = D3D12_RESOLVE_MODE_MAX;
-					break;
-				}
-				DSV.DepthEndingAccess.Resolve.pDstResource = internal_state->resource.Get();
-				DSV.DepthEndingAccess.Resolve.pSrcResource = DS_resolve_src_info.resource;
-				DSV.DepthEndingAccess.Resolve.PreserveResolveSource = DS_resolve_src_info.preserve;
-				for (uint32_t mip = 0; mip < std::min(desc.mip_levels, descriptor.mipCount); ++mip)
-				{
-					for (uint32_t slice = 0; slice < std::min(desc.array_size, descriptor.sliceCount); ++slice)
+					DSV.DepthEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
+					switch (desc.format)
 					{
-						D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS& params = commandlist.resolve_subresources_dsv.emplace_back();
-						params.SrcSubresource = D3D12CalcSubresource(DS_resolve_src_info.firstMip + mip, DS_resolve_src_info.firstSlice + slice, 0, DS_resolve_src_info.total_mipCount, DS_resolve_src_info.total_sliceCount);
-						params.DstSubresource = D3D12CalcSubresource(descriptor.firstMip + mip, descriptor.firstSlice + slice, 0, desc.mip_levels, desc.array_size);
-						params.SrcRect.left = 0;
-						params.SrcRect.top = 0;
-						params.SrcRect.right = (LONG)desc.width;
-						params.SrcRect.bottom = (LONG)desc.height;
+					case Format::D32_FLOAT_S8X24_UINT:
+						DSV.DepthEndingAccess.Resolve.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+						break;
+					case Format::D32_FLOAT:
+						DSV.DepthEndingAccess.Resolve.Format = DXGI_FORMAT_R32_FLOAT;
+						break;
+					case Format::D24_UNORM_S8_UINT:
+						DSV.DepthEndingAccess.Resolve.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+						break;
+					case Format::D16_UNORM:
+						DSV.DepthEndingAccess.Resolve.Format = DXGI_FORMAT_R16_UNORM;
+						break;
+					default:
+						DSV.DepthEndingAccess.Resolve.Format = clear_value.Format;
+						break;
 					}
+					switch (image.depth_resolve_mode)
+					{
+					default:
+					case RenderPassImage::DepthResolveMode::Min:
+						DSV.DepthEndingAccess.Resolve.ResolveMode = D3D12_RESOLVE_MODE_MIN;
+						break;
+					case RenderPassImage::DepthResolveMode::Max:
+						DSV.DepthEndingAccess.Resolve.ResolveMode = D3D12_RESOLVE_MODE_MAX;
+						break;
+					}
+					DSV.DepthEndingAccess.Resolve.pDstResource = internal_state->resource.Get();
+					DSV.DepthEndingAccess.Resolve.pSrcResource = DS_resolve_src_info.resource;
+					DSV.DepthEndingAccess.Resolve.PreserveResolveSource = DS_resolve_src_info.preserve;
+					for (uint32_t mip = 0; mip < std::min(desc.mip_levels, descriptor.mipCount); ++mip)
+					{
+						for (uint32_t slice = 0; slice < std::min(desc.array_size, descriptor.sliceCount); ++slice)
+						{
+							D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS& params = commandlist.resolve_subresources_dsv.emplace_back();
+							params.SrcSubresource = D3D12CalcSubresource(DS_resolve_src_info.firstMip + mip, DS_resolve_src_info.firstSlice + slice, 0, DS_resolve_src_info.total_mipCount, DS_resolve_src_info.total_sliceCount);
+							params.DstSubresource = D3D12CalcSubresource(descriptor.firstMip + mip, descriptor.firstSlice + slice, 0, desc.mip_levels, desc.array_size);
+							params.SrcRect.left = 0;
+							params.SrcRect.top = 0;
+							params.SrcRect.right = (LONG)desc.width;
+							params.SrcRect.bottom = (LONG)desc.height;
+						}
+					}
+					DSV.DepthEndingAccess.Resolve.pSubresourceParameters = commandlist.resolve_subresources_dsv.data();
+					DSV.DepthEndingAccess.Resolve.SubresourceCount = (UINT)commandlist.resolve_subresources_dsv.size();
+					commandlist.resolve_ds_format = DSV.DepthEndingAccess.Resolve.Format;
+					commandlist.resolve_ds_mode = DSV.DepthEndingAccess.Resolve.ResolveMode;
 				}
-				DSV.DepthEndingAccess.Resolve.pSubresourceParameters = commandlist.resolve_subresources_dsv.data();
-				DSV.DepthEndingAccess.Resolve.SubresourceCount = (UINT)commandlist.resolve_subresources_dsv.size();
-				if (IsFormatStencilSupport(desc.format))
+
+				if (image.stencil_resolve_mode != RenderPassImage::StencilResolveMode::None && IsFormatStencilSupport(desc.format))
 				{
-					DSV.StencilEndingAccess = DSV.DepthEndingAccess;
+					DSV.StencilEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
+					switch (desc.format)
+					{
+					case Format::D32_FLOAT_S8X24_UINT:
+						DSV.StencilEndingAccess.Resolve.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+						break;
+					case Format::D24_UNORM_S8_UINT:
+						DSV.StencilEndingAccess.Resolve.Format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+						break;
+					default:
+						assert(0);
+						break;
+					}
+					switch (image.stencil_resolve_mode)
+					{
+					default:
+					case RenderPassImage::StencilResolveMode::Min:
+						DSV.StencilEndingAccess.Resolve.ResolveMode = D3D12_RESOLVE_MODE_MIN;
+						break;
+					case RenderPassImage::StencilResolveMode::Max:
+						DSV.StencilEndingAccess.Resolve.ResolveMode = D3D12_RESOLVE_MODE_MAX;
+						break;
+					}
+					DSV.StencilEndingAccess.Resolve.pDstResource = internal_state->resource.Get();
+					DSV.StencilEndingAccess.Resolve.pSrcResource = DS_resolve_src_info.resource;
+					DSV.StencilEndingAccess.Resolve.PreserveResolveSource = DS_resolve_src_info.preserve;
+					for (uint32_t mip = 0; mip < std::min(desc.mip_levels, descriptor.mipCount); ++mip)
+					{
+						for (uint32_t slice = 0; slice < std::min(desc.array_size, descriptor.sliceCount); ++slice)
+						{
+							D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS& params = commandlist.resolve_subresources_stencil.emplace_back();
+							params.SrcSubresource = D3D12CalcSubresource(DS_resolve_src_info.firstMip + mip, DS_resolve_src_info.firstSlice + slice, 1, DS_resolve_src_info.total_mipCount, DS_resolve_src_info.total_sliceCount);
+							params.DstSubresource = D3D12CalcSubresource(descriptor.firstMip + mip, descriptor.firstSlice + slice, 1, desc.mip_levels, desc.array_size);
+							params.SrcRect.left = 0;
+							params.SrcRect.top = 0;
+							params.SrcRect.right = (LONG)desc.width;
+							params.SrcRect.bottom = (LONG)desc.height;
+						}
+					}
+					DSV.StencilEndingAccess.Resolve.pSubresourceParameters = commandlist.resolve_subresources_stencil.data();
+					DSV.StencilEndingAccess.Resolve.SubresourceCount = (UINT)commandlist.resolve_subresources_stencil.size();
+					commandlist.resolve_stencil_format = DSV.StencilEndingAccess.Resolve.Format;
+					commandlist.resolve_stencil_mode = DSV.StencilEndingAccess.Resolve.ResolveMode;
 				}
-				commandlist.resolve_dst_ds = DSV.DepthEndingAccess.Resolve.pDstResource;
-				commandlist.resolve_src_ds = DSV.DepthEndingAccess.Resolve.pSrcResource;
-				commandlist.resolve_ds_format = DSV.DepthEndingAccess.Resolve.Format;
 			}
 			break;
 
@@ -6413,6 +6592,15 @@ std::mutex queue_locker;
 				barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
 				barrier.Transition.Subresource = resolve.SrcSubresource;
 			}
+			for (auto& resolve : commandlist.resolve_subresources_stencil)
+			{
+				D3D12_RESOURCE_BARRIER& barrier = commandlist.resolve_src_barriers.emplace_back();
+				barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				barrier.Transition.pResource = commandlist.resolve_src_ds;
+				barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+				barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+				barrier.Transition.Subresource = resolve.SrcSubresource;
+			}
 		}
 		if (!commandlist.resolve_src_barriers.empty())
 		{
@@ -6437,12 +6625,30 @@ std::mutex queue_locker;
 		{
 			for (auto& resolve : commandlist.resolve_subresources_dsv)
 			{
-				commandlist.GetGraphicsCommandList()->ResolveSubresource(
+				commandlist.GetGraphicsCommandListLatest()->ResolveSubresourceRegion(
 					commandlist.resolve_dst_ds,
 					resolve.DstSubresource,
+					0,
+					0,
 					commandlist.resolve_src_ds,
 					resolve.SrcSubresource,
-					commandlist.resolve_ds_format
+					&resolve.SrcRect,
+					commandlist.resolve_ds_format,
+					commandlist.resolve_ds_mode
+				);
+			}
+			for (auto& resolve : commandlist.resolve_subresources_stencil)
+			{
+				commandlist.GetGraphicsCommandListLatest()->ResolveSubresourceRegion(
+					commandlist.resolve_dst_ds,
+					resolve.DstSubresource,
+					0,
+					0,
+					commandlist.resolve_src_ds,
+					resolve.SrcSubresource,
+					&resolve.SrcRect,
+					commandlist.resolve_stencil_format,
+					commandlist.resolve_stencil_mode
 				);
 			}
 		}
@@ -7578,14 +7784,15 @@ std::mutex queue_locker;
 			output.ConversionArguments.ReferenceSubresource = D3D12CalcSubresource(0, op->current_dpb, 0, op->DPB->desc.mip_levels, op->DPB->desc.array_size);
 		}
 
-		ID3D12Resource* reference_frames[16] = {};
-		UINT reference_subresources[16] = {};
-		for (size_t i = 0; i < op->DPB->desc.array_size; ++i)
+		ID3D12Resource* reference_frames[17] = {};
+		UINT reference_subresources[17] = {};
+		const UINT reference_count = std::min((UINT)op->DPB->desc.array_size, 17u);
+		for (UINT i = 0; i < reference_count; ++i)
 		{
 			reference_frames[i] = dpb_internal->resource.Get();
-			reference_subresources[i] = D3D12CalcSubresource(0, (UINT)i, 0, op->DPB->desc.mip_levels, op->DPB->desc.array_size);
+			reference_subresources[i] = D3D12CalcSubresource(0, i, 0, op->DPB->desc.mip_levels, op->DPB->desc.array_size);
 		}
-		input.ReferenceFrames.NumTexture2Ds = arraysize(reference_frames);
+		input.ReferenceFrames.NumTexture2Ds = reference_count;
 		input.ReferenceFrames.ppTexture2Ds = reference_frames;
 		input.ReferenceFrames.pSubresources = reference_subresources;
 
@@ -7602,7 +7809,6 @@ std::mutex queue_locker;
 
 			DXVA_PicParams_H264 pic_params_h264 = {};
 			DXVA_Qmatrix_H264 qmatrix_h264 = {};
-			DXVA_Slice_H264_Short sliceinfo_h264 = {};
 
 			// DirectX Video Acceleration for H.264/MPEG-4 AVC Decoding, Microsoft, Updated 2010, Page 21
 			//	https://www.microsoft.com/en-us/download/details.aspx?id=11323
@@ -7638,7 +7844,7 @@ std::mutex queue_locker;
 				pic_params_h264.FieldOrderCntList[i][1] = 0;
 				pic_params_h264.FrameNumList[i] = 0;
 			}
-			for (size_t i = 0; i < op->dpb_reference_count; ++i)
+			for (size_t i = 0; i < op->dpb_reference_count && i < 16; ++i)
 			{
 				uint32_t ref_slot = op->dpb_reference_slots[i];
 				assert(ref_slot != op->current_dpb);
@@ -7683,66 +7889,52 @@ std::mutex queue_locker;
 			pic_params_h264.StatusReportFeedbackNumber = (UINT)op->decoded_frame_index + 1; // shall not be 0
 			assert(pic_params_h264.StatusReportFeedbackNumber > 0);
 			pic_params_h264.ContinuationFlag = 1;
-			pic_params_h264.num_ref_idx_l0_active_minus1 = pps->num_ref_idx_l0_active_minus1;
-			pic_params_h264.num_ref_idx_l1_active_minus1 = pps->num_ref_idx_l1_active_minus1;
+			int ref_idx_l0 = pps->num_ref_idx_l0_active_minus1;
+			int ref_idx_l1 = pps->num_ref_idx_l1_active_minus1;
+			if (slice_header->num_ref_idx_active_override_flag)
+			{
+				ref_idx_l0 = slice_header->num_ref_idx_l0_active_minus1;
+				if (h264::is_slice_type(slice_header->slice_type, h264::SH_SLICE_TYPE_B))
+					ref_idx_l1 = slice_header->num_ref_idx_l1_active_minus1;
+			}
+			pic_params_h264.num_ref_idx_l0_active_minus1 = ref_idx_l0;
+			pic_params_h264.num_ref_idx_l1_active_minus1 = ref_idx_l1;
 			input.FrameArguments[input.NumFrameArguments].Type = D3D12_VIDEO_DECODE_ARGUMENT_TYPE_PICTURE_PARAMETERS;
 			input.FrameArguments[input.NumFrameArguments].Size = sizeof(pic_params_h264);
 			input.FrameArguments[input.NumFrameArguments].pData = &pic_params_h264;
 			input.NumFrameArguments++;
 
 			// DirectX Video Acceleration for H.264/MPEG-4 AVC Decoding, Microsoft, Updated 2010, Page 29
-			//	Also: https://gitlab.freedesktop.org/mesa/mesa/-/blob/main/src/gallium/drivers/d3d12/d3d12_video_dec_h264.cpp#L548
-			if (sps->seq_scaling_matrix_present_flag)
-			{
-				static constexpr int vl_zscan_normal_16[] =
-				{
-					/* Zig-Zag scan pattern */
-					0, 1, 4, 8, 5, 2, 3, 6,
-					9, 12, 13, 10, 7, 11, 14, 15
-				};
-				static constexpr int vl_zscan_normal[] =
-				{
-					/* Zig-Zag scan pattern */
-					 0, 1, 8,16, 9, 2, 3,10,
-					17,24,32,25,18,11, 4, 5,
-					12,19,26,33,40,48,41,34,
-					27,20,13, 6, 7,14,21,28,
-					35,42,49,56,57,50,43,36,
-					29,22,15,23,30,37,44,51,
-					58,59,52,45,38,31,39,46,
-					53,60,61,54,47,55,62,63
-				};
-				for (int i = 0; i < 6; ++i)
-				{
-					for (int j = 0; j < 16; ++j)
-					{
-						qmatrix_h264.bScalingLists4x4[i][j] = pps->ScalingList4x4[i][vl_zscan_normal_16[j]];
-					}
-				}
-				for (int i = 0; i < 64; ++i)
-				{
-					qmatrix_h264.bScalingLists8x8[0][i] = pps->ScalingList8x8[0][vl_zscan_normal[i]];
-					qmatrix_h264.bScalingLists8x8[1][i] = pps->ScalingList8x8[1][vl_zscan_normal[i]];
-				}
-			}
-			else
-			{
-				// I don't know why it needs to be filled with 16, but otherwise it gets corrupted output
-				//	Source: https://github.com/mofo7777/H264Dxva2Decoder
-				std::memset(&qmatrix_h264, 16, sizeof(DXVA_Qmatrix_H264));
-			}
+			h264::resolve_scaling_lists(sps, pps, qmatrix_h264.bScalingLists4x4, qmatrix_h264.bScalingLists8x8);
 			input.FrameArguments[input.NumFrameArguments].Type = D3D12_VIDEO_DECODE_ARGUMENT_TYPE_INVERSE_QUANTIZATION_MATRIX;
 			input.FrameArguments[input.NumFrameArguments].Size = sizeof(qmatrix_h264);
 			input.FrameArguments[input.NumFrameArguments].pData = &qmatrix_h264;
 			input.NumFrameArguments++;
 
 			// DirectX Video Acceleration for H.264/MPEG-4 AVC Decoding, Microsoft, Updated 2010, Page 31
-			sliceinfo_h264.BSNALunitDataLocation = 0;
-			sliceinfo_h264.SliceBytesInBuffer = (UINT)op->stream_size;
-			sliceinfo_h264.wBadSliceChopping = 0; // whole slice is in the buffer
+			// One short slice entry per NAL. A picture is often more than one slice.
+			uint32_t fallback_offset = 0;
+			uint32_t slice_count = op->slice_count;
+			const uint32_t* slice_offsets = op->slice_offsets;
+			if (slice_count == 0 || slice_offsets == nullptr)
+			{
+				slice_count = 1;
+				slice_offsets = &fallback_offset;
+			}
+			wi::vector<DXVA_Slice_H264_Short>& sliceinfos = decoder_internal->slice_infos;
+			sliceinfos.resize(slice_count);
+			for (uint32_t slice_index = 0; slice_index < slice_count; ++slice_index)
+			{
+				const uint32_t offset = slice_offsets[slice_index];
+				const uint32_t next = (slice_index + 1 < slice_count) ? slice_offsets[slice_index + 1] : (uint32_t)op->stream_size;
+				DXVA_Slice_H264_Short& sliceinfo = sliceinfos[slice_index];
+				sliceinfo.BSNALunitDataLocation = offset;
+				sliceinfo.SliceBytesInBuffer = next > offset ? next - offset : 0;
+				sliceinfo.wBadSliceChopping = 0; // whole slice is in the buffer
+			}
 			input.FrameArguments[input.NumFrameArguments].Type = D3D12_VIDEO_DECODE_ARGUMENT_TYPE_SLICE_CONTROL;
-			input.FrameArguments[input.NumFrameArguments].Size = sizeof(sliceinfo_h264);
-			input.FrameArguments[input.NumFrameArguments].pData = &sliceinfo_h264;
+			input.FrameArguments[input.NumFrameArguments].Size = (UINT)(sizeof(DXVA_Slice_H264_Short) * sliceinfos.size());
+			input.FrameArguments[input.NumFrameArguments].pData = sliceinfos.data();
 			input.NumFrameArguments++;
 
 			CommandList_DX12& commandlist = GetCommandList(cmd);

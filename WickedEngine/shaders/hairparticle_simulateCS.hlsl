@@ -12,6 +12,10 @@ static const half3 HAIRPATCH[] = {
 	half3(1, 1, 0),
 };
 
+// The strands are simulated with a fixed time step, independent of the frame rate:
+static const float HAIR_SIMULATION_FREQUENCY = 60;
+static const float HAIR_SIMULATION_MAX_STEPS = 4;
+
 Buffer<uint> meshIndexBuffer : register(t0);
 Buffer<float4> meshVertexBuffer_POS : register(t1);
 Buffer<half4> meshVertexBuffer_NOR : register(t2);
@@ -116,8 +120,8 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 	float2 bary = float2(f, g);
 
 	// compute final surface position on triangle from barycentric coords:
-	float3 position = attribute_at_bary(pos0, pos1, pos2, bary);
-	position = mul(xHairBaseMeshUnormRemap.GetMatrix(), float4(position, 1)).xyz; // position UNORM -> FLOAT
+	float3 base = attribute_at_bary(pos0, pos1, pos2, bary);
+	base = mul(xHairBaseMeshUnormRemap.GetMatrix(), float4(base, 1)).xyz; // position UNORM -> FLOAT
 	half3 target = normalize(attribute_at_bary(nor0, nor1, nor2, bary));
 	target = normalize(mul(xHairTransform.GetMatrixAdjoint(), target));
 	half3 tangent = normalize(mul(half3(hemispherepoint_cos(rng.next_float(), rng.next_float()).xy, 0), get_tangentspace(target)));
@@ -129,17 +133,23 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 	uint currentFrame = 0;
 	if (xHairAtlasRectCount > 1)
 	{
-		currentFrame = uint(noise_gradient_3D(position * xHairUniformity) * 1000) % xHairAtlasRectCount;
+		currentFrame = uint(noise_gradient_3D(base * xHairUniformity) * 1000) % xHairAtlasRectCount;
 	}
 	const HairParticleAtlasRect atlas_rect = xHairAtlasRects[currentFrame];
 	
 	// Transform particle by the emitter object matrix:
-	float3 base = mul(xHairTransform.GetMatrix(), float4(position.xyz, 1)).xyz;
+	base = mul(xHairTransform.GetMatrix(), float4(base.xyz, 1)).xyz;
+
+	float3 collapsed_base = base;
+	if (xHairFlags & HAIR_FLAG_UNORM_POS)
+	{
+		collapsed_base = inverse_lerp(geometry.aabb_min, geometry.aabb_max, collapsed_base); // remap to UNORM
+	}
 	
 	float3 diff = GetCamera().position - base;
 	const float distsq = dot(diff, diff);
 	const bool distance_culled = distsq > sqr(xHairViewDistance);
-	
+
 	// Frustum culling the whole strand at once:
 	//	intentionally overestimated, to not disappear as soon in different views (shadow map, etc)
 	ShaderSphere sphere;
@@ -242,8 +252,11 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 		bend = GetCamera().up * (1 - saturate(dot(target, GetCamera().up))) * 0.8;
 	}
 
+	// Compute the actual billboard normal direction (matching geometry
+	// orientation)
+	half3 billboard_normal = normalize(target + bend);
+
 	// Bottom vertices:
-	const half3 billboard_normal = normalize(target + bend); // lit as the card faces, not as the strand grows
 	half3x3 TBN = half3x3(tangent, billboard_normal, binormal);
 	if (distance_culled)
 	{
@@ -261,14 +274,9 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 		const uint root_vertexcount = 2 * xHairBillboardCount;
 		if (xHairFlags & HAIR_FLAG_RAYTRACED)
 		{
-			float3 rt_pos = base;
-			if (xHairFlags & HAIR_FLAG_UNORM_POS)
-			{
-				rt_pos = inverse_lerp(geometry.aabb_min, geometry.aabb_max, base); // remap to UNORM
-			}
 			for (uint i = 0; i < root_vertexcount; ++i)
 			{
-				vertexBuffer_POS_RT[v0 + i] = float4(rt_pos, 0);
+				vertexBuffer_POS_RT[v0 + i] = float4(collapsed_base, 0);
 			}
 		}
 		v0 += root_vertexcount;
@@ -316,7 +324,6 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 				patchPos = mul(patchPos, variationMatrix);
 
 				float3 position = base + patchPos;
-
 				if (xHairFlags & HAIR_FLAG_UNORM_POS)
 				{
 					position = inverse_lerp(geometry.aabb_min, geometry.aabb_max, position); // remap to UNORM
@@ -335,174 +342,192 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 		}
 	}
 	
-	const half dt = clamp(GetFrame().delta_time, 0, 1.0 / 30.0); // clamp delta time to avoid simulation blowing up
+	// Fixed time step: a frame takes as many steps as the scene time crossed step boundaries since the
+	//	previous frame (none while the scene time stands still, one per frame at 60 FPS), and the strands
+	//	are drawn interpolated between the last two steps.
+	const float step_time = GetFrame().time * HAIR_SIMULATION_FREQUENCY;
+	const float step_time_prev = GetFrame().time_previous * HAIR_SIMULATION_FREQUENCY;
+	const uint step_count = distance_culled ? 0 : (uint)clamp(floor(step_time) - floor(step_time_prev), 0, HAIR_SIMULATION_MAX_STEPS);
+	const half step_alpha = (half)frac(step_time);
+	const half dt = 1.0 / HAIR_SIMULATION_FREQUENCY;
 
 	const half gravityPower = xHairGravityPower;
 	const half stiffnessForce = xHairStiffness;
 	const half dragForce = xHairDrag;
 	const half3 boneAxis = target;
 	const half boneLength = len;
-	
-	for (uint segmentID = 0; segmentID < xHairSegmentCount; ++segmentID)
+	const float3 root = base;
+
+	// Rest pose at regeneration. Strands beyond the view distance are held at rest pose so the wind
+	//	sample, integration and collider loop below are skipped. The rest pose
+	//	is still stored, so the tails stay valid and the strand resumes
+	//	without a pop when it re-enters the view distance (it is fully
+	//	dither-faded out before reaching the cull distance, so the transition
+	//	between simulated and rest pose is never visible).
+	if (regenerate_frame || distance_culled)
 	{
-		// Identifies the hair strand segment particle:
-		const uint particleID = DTid.x * xHairSegmentCount + segmentID;
-
-		// Resolve this segment's tail. Visible strands run the full dynamics;
-		// strands beyond the view distance are held at rest pose so the wind
-		// sample, integration and collider loop below are skipped. The rest pose
-		// is still stored, so the tails stay valid and the strand resumes
-		// without a pop when it re-enters the view distance (it is fully
-		// dither-faded out before reaching the cull distance, so the transition
-		// between simulated and rest pose is never visible).
-		float3 tail_current;
-		float3 tail_next;
-		half3 to_tail;
-		if (distance_culled)
+		float3 tail = root;
+		for (uint segmentID = 0; segmentID < xHairSegmentCount; ++segmentID)
 		{
-			tail_current = base + boneAxis * boneLength;
-			tail_next = tail_current;
-			to_tail = boneAxis;
+			const uint particleID = DTid.x * xHairSegmentCount + segmentID;
+			tail += boneAxis * boneLength;
+			simulationBuffer[particleID].prevTail = tail;
+			simulationBuffer[particleID].currentTail = tail;
 		}
-		else
-		{
-			if (regenerate_frame)
-			{
-				float3 tail = base + boneAxis * boneLength;
-				simulationBuffer[particleID].prevTail = tail;
-				simulationBuffer[particleID].currentTail = tail;
-			}
+	}
 
-			tail_current = simulationBuffer[particleID].currentTail;
+	for (uint stepID = 0; stepID < step_count; ++stepID)
+	{
+		// The wind at this step's time, between the frame's previous and current wind:
+		const float step_end_time = (floor(step_time_prev) + stepID + 1) / HAIR_SIMULATION_FREQUENCY;
+		const half wind_lerp = (half)saturate((step_end_time - GetFrame().time_previous) / max(GetFrame().time - GetFrame().time_previous, 1e-6));
+		base = root;
+		for (uint segmentID = 0; segmentID < xHairSegmentCount; ++segmentID)
+		{
+			// Identifies the hair strand segment particle:
+			const uint particleID = DTid.x * xHairSegmentCount + segmentID;
+
+			float3 tail_current = simulationBuffer[particleID].currentTail;
 			float3 tail_prev = simulationBuffer[particleID].prevTail;
 			// What lies on the ground lies still: no swing, no wind.
 			const half upright = 1 - trodden;
 			half3 inertia = (tail_current - tail_prev) * (1 - dragForce) * upright;
 			half3 stiffness = boneAxis * stiffnessForce;
 			half3 external = gravityPower * float3(0, -1, 0) * upright;
-			half3 wind = sample_wind(tail_current, ((float)segmentID + 1) / (float)xHairSegmentCount);
+			const float wind_weight = ((float)segmentID + 1) / (float)xHairSegmentCount;
+			half3 wind = lerp(sample_wind_prev(tail_current, wind_weight), sample_wind(tail_current, wind_weight), wind_lerp);
 			external += wind * upright;
 
-			tail_next = tail_current + inertia + dt * (stiffness + external);
-			to_tail = normalize(tail_next - base);
+			float3 tail_next = tail_current + inertia + dt * (stiffness + external);
+			half3 to_tail = normalize(tail_next - base);
 			// Feet press a strand down faster than its stiffness would take it there:
 			to_tail = normalize(lerp(to_tail, boneAxis, saturate(trodden * dt * 14)));
 			tail_next = base + to_tail * boneLength;
-		}
 
-		//draw_sphere(tail_next, len);
+			//draw_sphere(tail_next, len);
 
-		// Apply every force and collider:
-		for (uint i = forces().first_item(); !distance_culled && (i < forces().end_item()); ++i)
-		{
-			ShaderEntity entity = load_entity(i);
-
-			[branch]
-			if (entity.layerMask & xHairLayerMask)
+			// Apply every force and collider:
+			for (uint i = forces().first_item(); i < forces().end_item(); ++i)
 			{
-				const float range = entity.GetRange();
-				const uint type = entity.GetType();
+				ShaderEntity entity = load_entity(i);
 
-				if (type == ENTITY_TYPE_COLLIDER_CAPSULE)
+				[branch]
+				if (entity.layerMask & xHairLayerMask)
 				{
-					float3 A = entity.position;
-					float3 B = entity.GetColliderTip();
-					half3 N = normalize(A - B);
-					A -= N * range;
-					B += N * range;
-					//if (DTid.x == 0)
-					//{
-					//	draw_sphere(A, range);
-					//	draw_sphere(B, range);
-					//}
-					float3 C = closest_point_on_segment(A, B, tail_next);
-					float3 dir = C - tail_next;
-					float dist = length(dir);
-					dir /= dist;
-					dist = dist - range - segment_radius;
-					if (dist < 0)
+					const float range = entity.GetRange();
+					const uint type = entity.GetType();
+
+					if (type == ENTITY_TYPE_COLLIDER_CAPSULE)
 					{
-						tail_next += dir * dist;
-						to_tail = normalize(tail_next - base);
-						tail_next = base + to_tail * boneLength;
+						float3 A = entity.position;
+						float3 B = entity.GetColliderTip();
+						half3 N = normalize(A - B);
+						A -= N * range;
+						B += N * range;
+						//if (DTid.x == 0)
+						//{
+						//	draw_sphere(A, range);
+						//	draw_sphere(B, range);
+						//}
+						float3 C = closest_point_on_segment(A, B, tail_next);
+						float3 dir = C - tail_next;
+						float dist = length(dir);
+						dir /= dist;
+						dist = dist - range - segment_radius;
+						if (dist < 0)
+						{
+							tail_next += dir * dist;
+							to_tail = normalize(tail_next - base);
+							tail_next = base + to_tail * boneLength;
+						}
 					}
-				}
-				else
-				{
-					float3 closest_point = closest_point_on_segment(base, tail_next, entity.position);
-					float3 dir = entity.position - closest_point;
-					float dist = length(dir);
-					dir /= dist;
-
-					switch (type)
+					else
 					{
-						case ENTITY_TYPE_FORCEFIELD_POINT:
-							tail_next += dt * dir * entity.GetGravity() * (1 - saturate(dist / range));
-							to_tail = normalize(tail_next - base);
-							tail_next = base + to_tail * boneLength;
-							break;
-						case ENTITY_TYPE_FORCEFIELD_PLANE:
-							tail_next += dt * entity.GetDirection() * entity.GetGravity() * (1 - saturate(dist / range));
-							to_tail = normalize(tail_next - base);
-							tail_next = base + to_tail * boneLength;
-							break;
-						case ENTITY_TYPE_COLLIDER_SPHERE:
-							dist = dist - range - segment_radius;
-							if (dist < 0)
-							{
-								tail_next += dir * dist;
+						float3 closest_point = closest_point_on_segment(base, tail_next, entity.position);
+						float3 dir = entity.position - closest_point;
+						float dist = length(dir);
+						dir /= dist;
+
+						switch (type)
+						{
+							case ENTITY_TYPE_FORCEFIELD_POINT:
+								tail_next += dt * dir * entity.GetGravity() * (1 - saturate(dist / range));
 								to_tail = normalize(tail_next - base);
 								tail_next = base + to_tail * boneLength;
-							}
-							break;
-						case ENTITY_TYPE_COLLIDER_PLANE:
-							dir = normalize(entity.GetDirection());
-							dist = plane_point_distance(entity.position, dir, closest_point);
-							if (dist < 0)
-							{
-								dir *= -1;
-								dist = abs(dist);
-							}
-							dist = dist - segment_radius;
-							if (dist < 0)
-							{
-								float4x4 planeProjection = load_entitymatrix(entity.GetMatrixIndex());
-								const float3 clipSpacePos = mul(planeProjection, float4(closest_point, 1)).xyz;
-								const float3 uvw = clipspace_to_uvw(clipSpacePos.xyz);
-								[branch]
-								if (is_saturated(uvw))
+								break;
+							case ENTITY_TYPE_FORCEFIELD_PLANE:
+								tail_next += dt * entity.GetDirection() * entity.GetGravity() * (1 - saturate(dist / range));
+								to_tail = normalize(tail_next - base);
+								tail_next = base + to_tail * boneLength;
+								break;
+							case ENTITY_TYPE_COLLIDER_SPHERE:
+								dist = dist - range - segment_radius;
+								if (dist < 0)
 								{
-									tail_next -= dir * dist;
+									tail_next += dir * dist;
 									to_tail = normalize(tail_next - base);
 									tail_next = base + to_tail * boneLength;
 								}
-							}
-							break;
-						default:
-							break;
+								break;
+							case ENTITY_TYPE_COLLIDER_PLANE:
+								dir = normalize(entity.GetDirection());
+								dist = plane_point_distance(entity.position, dir, closest_point);
+								if (dist < 0)
+								{
+									dir *= -1;
+									dist = abs(dist);
+								}
+								dist = dist - segment_radius;
+								if (dist < 0)
+								{
+									float4x4 planeProjection = load_entitymatrix(entity.GetMatrixIndex());
+									const float3 clipSpacePos = mul(planeProjection, float4(closest_point, 1)).xyz;
+									const float3 uvw = clipspace_to_uvw(clipSpacePos.xyz);
+									[branch]
+									if (is_saturated(uvw))
+									{
+										tail_next -= dir * dist;
+										to_tail = normalize(tail_next - base);
+										tail_next = base + to_tail * boneLength;
+									}
+								}
+								break;
+							default:
+								break;
+						}
 					}
 				}
 			}
-		}
 
-		// Don't allow tail to go below the axis plane:
-		float below_plane = plane_point_distance(base, boneAxis, tail_next);
-		if (below_plane < 0)
-		{
-			tail_next -= boneAxis * below_plane;
-		}
+			// Don't allow tail to go below the axis plane:
+			float below_plane = plane_point_distance(base, boneAxis, tail_next);
+			if (below_plane < 0)
+			{
+				tail_next -= boneAxis * below_plane;
+			}
 
-		// Store simulation:
-		simulationBuffer[particleID].prevTail = tail_current;
-		simulationBuffer[particleID].currentTail = tail_next;
+			// Store simulation:
+			simulationBuffer[particleID].prevTail = tail_current;
+			simulationBuffer[particleID].currentTail = tail_next;
+
+			// Offset next segment root to current tip:
+			base = tail_next;
+		}
+	}
+
+	// Drawing, interpolated between the last two steps:
+	base = root;
+	for (uint segmentID = 0; segmentID < xHairSegmentCount; ++segmentID)
+	{
+		const uint particleID = DTid.x * xHairSegmentCount + segmentID;
+		const float3 tail_next = lerp(simulationBuffer[particleID].prevTail, simulationBuffer[particleID].currentTail, step_alpha);
+		const half3 to_tail = normalize(tail_next - base);
 
 		//draw_point(tail_next, 0.1, float4(0,1,0,1));
 		//draw_line(base, tail_next, float4(1,0,0,1));
 		
 		half3 normal = to_tail;
 		
-		// Write out render buffers:
-		//	These must be persistent, not culled (raytracing, surfels...)
 		half3 normal_bend = normalize(normal + bend);
 		const half3 lit_normal = normalize(lerp(normal_bend, trodden_normal, trodden));
 		binormal = cross(normal_bend, tangent);
@@ -513,6 +538,8 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 		//draw_line(base, base + normal, float4(0, 1, 0, 1));
 		//draw_line(base, base + binormal, float4(0, 0, 1, 1));
 	
+		// Write out render buffers:
+		//	These must be persistent, not culled (raytracing, surfels...)
 		if (distance_culled)
 		{
 			// See the root vertices above: collapse these cap vertices to this
@@ -520,20 +547,14 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 			// point, so the raytracing BVH stays well distributed and stable
 			// across cull-boundary crossings.
 			const uint cap_vertexcount = 2 * xHairBillboardCount;
-			float3 pos = base;
-			if (xHairFlags & HAIR_FLAG_UNORM_POS)
-			{
-				pos = inverse_lerp(geometry.aabb_min, geometry.aabb_max, base); // remap to UNORM
-			}
-
 			for (uint i = 0; i < cap_vertexcount; ++i)
 			{
-				vertexBuffer_POS[v0] = float4(pos, 0); // pos must be written always for wetmap
-				vertexBuffer_NOR[v0] = half4(lit_normal, 0); // nor must be written always for wetmap
+				vertexBuffer_POS[v0] = float4(collapsed_base, 0); // pos must be written always for wetmap
+				vertexBuffer_NOR[v0] = half4(normal, 0); // nor must be written always for wetmap
 
 				if (xHairFlags & HAIR_FLAG_RAYTRACED)
 				{
-					vertexBuffer_POS_RT[v0] = float4(pos, 0);
+					vertexBuffer_POS_RT[v0] = float4(collapsed_base, 0);
 				}
 				v0++;
 			}
@@ -582,13 +603,20 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint groupIn
 					patchPos = mul(patchPos, variationMatrix);
 
 					float3 position = base + patchPos;
-
 					if (xHairFlags & HAIR_FLAG_UNORM_POS)
 					{
 						position = inverse_lerp(geometry.aabb_min, geometry.aabb_max, position); // remap to UNORM
 					}
 
 					vertexBuffer_POS[v0] = float4(position, 0);
+					// Store the bent normal (matching the billboard's actual
+					// orientation, TBN above), not the raw strand direction.
+					// Otherwise a wind/gravity-bent card is shaded as if it
+					// still pointed along the strand, which reads as a dark,
+					// pulsating patch when viewed from above (normal facing
+					// away from both the view and the light). Kept consistent
+					// with the root vertices, which also store the bent normal.
+					// DMO fork: a strand on trodden ground is lit as the ground is.
 					vertexBuffer_NOR[v0] = half4(lit_normal, 0);
 					vertexBuffer_UVS[v0] = uv;
 					if (xHairFlags & HAIR_FLAG_RAYTRACED)

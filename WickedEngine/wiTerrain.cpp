@@ -224,6 +224,178 @@ namespace wi::terrain
 		weights.w *= norm;
 	};
 
+	inline int cells_per_axis(float scale)
+	{
+		const int quads = chunk_width - 1;
+		const int cells = (int)std::round(scale);
+		return clamp(cells, 1, quads);
+	}
+
+	constexpr void cell_quads(int cell, int cells, int& q0, int& q1)
+	{
+		const int quads = chunk_width - 1;
+		q0 = (cell * quads) / cells;
+		q1 = ((cell + 1) * quads) / cells;
+	}
+
+	constexpr bool rect_in_range(float min_x, float max_x, float min_z, float max_z, float eye_x, float eye_z, float view)
+	{
+		float dx = 0.0f;
+		if (eye_x < min_x)
+		{
+			dx = min_x - eye_x;
+		}
+		else if (eye_x > max_x)
+		{
+			dx = eye_x - max_x;
+		}
+		float dz = 0.0f;
+		if (eye_z < min_z)
+		{
+			dz = min_z - eye_z;
+		}
+		else if (eye_z > max_z)
+		{
+			dz = eye_z - max_z;
+		}
+		return dx * dx + dz * dz <= view * view;
+	}
+
+	constexpr float rect_distance(float min_x, float min_z, float size, float x, float z)
+	{
+		const float dx = std::max(std::max(min_x - x, x - min_x - size), 0.0f);
+		const float dz = std::max(std::max(min_z - z, z - min_z - size), 0.0f);
+		return std::max(dx, dz);
+	}
+
+	constexpr float grass_spawn_distance(float view_distance, float length)
+	{
+		return std::max(0.0f, view_distance) * 1.2f + std::max(0.0f, length); // 1.2: +20% dither fade
+	}
+
+	constexpr uint32_t grass_strand_count(uint32_t vertices, float scale, float density)
+	{
+		return uint32_t(float(vertices) * 3.0f * scale * scale * density);
+	}
+
+	inline uint32_t grass_patch_strand_count(const Terrain& terrain, uint32_t region, uint32_t owned, float scale)
+	{
+		uint32_t base = 0;
+		if (region < MATERIAL_COUNT)
+			base = terrain.grass_region_properties[region].strandCount;
+		if (base == 0)
+			base = grass_strand_count(owned, scale, 1.0f);
+		return uint32_t(float(base) * terrain.grass_density);
+	}
+
+	inline bool grass_mask_used(const wi::vector<float>& lengths)
+	{
+		for (float value : lengths)
+		{
+			if (value > 0.0f)
+				return true;
+		}
+		return false;
+	}
+
+	constexpr float grass_band_weight(float weight, float edge)
+	{
+		if (edge <= 0.0f)
+			return saturate(weight);
+		const float peak = smoothstep(0.0f, edge, 1.0f);
+		return peak > 0.0f ? saturate(weight / peak) : 0.0f;
+	}
+
+	inline void sync_grass(Terrain& terrain)
+	{
+		Scene* scene = terrain.scene;
+		if (scene == nullptr)
+			return;
+		for (int region = 0; region < MATERIAL_COUNT; ++region)
+		{
+			const Entity entity = terrain.grassEntities[region];
+			if (region == MATERIAL_BASE)
+			{
+				if (entity != INVALID_ENTITY && scene->hairs.Contains(entity))
+				{
+					terrain.grass_properties = *scene->hairs.GetComponent(entity);
+					terrain.grass_properties.SetDirty(false);
+				}
+				if (entity != INVALID_ENTITY && scene->materials.Contains(entity))
+				{
+					terrain.grass_material = *scene->materials.GetComponent(entity);
+					terrain.grass_material.SetDirty(false);
+				}
+				terrain.grass_region_properties[region] = terrain.grass_properties;
+				terrain.grass_region_materials[region] = terrain.grass_material;
+				continue;
+			}
+			if (entity == INVALID_ENTITY)
+				continue;
+			if (scene->hairs.Contains(entity))
+			{
+				terrain.grass_region_properties[region] = *scene->hairs.GetComponent(entity);
+				terrain.grass_region_properties[region].SetDirty(false);
+			}
+			if (scene->materials.Contains(entity))
+			{
+				terrain.grass_region_materials[region] = *scene->materials.GetComponent(entity);
+				terrain.grass_region_materials[region].SetDirty(false);
+			}
+		}
+	}
+
+	inline uint32_t count_grass_vertices(const wi::vector<float>& lengths, int x0, int z0, int x1, int z1)
+	{
+		if (lengths.size() != vertexCount || x1 <= x0 || z1 <= z0)
+			return 0;
+		const int vx1 = x1 + (x1 == (chunk_width - 1) ? 1 : 0);
+		const int vz1 = z1 + (z1 == (chunk_width - 1) ? 1 : 0);
+		uint32_t count = 0;
+		for (int z = z0; z < vz1; ++z)
+		{
+			const float* row = lengths.data() + z * chunk_width;
+			for (int x = x0; x < vx1; ++x)
+			{
+				if (row[x] > 0.0f)
+				{
+					++count;
+				}
+			}
+		}
+		return count;
+	}
+
+	inline void build_grass_index_range(wi::HairParticleSystem& grass, uint32_t x0, uint32_t z0, uint32_t x1, uint32_t z1)
+	{
+		grass.indices.clear();
+		if (grass.vertex_lengths.size() != vertexCount || x1 <= x0 || z1 <= z0)
+			return;
+		const ChunkIndices& table = chunk_indices();
+		const uint32_t lod_offset = table.lods[0].indexOffset;
+		const int quads = chunk_width - 1;
+		grass.indices.reserve((size_t)(x1 - x0) * (size_t)(z1 - z0) * 6);
+		for (uint32_t x = x0; x < x1; ++x)
+		{
+			for (uint32_t z = z0; z < z1; ++z)
+			{
+				const uint32_t base = lod_offset + (x * uint32_t(quads) + z) * 6;
+				for (uint32_t t = 0; t < 2; ++t)
+				{
+					const uint32_t i0 = table.indices[base + t * 3 + 0];
+					const uint32_t i1 = table.indices[base + t * 3 + 1];
+					const uint32_t i2 = table.indices[base + t * 3 + 2];
+					if (grass.vertex_lengths[i0] > 0.0f || grass.vertex_lengths[i1] > 0.0f || grass.vertex_lengths[i2] > 0.0f)
+					{
+						grass.indices.push_back(i0);
+						grass.indices.push_back(i1);
+						grass.indices.push_back(i2);
+					}
+				}
+			}
+		}
+	}
+
 
 	void VirtualTextureAtlas::Residency::init(uint32_t resolution)
 	{
@@ -286,9 +458,7 @@ namespace wi::terrain
 				bd.usage = Usage::DEFAULT;
 				bd.bind_flags = BindFlag::UNORDERED_ACCESS;
 				bd.size = sizeof(uint32_t) * tile_count;
-				wi::vector<uint32_t> data(tile_count);
-				std::fill(data.begin(), data.end(), 0xFF);
-				success = device->CreateBuffer(&bd, data.data(), &requestBuffer);
+				success = device->CreateBufferClearedWithType(&bd, 0x000000FFu, &requestBuffer);
 				assert(success);
 				device->SetName(&requestBuffer, "VirtualTexture::requestBuffer");
 			}
@@ -467,16 +637,7 @@ namespace wi::terrain
 		}
 
 		// save grass parameters:
-		if (scene->hairs.Contains(grassEntity))
-		{
-			grass_properties = *scene->hairs.GetComponent(grassEntity);
-			grass_properties.SetDirty(false);
-		}
-		if (scene->materials.Contains(grassEntity))
-		{
-			grass_material = *scene->materials.GetComponent(grassEntity);
-			grass_material.SetDirty(false);
-		}
+		sync_grass(*this);
 
 		for (auto it = chunks.begin(); it != chunks.end(); it++)
 		{
@@ -487,6 +648,8 @@ namespace wi::terrain
 			}
 		}
 		chunks.clear();
+		prop_impostors_dirty = true;
+		ClearPropStaticImpostors();
 		virtual_textures_in_use.clear();
 
 		if (chunkGroupEntity != INVALID_ENTITY)
@@ -554,24 +717,41 @@ namespace wi::terrain
 
 		// Restore grass parameters:
 		if (IsGrassEnabled()) {
-			if (grassEntity == INVALID_ENTITY)
+			Entity& base_grass = grassEntities[MATERIAL_BASE];
+			if (base_grass == INVALID_ENTITY)
 			{
-				grassEntity = CreateEntity();
+				base_grass = CreateEntity();
 			}
-			if (!scene->hairs.Contains(grassEntity))
+			if (!scene->hairs.Contains(base_grass))
 			{
-				scene->hairs.Create(grassEntity);
+				scene->hairs.Create(base_grass);
 			}
-			if (!scene->materials.Contains(grassEntity))
+			if (!scene->materials.Contains(base_grass))
 			{
-				scene->materials.Create(grassEntity);
+				scene->materials.Create(base_grass);
 			}
-			if (!scene->names.Contains(grassEntity))
+			if (!scene->names.Contains(base_grass))
 			{
-				scene->names.Create(grassEntity) = "grass";
+				scene->names.Create(base_grass) = "grass";
 			}
-			*scene->hairs.GetComponent(grassEntity) = grass_properties;
-			*scene->materials.GetComponent(grassEntity) = grass_material;
+			*scene->hairs.GetComponent(base_grass) = grass_properties;
+			*scene->materials.GetComponent(base_grass) = grass_material;
+
+			for (int region = MATERIAL_SLOPE; region < MATERIAL_COUNT; ++region)
+			{
+				const Entity entity = grassEntities[region];
+				if (entity == INVALID_ENTITY)
+					continue;
+				if (!scene->hairs.Contains(entity))
+				{
+					scene->hairs.Create(entity) = grass_properties;
+				}
+				if (!scene->materials.Contains(entity))
+				{
+					scene->materials.Create(entity);
+				}
+			}
+			sync_grass(*this);
 		}
 
 		if (chunkGroupEntity == INVALID_ENTITY)
@@ -583,6 +763,537 @@ namespace wi::terrain
 		{
 			scene->names.Create(chunkGroupEntity) = "chunks";
 		}
+	}
+
+	void Terrain::ComputePropPlacements(const Chunk& chunk, ChunkData& chunk_data)
+	{
+		const int cells = cells_per_axis(chunk_scale); // prop cells are about the size of an unscaled chunk
+		chunk_data.prop_cells.resize(size_t(cells * cells)); // objects of existing cells are kept (eg. loaded from file)
+		for (ChunkData::PropCell& cell : chunk_data.prop_cells)
+		{
+			cell.placements.clear();
+			cell.placements.resize(props.size());
+		}
+		chunk_data.prop_density_current = prop_density;
+		chunk_data.props_placed = true;
+
+		if (!(prop_density > 0.0f) || props.empty() || chunk_data.mesh_vertex_positions == nullptr || chunk_data.blendmap_layers.size() < 4)
+		{
+			return;
+		}
+		for (size_t layer = 0; layer < 4; ++layer)
+		{
+			if (chunk_data.blendmap_layers[layer].pixels.size() != vertexCount)
+			{
+				return;
+			}
+		}
+		for (const BlendmapLayer& layer : chunk_data.spline_blendmap_layers)
+		{
+			if (layer.pixels.size() != vertexCount)
+			{
+				return;
+			}
+		}
+
+		// The placement is computed in world space so it doesn't depend on chunk_scale, the chunk takes the placements within its own area:
+		const float chunk_min_x = (float(chunk.x * (chunk_width - 1)) - chunk_half_width) * chunk_scale;
+		const float chunk_max_x = (float(chunk.x * (chunk_width - 1)) + chunk_half_width) * chunk_scale;
+		const float chunk_min_z = (float(chunk.z * (chunk_width - 1)) - chunk_half_width) * chunk_scale;
+		const float chunk_max_z = (float(chunk.z * (chunk_width - 1)) + chunk_half_width) * chunk_scale;
+
+		auto mix_hash = [](uint64_t x) -> uint64_t
+		{
+			x += 0x9E3779B97F4A7C15ull;
+			x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+			x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+			return x ^ (x >> 31);
+		};
+		auto hash_u01 = [](uint64_t h) -> float
+		{
+			return float(h >> 40) * (1.0f / 16777216.0f);
+		};
+		auto region_at = [&](uint32_t index) -> XMFLOAT4
+		{
+			return wi::Color(
+				chunk_data.blendmap_layers[0].pixels[index],
+				chunk_data.blendmap_layers[1].pixels[index],
+				chunk_data.blendmap_layers[2].pixels[index],
+				chunk_data.blendmap_layers[3].pixels[index]
+			);
+		};
+		auto spline_at = [&](uint32_t index) -> float
+		{
+			if (chunk_data.spline_blendmap_layers.empty())
+			{
+				return 0.0f;
+			}
+			float factor = 0.0f;
+			for (auto& layer : chunk_data.spline_blendmap_layers)
+			{
+				factor += float(layer.pixels[index]) / 255.0f;
+			}
+			return factor / float(chunk_data.spline_blendmap_layers.size());
+		};
+
+		for (size_t prop_index = 0; prop_index < props.size(); ++prop_index)
+		{
+			const Prop& prop = props[prop_index];
+			if (prop.data.empty())
+			{
+				continue;
+			}
+
+			const float mean_count = prop.density * prop_density;
+			if (!(mean_count > 0.0f))
+			{
+				continue;
+			}
+
+			constexpr float chunk_side = float(chunk_width - 1);
+			constexpr float cell = chunk_side / 8.0f;
+			constexpr float cell_rcp = 1.0f / cell;
+			const float clump = saturate(prop.clumping);
+			const float spacing = std::max(prop.clump_spacing, 1.0f);
+			const float spacing_rcp = 1.0f / spacing;
+			const float radius_frac = lerp(1.0f, 0.28f, clump);
+			const float keep = mean_count * (1.0f / 64.0f);
+			int slot_count = 1;
+			if (keep > 1.0f)
+			{
+				slot_count = (int)std::ceil(std::min(keep, 16.0f));
+			}
+			const int cx0 = (int)std::floor(chunk_min_x * cell_rcp) - 1;
+			const int cz0 = (int)std::floor(chunk_min_z * cell_rcp) - 1;
+			const int cx1 = (int)std::ceil(chunk_max_x * cell_rcp);
+			const int cz1 = (int)std::ceil(chunk_max_z * cell_rcp);
+
+			for (int cz = cz0; cz <= cz1; ++cz)
+			{
+				for (int cx = cx0; cx <= cx1; ++cx)
+				{
+					for (int slot = 0; slot < slot_count; ++slot)
+					{
+						uint64_t h = mix_hash(uint64_t(uint32_t(cx)) | (uint64_t(uint32_t(cz)) << 32));
+						h = mix_hash(h ^ (uint64_t(prop.seed) * 0x9E3779B97F4A7C15ull + 1ull));
+						h = mix_hash(h ^ (uint64_t(uint32_t(slot)) * 0x9E3779B97F4A7C15ull + 1ull));
+						const float keep_roll = hash_u01(h);
+						if (!(keep_roll < saturate(keep - float(slot))))
+						{
+							continue;
+						}
+						h = mix_hash(h);
+						const float ju = hash_u01(h);
+						h = mix_hash(h);
+						const float jv = hash_u01(h);
+						h = mix_hash(h);
+						const float f0 = hash_u01(h);
+						h = mix_hash(h);
+						const float f1 = hash_u01(h);
+						h = mix_hash(h);
+						const float f2 = hash_u01(h);
+
+						const float world_x = (float(cx) + ju) * cell;
+						const float world_z = (float(cz) + jv) * cell;
+						if (world_x < chunk_min_x || world_z < chunk_min_z || world_x >= chunk_max_x || world_z >= chunk_max_z)
+						{
+							continue;
+						}
+						if (clump > 0.0f)
+						{
+							h = mix_hash(h);
+							const float edge = hash_u01(h);
+							float best_t = 2.0f;
+							const int grove_x = (int)std::floor(world_x * spacing_rcp);
+							const int grove_z = (int)std::floor(world_z * spacing_rcp);
+							int ring = (int)std::ceil(1.35f * radius_frac);
+							if (ring < 1)
+							{
+								ring = 1;
+							}
+							for (int oz = -ring; oz <= ring && best_t > 0.65f; ++oz)
+							{
+								for (int ox = -ring; ox <= ring; ++ox)
+								{
+									const int gx = grove_x + ox;
+									const int gz = grove_z + oz;
+									uint64_t gh = mix_hash(uint64_t(uint32_t(gx)) | (uint64_t(uint32_t(gz)) << 32));
+									gh = mix_hash(gh ^ (uint64_t(prop.seed) * 0x9E3779B97F4A7C15ull + 1ull));
+									gh = mix_hash(gh ^ 0xD1B54A32D192ED03ull);
+									if (hash_u01(gh) < 0.34f)
+									{
+										continue;
+									}
+									gh = mix_hash(gh);
+									const float cu = hash_u01(gh);
+									gh = mix_hash(gh);
+									const float cv = hash_u01(gh);
+									gh = mix_hash(gh);
+									const float size_u = hash_u01(gh);
+									gh = mix_hash(gh);
+									const float ax = hash_u01(gh) * 2.0f - 1.0f;
+									gh = mix_hash(gh);
+									const float az = hash_u01(gh) * 2.0f - 1.0f;
+									gh = mix_hash(gh);
+									const float stretch = lerp(0.55f, 1.0f, hash_u01(gh));
+									const float axis_len2 = ax * ax + az * az;
+									float dir_x = 1.0f;
+									float dir_z = 0.0f;
+									if (axis_len2 > 1.0e-4f)
+									{
+										const float inv = 1.0f / std::sqrt(axis_len2);
+										dir_x = ax * inv;
+										dir_z = az * inv;
+									}
+									const float px = world_x - (float(gx) + cu) * spacing;
+									const float pz = world_z - (float(gz) + cv) * spacing;
+									const float lx = px * dir_x + pz * dir_z;
+									const float lz = px * -dir_z + pz * dir_x;
+									const float dist = std::sqrt(lx * lx + (lz / stretch) * (lz / stretch));
+									const float t = dist / (spacing * radius_frac * lerp(0.62f, 1.0f, size_u));
+									if (t < best_t)
+									{
+										best_t = t;
+									}
+									if (best_t <= 0.65f)
+									{
+										break;
+									}
+								}
+							}
+							float admit = 0.0f;
+							if (best_t <= 0.65f)
+							{
+								admit = 1.0f;
+							}
+							else if (best_t < 1.0f)
+							{
+								admit = lerp(1.0f, 0.35f, (best_t - 0.65f) * (1.0f / 0.35f));
+							}
+							else if (best_t < 1.35f)
+							{
+								admit = lerp(0.35f, 0.0f, (best_t - 1.0f) * (1.0f / 0.35f)) * (1.0f - clump);
+							}
+							if (!(edge < admit))
+							{
+								continue;
+							}
+						}
+
+						// Sample the chunk surface:
+						const float vx = clamp((world_x - chunk_min_x) * chunk_scale_rcp, 0.0f, float(chunk_width - 1));
+						const float vz = clamp((world_z - chunk_min_z) * chunk_scale_rcp, 0.0f, float(chunk_width - 1));
+
+						const int ix = std::min(int(std::floor(vx)), chunk_width - 2);
+						const int iz = std::min(int(std::floor(vz)), chunk_width - 2);
+						const float tx = vx - float(ix);
+						const float tz = vz - float(iz);
+
+						const uint32_t i00 = uint32_t(ix + iz * chunk_width);
+						const uint32_t i10 = i00 + 1;
+						const uint32_t i01 = i00 + uint32_t(chunk_width);
+						const uint32_t i11 = i01 + 1;
+
+						uint32_t i0 = i00;
+						uint32_t i1 = i10;
+						uint32_t i2 = i01;
+						float w0 = 1.0f - tx - tz;
+						float w1 = tx;
+						float w2 = tz;
+						if (tx + tz > 1.0f)
+						{
+							i0 = i10;
+							i1 = i01;
+							i2 = i11;
+							w0 = 1.0f - tz;
+							w1 = 1.0f - tx;
+							w2 = tx + tz - 1.0f;
+						}
+
+						const XMFLOAT3& p0 = chunk_data.mesh_vertex_positions[i0];
+						const XMFLOAT3& p1 = chunk_data.mesh_vertex_positions[i1];
+						const XMFLOAT3& p2 = chunk_data.mesh_vertex_positions[i2];
+						const XMFLOAT3 vertex_pos = XMFLOAT3(
+							p0.x * w0 + p1.x * w1 + p2.x * w2,
+							p0.y * w0 + p1.y * w1 + p2.y * w2,
+							p0.z * w0 + p1.z * w1 + p2.z * w2
+						);
+
+						const XMFLOAT4 r0 = region_at(i0);
+						const XMFLOAT4 r1 = region_at(i1);
+						const XMFLOAT4 r2 = region_at(i2);
+						XMFLOAT4 region = XMFLOAT4(
+							r0.x * w0 + r1.x * w1 + r2.x * w2,
+							r0.y * w0 + r1.y * w1 + r2.y * w2,
+							r0.z * w0 + r1.z * w1 + r2.z * w2,
+							r0.w * w0 + r1.w * w1 + r2.w * w2
+						);
+						weight_norm(region);
+						const float spline_factor = spline_at(i0) * w0 + spline_at(i1) * w1 + spline_at(i2) * w2;
+
+						const float region_weight = ((float*)&region)[clamp(prop.region, 0, 3)];
+						const float chance = (prop.region_power > 0 ? std::pow(region_weight, prop.region_power) : 1.0f) * (1.0f - saturate(spline_factor));
+						if (chance >= 0.5f)
+						{
+							const int cell_x = std::min(int(vx * float(cells) * chunk_width_rcp), cells - 1);
+							const int cell_z = std::min(int(vz * float(cells) * chunk_width_rcp), cells - 1);
+							chunk_data.prop_cells[cell_x + cell_z * cells].placements[prop_index].emplace_back().Create(
+								XMFLOAT3(
+									chunk_data.position.x + vertex_pos.x,
+									vertex_pos.y + lerp(prop.min_y_offset, prop.max_y_offset, f0),
+									chunk_data.position.z + vertex_pos.z
+								),
+								XM_2PI * f2,
+								lerp(prop.min_size, prop.max_size, f1)
+							);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	void Terrain::RefreshPropImpostorParts()
+	{
+		if (prop_impostor_cache.size() != props.size())
+		{
+			prop_impostor_cache.resize(props.size());
+			prop_impostors_dirty = true;
+		}
+		for (size_t prop_index = 0; prop_index < props.size(); ++prop_index)
+		{
+			const Prop& prop = props[prop_index];
+			PropImpostorCache& cache = prop_impostor_cache[prop_index];
+			if (cache.data != prop.data)
+			{
+				// Find the objects of the prop and their matrices relative to the placement point:
+				cache.data = prop.data;
+				cache.parts.clear();
+				prop_impostors_dirty = true;
+				if (!prop.data.empty())
+				{
+					Scene tmp_scene;
+					wi::Archive archive = wi::Archive(prop.data.data(), prop.data.size());
+					EntitySerializer seri;
+					Entity root = tmp_scene.Entity_Serialize(
+						archive,
+						seri,
+						INVALID_ENTITY,
+						wi::scene::Scene::EntitySerializeFlags::RECURSIVE |
+						wi::scene::Scene::EntitySerializeFlags::KEEP_INTERNAL_ENTITY_REFERENCES
+					);
+					// The root translation is replaced by the placement position, but its rotation and scale are kept:
+					XMVECTOR root_translation = XMVectorZero();
+					const TransformComponent* root_transform = tmp_scene.transforms.GetComponent(root);
+					if (root_transform != nullptr)
+					{
+						root_translation = XMLoadFloat3(&root_transform->translation_local);
+					}
+					const XMMATRIX inverse_root_translation = XMMatrixTranslationFromVector(XMVectorNegate(root_translation));
+					for (size_t i = 0; i < tmp_scene.objects.GetCount(); ++i)
+					{
+						PropImpostorPart& part = cache.parts.emplace_back();
+						part.meshID = tmp_scene.objects[i].meshID;
+						XMStoreFloat4x4(&part.matrix, tmp_scene.ComputeEntityMatrixRecursive(tmp_scene.objects.GetEntity(i)) * inverse_root_translation);
+					}
+				}
+			}
+			for (PropImpostorPart& part : cache.parts)
+			{
+				const bool has_impostor = scene->impostors.Contains(part.meshID);
+				if (part.has_impostor != has_impostor)
+				{
+					part.has_impostor = has_impostor;
+					prop_impostors_dirty = true;
+				}
+			}
+		}
+	}
+
+	void Terrain::UpdatePropStaticImpostors()
+	{
+		prop_impostors_dirty = false;
+		const int back = 1 - prop_impostor_front;
+
+		if (!prop_impostor_back_free)
+		{
+			for (PropImpostorBuffer& x : prop_impostor_buffers)
+			{
+				x.buffers[back] = {};
+				x.upload = {};
+			}
+		}
+
+		auto is_static_impostor = [](const ChunkData::PropCell& cell) {
+			return cell.entity == INVALID_ENTITY || cell.demote;
+		};
+
+		for (PropImpostorBuffer& x : prop_impostor_buffers)
+		{
+			x.counts[back] = 0;
+		}
+		for (PropImpostorCache& cache : prop_impostor_cache)
+		{
+			for (PropImpostorPart& part : cache.parts)
+			{
+				if (!part.has_impostor)
+					continue;
+				part.buffer_index = 0;
+				while (part.buffer_index < prop_impostor_buffers.size() && prop_impostor_buffers[part.buffer_index].meshID != part.meshID)
+				{
+					part.buffer_index++;
+				}
+				if (part.buffer_index == prop_impostor_buffers.size())
+				{
+					prop_impostor_buffers.emplace_back().meshID = part.meshID;
+				}
+			}
+		}
+
+		// Count static impostors per mesh:
+		for (auto& it : chunks)
+		{
+			for (const ChunkData::PropCell& cell : it.second.prop_cells)
+			{
+				if (!is_static_impostor(cell))
+					continue;
+				for (size_t prop_index = 0; prop_index < cell.placements.size() && prop_index < prop_impostor_cache.size(); ++prop_index)
+				{
+					for (const PropImpostorPart& part : prop_impostor_cache[prop_index].parts)
+					{
+						if (part.has_impostor)
+						{
+							prop_impostor_buffers[part.buffer_index].counts[back] += (uint32_t)cell.placements[prop_index].size();
+						}
+					}
+				}
+			}
+		}
+
+		// Grow buffers if needed:
+		GraphicsDevice* device = GetDevice();
+		for (PropImpostorBuffer& x : prop_impostor_buffers)
+		{
+			const uint64_t required_size = x.counts[back] * sizeof(ImpostorComponent::StaticImpostor);
+			if (required_size == 0)
+				continue;
+			if (x.buffers[back].desc.size < required_size)
+			{
+				GPUBufferDesc desc;
+				desc.size = required_size + required_size / 2; // grow with some extra
+				desc.bind_flags = BindFlag::SHADER_RESOURCE;
+				desc.misc_flags = ResourceMiscFlag::BUFFER_RAW;
+				bool success = device->CreateBuffer(&desc, nullptr, &x.buffers[back]);
+				assert(success);
+				device->SetName(&x.buffers[back], "wi::terrain::Terrain::prop_static_impostors");
+			}
+			if (x.upload.desc.size < required_size)
+			{
+				GPUBufferDesc desc;
+				desc.size = required_size + required_size / 2; // grow with some extra
+				desc.usage = Usage::UPLOAD;
+				bool success = device->CreateBuffer(&desc, nullptr, &x.upload);
+				assert(success);
+				device->SetName(&x.upload, "wi::terrain::Terrain::prop_static_impostors_upload");
+			}
+		}
+
+		// Write static impostors directly into the upload buffers:
+		static thread_local wi::vector<uint32_t> offsets;
+		offsets.clear();
+		offsets.resize(prop_impostor_buffers.size());
+		for (auto& it : chunks)
+		{
+			for (const ChunkData::PropCell& cell : it.second.prop_cells)
+			{
+				if (!is_static_impostor(cell))
+					continue;
+				for (size_t prop_index = 0; prop_index < cell.placements.size() && prop_index < prop_impostor_cache.size(); ++prop_index)
+				{
+					const wi::vector<ImpostorComponent::StaticImpostor>& placements = cell.placements[prop_index];
+					if (placements.empty())
+						continue;
+					for (const PropImpostorPart& part : prop_impostor_cache[prop_index].parts)
+					{
+						if (!part.has_impostor)
+							continue;
+						ImpostorComponent::StaticImpostor* dst = (ImpostorComponent::StaticImpostor*)prop_impostor_buffers[part.buffer_index].upload.mapped_data + offsets[part.buffer_index];
+						std::memcpy(dst, placements.data(), placements.size() * sizeof(ImpostorComponent::StaticImpostor));
+						offsets[part.buffer_index] += (uint32_t)placements.size();
+					}
+				}
+			}
+		}
+
+		// Copy to the GPU buffers on the copy queue, the main thread will swap them in when this is finished:
+		static thread_local wi::vector<GPUBufferCopyCommand> copies;
+		copies.clear();
+		for (PropImpostorBuffer& x : prop_impostor_buffers)
+		{
+			if (x.counts[back] == 0)
+				continue;
+			GPUBufferCopyCommand& copy = copies.emplace_back();
+			copy.dst = &x.buffers[back];
+			copy.src = &x.upload;
+			copy.size = x.counts[back] * sizeof(ImpostorComponent::StaticImpostor);
+		}
+		if (!copies.empty())
+		{
+			device->CopyBufferAsync(copies.data(), (uint32_t)copies.size(), "Terrain static impostors");
+		}
+		prop_impostors_ready = true;
+	}
+
+	bool Terrain::SwapPropStaticImpostors()
+	{
+		if (!prop_impostors_ready)
+			return false;
+		prop_impostors_ready = false;
+		prop_impostor_front = 1 - prop_impostor_front;
+		prop_impostor_swap_frame = GetDevice()->GetFrameCount();
+		for (PropImpostorBuffer& x : prop_impostor_buffers)
+		{
+			ImpostorComponent* impostor = scene->impostors.GetComponent(x.meshID);
+			if (impostor == nullptr)
+				continue;
+			impostor->static_impostors = x.buffers[prop_impostor_front];
+			impostor->static_impostor_count = x.counts[prop_impostor_front];
+		}
+		// Objects are removed in the same frame when their static impostors appear:
+		bool removed = false;
+		for (auto& it : chunks)
+		{
+			for (ChunkData::PropCell& cell : it.second.prop_cells)
+			{
+				if (!cell.demote)
+					continue;
+				cell.demote = false;
+				if (cell.entity != INVALID_ENTITY)
+				{
+					scene->Entity_Remove(cell.entity);
+					cell.entity = INVALID_ENTITY;
+					removed = true;
+				}
+			}
+		}
+		return removed;
+	}
+
+	void Terrain::ClearPropStaticImpostors()
+	{
+		for (PropImpostorBuffer& x : prop_impostor_buffers)
+		{
+			x.counts[0] = 0;
+			x.counts[1] = 0;
+			ImpostorComponent* impostor = scene == nullptr ? nullptr : scene->impostors.GetComponent(x.meshID);
+			if (impostor != nullptr)
+			{
+				impostor->static_impostors = {};
+				impostor->static_impostor_count = 0;
+			}
+		}
+		prop_impostors_ready = false;
+		prop_impostor_swap_frame = GetDevice()->GetFrameCount(); // buffers can still be in use by GPU
 	}
 
 	void Terrain::Generation_Update(const CameraComponent& camera)
@@ -673,6 +1384,7 @@ namespace wi::terrain
 			}
 			chunks.clear();
 			virtual_textures_in_use.clear();
+			ClearPropStaticImpostors();
 			return;
 		}
 
@@ -697,7 +1409,8 @@ namespace wi::terrain
 			{
 				ChunkData& chunk_data = it->second;
 				scene->Entity_Remove(chunk_data.entity);
-				chunk_data.props_entity = INVALID_ENTITY;
+				chunk_data.props_entity_old = INVALID_ENTITY;
+				props_regenerated |= chunk_data.prop_objects;
 				if (chunk_data.vt != nullptr)
 				{
 					chunk_data.vt->invalidate();
@@ -710,7 +1423,21 @@ namespace wi::terrain
 		props_regenerated |= generator->scene.rigidbodies.GetCount() >= 1000;
 		scene->MergeFastInternal(generator->scene);
 
+		// Static impostors refilled by generation thread are swapped in the same frame as its objects are merged:
+		props_regenerated |= SwapPropStaticImpostors();
+
+		// Prop objects of earlier terrain version are removed, props are placed on the chunks again:
+		for (Entity entity : prop_entities_old)
+		{
+			scene->Entity_Remove(entity);
+			props_regenerated = true;
+		}
+		prop_entities_old.clear();
+
 		chunk_scale_rcp = 1.0f / chunk_scale;
+		cam_height = camera.Eye.y;
+		cam_x = camera.Eye.x;
+		cam_z = camera.Eye.z;
 
 		if (IsCenterToCamEnabled())
 		{
@@ -719,6 +1446,7 @@ namespace wi::terrain
 		}
 
 		const int removal_threshold = generation + 2;
+		const float prop_distance = float(prop_generation * (chunk_width - 1)); // prop distance is in unscaled chunks
 		GraphicsDevice* device = GetDevice();
 
 		// Check whether there are any materials that would write to virtual textures:
@@ -753,24 +1481,24 @@ namespace wi::terrain
 				if (virtual_texture_any)
 					break;
 			}
-
-			if (grassEntity != INVALID_ENTITY)
-			{
-				MaterialComponent* material_grassparticle_in_scene = scene->materials.GetComponent(grassEntity);
-				if (material_grassparticle_in_scene != nullptr)
-				{
-					grass_material = *material_grassparticle_in_scene;
-				}
-				HairParticleSystem* hair = scene->hairs.GetComponent(grassEntity);
-				if (hair != nullptr)
-				{
-					grass_properties = *hair;
-				}
-			}
 		}
 
-		// Ensure that enough grass chunks are generated so that grass view distance will not cause popping:
-		grass_chunk_dist = int(grass_properties.viewDistance / chunk_width + 0.5f);
+		sync_grass(*this);
+
+		const float chunk_span = float(chunk_width - 1) * chunk_scale;
+		float grass_length = grass_properties.length;
+		for (int region = 0; region < MATERIAL_COUNT; ++region)
+		{
+			if (region != MATERIAL_BASE && grassEntities[region] == INVALID_ENTITY)
+				continue;
+			grass_length = std::max(grass_length, grass_region_properties[region].length);
+		}
+		const float grass_spawn = grass_spawn_distance(grass_properties.viewDistance, grass_length);
+		grass_chunk_dist = 1;
+		if (chunk_span > 0.0f)
+		{
+			grass_chunk_dist = std::max(1, (int)std::ceil(grass_spawn / chunk_span));
+		}
 
 		for (auto it = chunks.begin(); it != chunks.end();)
 		{
@@ -778,18 +1506,6 @@ namespace wi::terrain
 			ChunkData& chunk_data = it->second;
 			chunk_data.visible = camera.frustum.CheckSphere(chunk_data.sphere.center, chunk_data.sphere.radius);
 			const int dist = std::max(std::abs(center_chunk.x - chunk.x), std::abs(center_chunk.z - chunk.z));
-
-			if (wi::renderer::GetOcclusionCullingEnabled())
-			{
-				size_t object_index = scene->objects.GetIndex(chunk_data.entity);
-				if (object_index < scene->occlusion_results_objects.size())
-				{
-					if (scene->occlusion_results_objects[object_index].IsOccluded())
-					{
-						chunk_data.visible = false;
-					}
-				}
-			}
 
 			// pointer refresh:
 			MeshComponent* chunk_mesh = scene->meshes.GetComponent(chunk_data.entity);
@@ -818,8 +1534,27 @@ namespace wi::terrain
 			ObjectComponent* chunk_object = scene->objects.GetComponent(chunk_data.entity);
 			if (chunk_object != nullptr)
 			{
+				if (wi::renderer::GetOcclusionCullingEnabled() && chunk_object->occlusion.IsOccluded())
+				{
+					chunk_data.visible = false;
+				}
 				chunk_object->SetWetmapEnabled(scene->IsWetmapProcessingRequired());
 				chunk_object->emissiveColor.w = virtual_texture_any ? 1.0f : 0.0f; // without virtual textures, emissive will be disabled on the object-level (most likely missing content)
+			}
+
+			// old prop remove:
+			if (chunk_data.props_entity_old != INVALID_ENTITY)
+			{
+				scene->Entity_Remove(chunk_data.props_entity_old);
+				chunk_data.props_entity_old = INVALID_ENTITY;
+				props_regenerated = true;
+			}
+
+			// remove old grass if exists:
+			if (chunk_data.grass_entity != INVALID_ENTITY)
+			{
+				scene->Entity_Remove(chunk_data.grass_entity);
+				chunk_data.grass_entity = INVALID_ENTITY;
 			}
 
 			// chunk removal:
@@ -831,55 +1566,186 @@ namespace wi::terrain
 					{
 						chunk_data.vt->free(atlas);
 					}
+					props_regenerated |= chunk_data.prop_objects;
+					prop_impostors_dirty |= chunk_data.props_placed; // static impostors of the chunk are removed
 					scene->Entity_Remove(it->second.entity);
 					it = chunks.erase(it);
 					continue; // don't increment iterator
 				}
 				else
 				{
-					// Grass patch removal:
-					if (chunk_data.grass_entity != INVALID_ENTITY && (dist > grass_chunk_dist || !IsGrassEnabled()))
+					// grass removals:
+					const int cells = cells_per_axis(chunk_scale);
+					const float origin_x = chunk_data.position.x - chunk_half_width * chunk_scale;
+					const float origin_z = chunk_data.position.z - chunk_half_width * chunk_scale;
+					for (size_t patch_index = 0; patch_index < chunk_data.grass_patches.size();)
 					{
-						scene->Entity_Remove(chunk_data.grass_entity);
-						chunk_data.grass_entity = INVALID_ENTITY; // grass can be generated here by generation thread...
-					}
-
-					// Prop removal:
-					if (chunk_data.props_entity != INVALID_ENTITY && (dist > prop_generation || std::abs(chunk_data.prop_density_current - prop_density) > std::numeric_limits<float>::epsilon()))
-					{
-						scene->Entity_Remove(chunk_data.props_entity);
-						chunk_data.props_entity = INVALID_ENTITY; // prop can be generated here by generation thread...
-						props_regenerated = true;
+						ChunkData::GrassPatch& patch = chunk_data.grass_patches[patch_index];
+						const uint32_t region = patch.region < MATERIAL_COUNT ? patch.region : MATERIAL_BASE;
+						const bool region_active = region == MATERIAL_BASE || grassEntities[region] != INVALID_ENTITY;
+						const float view = grass_spawn_distance(grass_properties.viewDistance, grass_region_properties[region].length);
+						bool layout = false;
+						for (int cz = 0; cz < cells && !layout; ++cz)
+						{
+							int qz0 = 0;
+							int qz1 = 0;
+							cell_quads(cz, cells, qz0, qz1);
+							if ((uint32_t)qz0 != patch.z0 || (uint32_t)qz1 != patch.z1)
+							{
+								continue;
+							}
+							for (int cx = 0; cx < cells; ++cx)
+							{
+								int qx0 = 0;
+								int qx1 = 0;
+								cell_quads(cx, cells, qx0, qx1);
+								if ((uint32_t)qx0 == patch.x0 && (uint32_t)qx1 == patch.x1)
+								{
+									layout = true;
+									break;
+								}
+							}
+						}
+						const float min_x = origin_x + float(patch.x0) * chunk_scale;
+						const float max_x = origin_x + float(patch.x1) * chunk_scale;
+						const float min_z = origin_z + float(patch.z0) * chunk_scale;
+						const float max_z = origin_z + float(patch.z1) * chunk_scale;
+						const bool keep = IsGrassEnabled() && region_active && dist <= grass_chunk_dist && layout && rect_in_range(min_x, max_x, min_z, max_z, cam_x, cam_z, view);
+						if (!keep)
+						{
+							if (patch.entity != INVALID_ENTITY)
+							{
+								scene->Entity_Remove(patch.entity);
+							}
+							patch = chunk_data.grass_patches.back(); // swap with back
+							chunk_data.grass_patches.pop_back();
+							continue;
+						}
+						++patch_index;
 					}
 				}
 			}
 
 			// Grass property update:
-			if (chunk_data.visible && chunk_data.grass_entity != INVALID_ENTITY)
+			if (chunk_data.visible && IsGrassEnabled())
 			{
-				wi::HairParticleSystem* grass = scene->hairs.GetComponent(chunk_data.grass_entity);
-				if (grass != nullptr)
+				chunk_data.grass_density_current = grass_density;
+				for (size_t patch_index = 0; patch_index < chunk_data.grass_patches.size();)
 				{
-					chunk_data.grass_density_current = grass_density;
-					grass->strandCount = uint32_t(chunk_data.grass.strandCount * chunk_data.grass_density_current);
-					grass->length = grass_properties.length;
-					grass->randomness = grass_properties.randomness;
-					grass->randomSeed = grass_properties.randomSeed;
-					grass->stiffness = grass_properties.stiffness;
+					ChunkData::GrassPatch& patch = chunk_data.grass_patches[patch_index];
+					wi::HairParticleSystem* grass = scene->hairs.GetComponent(patch.entity);
+					if (grass == nullptr)
+					{
+						++patch_index;
+						continue;
+					}
+					const uint32_t region = patch.region < MATERIAL_COUNT ? patch.region : MATERIAL_BASE;
+					const wi::HairParticleSystem& props = grassEntities[region] != INVALID_ENTITY ? grass_region_properties[region] : grass_properties;
+					const uint32_t span_x = patch.x1 > patch.x0 ? patch.x1 - patch.x0 : 0;
+					const uint32_t span_z = patch.z1 > patch.z0 ? patch.z1 - patch.z0 : 0;
+					const uint32_t index_limit = span_x * span_z * 6u;
+					bool refresh = (grass->_flags & wi::HairParticleSystem::REBUILD_BUFFERS) != 0 || grass->indices.empty() || grass->indices.size() > index_limit;
+					if (chunk_data.grass_region_lengths[region].size() == vertexCount && grass->vertex_lengths != chunk_data.grass_region_lengths[region])
+					{
+						grass->vertex_lengths = chunk_data.grass_region_lengths[region];
+						refresh = true;
+					}
+					if (refresh)
+					{
+						build_grass_index_range(*grass, patch.x0, patch.z0, patch.x1, patch.z1);
+						if (grass->indices.empty())
+						{
+							scene->Entity_Remove(patch.entity);
+							patch = chunk_data.grass_patches.back();
+							chunk_data.grass_patches.pop_back();
+							continue;
+						}
+					}
+					const wi::vector<float>* lengths = &grass->vertex_lengths;
+					if (lengths->size() != vertexCount)
+					{
+						lengths = &chunk_data.grass_region_lengths[region];
+					}
+					const uint32_t owned = count_grass_vertices(*lengths, (int)patch.x0, (int)patch.z0, (int)patch.x1, (int)patch.z1);
+					patch.base_strand_count = grass_strand_count(owned, chunk_scale, 1.0f);
+					const uint32_t strand_count = grass_patch_strand_count(*this, region, owned, chunk_scale);
+					if (grass->strandCount != strand_count)
+					{
+						grass->strandCount = strand_count;
+					}
+					grass->length = props.length;
+					grass->randomness = props.randomness;
+					grass->randomSeed = props.randomSeed;
+					grass->stiffness = props.stiffness;
+					grass->width = props.width;
+					grass->uniformity = props.uniformity;
+					grass->atlas_rects = props.atlas_rects;
+					grass->segmentCount = props.segmentCount;
+					grass->billboardCount = props.billboardCount;
+					grass->drag = props.drag;
+					grass->gravityPower = props.gravityPower;
 					grass->viewDistance = grass_properties.viewDistance;
-					grass->width = grass_properties.width;
-					grass->uniformity = grass_properties.uniformity;
-					grass->atlas_rects = grass_properties.atlas_rects;
-					grass->segmentCount = grass_properties.segmentCount;
-					grass->billboardCount = grass_properties.billboardCount;
-					grass->drag = grass_properties.drag;
-					grass->gravityPower = grass_properties.gravityPower;
-				}
 
-				MaterialComponent* chunkGrassMaterial = scene->materials.GetComponent(chunk_data.grass_entity);
-				if (chunkGrassMaterial != nullptr)
+					MaterialComponent* chunkGrassMaterial = scene->materials.GetComponent(patch.entity);
+					if (chunkGrassMaterial != nullptr)
+					{
+						*chunkGrassMaterial = grassEntities[region] != INVALID_ENTITY ? grass_region_materials[region] : grass_material;
+					}
+					if (refresh)
+					{
+						grass->CreateRenderData();
+					}
+					++patch_index;
+				}
+			}
+
+			// Props are placed again when they were changed:
+			if (chunk_data.props_placed && std::abs(chunk_data.prop_density_current - prop_density) > FLT_EPSILON)
+			{
+				for (ChunkData::PropCell& cell : chunk_data.prop_cells)
 				{
-					*chunkGrassMaterial = grass_material;
+					if (cell.entity != INVALID_ENTITY)
+					{
+						scene->Entity_Remove(cell.entity);
+						props_regenerated = true;
+					}
+				}
+				chunk_data.prop_cells.clear();
+				chunk_data.props_placed = false;
+				chunk_data.prop_objects = false;
+				prop_impostors_dirty = true;
+			}
+
+			// Prop objects that are out of prop distance are demoted to static impostors:
+			if (chunk_data.prop_objects && IsRemovalEnabled())
+			{
+				chunk_data.prop_objects = false;
+				const int cells = cells_per_axis(chunk_scale);
+				const float cell_size = float(chunk_width - 1) * chunk_scale / float(cells);
+				const float chunk_min_x = chunk_data.position.x - chunk_half_width * chunk_scale;
+				const float chunk_min_z = chunk_data.position.z - chunk_half_width * chunk_scale;
+				for (int cell_index = 0; cell_index < (int)chunk_data.prop_cells.size(); ++cell_index)
+				{
+					ChunkData::PropCell& cell = chunk_data.prop_cells[cell_index];
+					if (cell.entity == INVALID_ENTITY)
+						continue;
+					const float distance = rect_distance(chunk_min_x + float(cell_index % cells) * cell_size, chunk_min_z + float(cell_index / cells) * cell_size, cell_size, cam_x, cam_z);
+					const bool demote = distance > prop_distance + chunk_half_width; // with half unscaled chunk tolerance, so objects are not replaced back and forth at the border
+					if (demote && !chunk_data.props_placed)
+					{
+						// Placement points are unknown (eg. loaded from file), remove objects, placement will be recomputed:
+						scene->Entity_Remove(cell.entity);
+						cell.entity = INVALID_ENTITY;
+						props_regenerated = true;
+						continue;
+					}
+					chunk_data.prop_objects = true;
+					if (cell.demote != demote)
+					{
+						// Objects will be removed when the static impostors that include this cell are swapped in
+						cell.demote = demote;
+						prop_impostors_dirty = true;
+					}
 				}
 			}
 
@@ -919,6 +1785,9 @@ namespace wi::terrain
 			it++;
 		}
 
+		// Checks whether prop meshes have ImpostorComponent:
+		RefreshPropImpostorParts();
+
 		if (props_regenerated)
 		{
 			wi::physics::OptimizeBroadPhase(*scene);
@@ -946,6 +1815,9 @@ namespace wi::terrain
 			assert(success);
 			device->SetName(&chunk_buffer, "wi::terrain::Terrain::chunk_buffer");
 		}
+
+		// The static impostor back buffer can be reused when the GPU surely finished using it (and the last async copy from the upload buffer), otherwise new ones are allocated:
+		prop_impostor_back_free = !prop_impostors_ready && device->GetFrameCount() >= prop_impostor_swap_frame + GraphicsDevice::GetBufferCount() + 1;
 
 		// Start the generation on a background thread and keep it running until the next frame
 		generator->cancelled.store(false);
@@ -1019,11 +1891,20 @@ namespace wi::terrain
 					else
 					{
 						// replacement will be made instead of simple merge, entity ID can be reused:
-						generator->scene.names.Create(chunk_data.entity) = std::move(chunk_name);
-						generator->scene.layers.Create(chunk_data.entity);
-						generator->scene.transforms.Create(chunk_data.entity);
-						generator->scene.objects.Create(chunk_data.entity);
+						if (!generator->scene.names.Contains(chunk_data.entity)) generator->scene.names.Create(chunk_data.entity) = std::move(chunk_name);
+						if (!generator->scene.layers.Contains(chunk_data.entity)) generator->scene.layers.Create(chunk_data.entity);
+						if (!generator->scene.transforms.Contains(chunk_data.entity)) generator->scene.transforms.Create(chunk_data.entity);
+						if (!generator->scene.objects.Contains(chunk_data.entity)) generator->scene.objects.Create(chunk_data.entity);
+						generator->scene.materials.Remove(chunk_data.entity);
+						generator->scene.meshes.Remove(chunk_data.entity);
 						generator->removable_chunks.push_back(chunk);
+						chunk_data.grass_entity = INVALID_ENTITY;
+						chunk_data.grass_patches.clear();
+						for (ChunkData::PropCell& cell : chunk_data.prop_cells)
+						{
+							cell.entity = INVALID_ENTITY; // prop objects are removed together with the previous chunk entity on the main thread
+							cell.demote = false;
+						}
 					}
 					ObjectComponent& object = *generator->scene.objects.GetComponent(chunk_data.entity);
 					object.lod_bias = lod_bias;
@@ -1100,10 +1981,6 @@ namespace wi::terrain
 					TransformComponent& transform = *generator->scene.transforms.GetComponent(chunk_data.entity);
 					MeshComponent& mesh = *generator->scene.meshes.GetComponent(chunk_data.entity);
 
-					wi::HairParticleSystem grass = grass_properties;
-					grass.vertex_lengths.resize(vertexCount);
-					std::atomic<uint32_t> grass_valid_vertex_count{ 0 };
-
 					// Shadow casting will only be enabled for sloped terrain chunks:
 					std::atomic_bool slope_cast_shadow;
 					slope_cast_shadow.store(false);
@@ -1161,6 +2038,18 @@ namespace wi::terrain
 					});
 					wi::jobsystem::Wait(ctx);
 
+					// Each assigned grass entity gets a length mask from that region index only.
+					bool region_grass_enabled[MATERIAL_COUNT] = {};
+					wi::vector<float> region_lengths[MATERIAL_COUNT];
+					for (int region = 0; region < MATERIAL_COUNT; ++region)
+					{
+						region_grass_enabled[region] = grassEntities[region] != INVALID_ENTITY;
+						if (region_grass_enabled[region])
+						{
+							region_lengths[region].resize(vertexCount);
+						}
+					}
+
 					wi::jobsystem::Dispatch(ctx, vertexCount, chunk_width * 4, [&](wi::jobsystem::JobArgs args) {
 						const uint32_t index = args.jobIndex;
 						const XMUINT2 coord = XMUINT2(index % chunk_width, index / chunk_width);
@@ -1169,8 +2058,8 @@ namespace wi::terrain
 						const float height = heights_padded[coord.x + coord.y * chunk_width_padded];
 						const XMVECTOR corners[3] = {
 							XMVectorSet(chunk_data.position.x + x, height, chunk_data.position.z + z, 0),
-							XMVectorSet(chunk_data.position.x + x + 1, heights_padded[coord.x + 1 + coord.y * chunk_width_padded], chunk_data.position.z + z, 0),
-							XMVectorSet(chunk_data.position.x + x, heights_padded[coord.x + (coord.y + 1) * chunk_width_padded], chunk_data.position.z + z + 1, 0),
+							XMVectorSet(chunk_data.position.x + x + chunk_scale, heights_padded[coord.x + 1 + coord.y * chunk_width_padded], chunk_data.position.z + z, 0),
+							XMVectorSet(chunk_data.position.x + x, heights_padded[coord.x + (coord.y + 1) * chunk_width_padded], chunk_data.position.z + z + chunk_scale, 0),
 						};
 						const XMVECTOR T = XMVectorSubtract(corners[1], corners[2]);
 						const XMVECTOR B = XMVectorSubtract(corners[0], corners[1]);
@@ -1221,15 +2110,34 @@ namespace wi::terrain
 
 						const float grass_noise_frequency = 0.1f;
 						const float grass_noise = perlin_noise.compute(vertex_pos.x * grass_noise_frequency, vertex_pos.y * grass_noise_frequency, vertex_pos.z * grass_noise_frequency) * 0.5f + 0.5f;
-						const float region_grass = std::pow(materialBlendWeights.x * (1 - materialBlendWeights.w), 8.0f) * grass_noise * (1 - saturate(spline_factor));
-						if (region_grass > 0.1f)
+						const float spline_suppress = 1.0f - saturate(spline_factor);
+						const float slope_g = grass_band_weight(region_slope, region1);
+						const float low_g = grass_band_weight(region_low_altitude, region2);
+						const float high_g = grass_band_weight(region_high_altitude, region3);
+						const float region_weights[MATERIAL_COUNT] = { saturate(1.0f - slope_g - low_g - high_g), slope_g, low_g, high_g, };
+						// Pow8 where this grass meets a region that has none. Linear where it meets other grass, so a shared boundary does not open a gap.
+						float grassy_weight = 0.0f;
+						float total_weight = 0.0f;
+						float weights[MATERIAL_COUNT];
+						for (int region = 0; region < MATERIAL_COUNT; ++region)
 						{
-							grass_valid_vertex_count.fetch_add(1);
-							grass.vertex_lengths[index] = region_grass;
+							weights[region] = saturate(region_weights[region]);
+							total_weight += weights[region];
+							if (region_grass_enabled[region])
+							{
+								grassy_weight += weights[region];
+							}
 						}
-						else
+						for (int region = 0; region < MATERIAL_COUNT; ++region)
 						{
-							grass.vertex_lengths[index] = 0;
+							if (!region_grass_enabled[region])
+								continue;
+							const float other = total_weight - weights[region];
+							const float grassy_other = grassy_weight - weights[region];
+							const float grassy_frac = other > 0.0001f ? saturate(grassy_other / other) : 0.0f;
+							const float shaped = lerp(pow8(weights[region]), weights[region], grassy_frac);
+							const float region_grass = shaped * grass_noise * spline_suppress;
+							region_lengths[region][index] = region_grass > 0.1f ? region_grass : 0.0f;
 						}
 						chunk_data.heightmap_data[index] = uint16_t(inverse_lerp(bottomLevel, topLevel, height) * 65535);
 					});
@@ -1248,36 +2156,20 @@ namespace wi::terrain
 						mesh.SetBVHEnabled(true);
 					});
 
-					// If there were any vertices in this chunk that could be
-					// valid for grass, store the grass particle system: Run on
-					// the job pool concurrently with mesh.CreateRenderData()
-					// above: it only reads the finished mesh and writes
-					// chunk_data.grass, so it doesn't conflict with the other
-					// tail tasks.
-					if (grass_valid_vertex_count.load() > 0)
+					for (int region = 0; region < MATERIAL_COUNT; ++region)
 					{
-						wi::jobsystem::Execute(
-							ctx,
-							[&](wi::jobsystem::JobArgs args)
+						if (region_grass_enabled[region] && grass_mask_used(region_lengths[region]))
 						{
-							chunk_data.grass = std::move(grass); // the grass will be added to the scene later, only when the chunk is close to the camera (center chunk's neighbors)
-							chunk_data.grass.meshID = chunk_data.entity;
-							chunk_data.grass.strandCount = uint32_t(grass_valid_vertex_count.load() * 3 * chunk_scale * chunk_scale); // chunk_scale * chunk_scale : grass density increases with squared amount with chunk scale (x*z)
-							chunk_data.grass.CreateFromMesh(mesh);
-						});
+							chunk_data.grass_region_lengths[region] = std::move(region_lengths[region]);
+						}
+						else
+						{
+							chunk_data.grass_region_lengths[region].clear();
+						}
 					}
 
 					if (IsPhysicsEnabled())
 					{
-						// Precompute the physics shape on the job pool, because
-						// computing shape for triangle mesh would be slow on
-						// main thread: Note that this is
-						// mesh.precomputed_rigidbody_physics_shape and not a
-						// component in scene.rigidbodies, so this only
-						// contains the shape, not the simulated rigid bodies.
-						// It only reads the mesh and writes its own shape, so
-						// it runs concurrently with the render data and grass
-						// tasks.
 						wi::jobsystem::Execute(
 							ctx,
 							[&](wi::jobsystem::JobArgs args)
@@ -1291,22 +2183,20 @@ namespace wi::terrain
 						});
 					}
 
-					// Create the textures for virtual texture update (runs on
-					// this worker, concurrently with the jobs above):
 					chunk_data.heightmap = {};
 					chunk_data.blendmap  = {};
 					CreateChunkRegionTexture(chunk_data);
 
-					// Wait until the async render data / grass / physics tasks
-					// finish.
 					wi::jobsystem::Wait(ctx);
+
+					// Prop placements are computed together with the chunk mesh:
+					ComputePropPlacements(chunk, chunk_data);
 				}
 			};
 
-			// Place grass patches and props on a finished chunk and clear its
-			// invalidated flag. Mutates the generator scene (creates
-			// prop/grass entities), so it runs serially after the chunk's
-			// build_chunk() job has completed.
+			// Place grass and prop objects on a finished chunk and clear its invalidated flag.
+			// Mutates the generator scene (creates grass and prop entities), so it runs
+			// serially after the chunk's build_chunk() job has completed.
 			auto place_chunk = [&](const Chunk& chunk)
 			{
 				const int dist = std::max(std::abs(center_chunk.x - chunk.x), std::abs(center_chunk.z - chunk.z));
@@ -1319,139 +2209,177 @@ namespace wi::terrain
 					if (it != chunks.end() && it->second.entity != INVALID_ENTITY)
 					{
 						ChunkData& chunk_data = it->second;
-						if ((chunk_data.grass_entity == INVALID_ENTITY || chunk_data.invalidated) && chunk_data.grass.meshID != INVALID_ENTITY)
+						// Multiple grass chunks can be placed onto 1 terrain chunk, important for large terrain chunks to not blow up VRAM usage with large grass particle system:
+						const int cells = cells_per_axis(chunk_scale);
+						const float origin_x = chunk_data.position.x - chunk_half_width * chunk_scale;
+						const float origin_z = chunk_data.position.z - chunk_half_width * chunk_scale;
+						bool budget_hit = false;
+						for (int region = 0; region < MATERIAL_COUNT && !budget_hit; ++region)
 						{
-							// add patch for this chunk
-							if (chunk_data.grass_entity == INVALID_ENTITY)
+							if (grassEntities[region] == INVALID_ENTITY)
+								continue;
+							const wi::vector<float>& lengths = chunk_data.grass_region_lengths[region];
+							if (lengths.size() != vertexCount)
+								continue;
+							const float view = grass_spawn_distance(grass_properties.viewDistance, grass_region_properties[region].length);
+							const bool height_ok = cam_height - view < chunk_data.sphere.center.y + chunk_data.sphere.radius;
+							if (!height_ok)
+								continue;
+							for (int cz = 0; cz < cells && !budget_hit; ++cz)
 							{
-								chunk_data.grass_entity = CreateEntity();
+								int z0 = 0;
+								int z1 = 0;
+								cell_quads(cz, cells, z0, z1);
+								const float min_z = origin_z + float(z0) * chunk_scale;
+								const float max_z = origin_z + float(z1) * chunk_scale;
+								for (int cx = 0; cx < cells; ++cx)
+								{
+									int x0 = 0;
+									int x1 = 0;
+									cell_quads(cx, cells, x0, x1);
+									const float min_x = origin_x + float(x0) * chunk_scale;
+									const float max_x = origin_x + float(x1) * chunk_scale;
+									if (!rect_in_range(min_x, max_x, min_z, max_z, cam_x, cam_z, view))
+										continue;
+									bool exists = false;
+									for (const ChunkData::GrassPatch& patch : chunk_data.grass_patches)
+									{
+										if (patch.region == (uint32_t)region && patch.x0 == (uint32_t)x0 && patch.z0 == (uint32_t)z0)
+										{
+											exists = true;
+											break;
+										}
+									}
+									if (exists)
+										continue;
+									const uint32_t base = count_grass_vertices(lengths, x0, z0, x1, z1);
+									if (base == 0)
+										continue;
+
+									ChunkData::GrassPatch& patch = chunk_data.grass_patches.emplace_back();
+									patch.region = (uint32_t)region;
+									patch.x0 = (uint32_t)x0;
+									patch.z0 = (uint32_t)z0;
+									patch.x1 = (uint32_t)x1;
+									patch.z1 = (uint32_t)z1;
+									patch.base_strand_count = grass_strand_count(base, chunk_scale, 1.0f);
+									patch.entity = CreateEntity();
+
+									wi::HairParticleSystem& grass = generator->scene.hairs.Create(patch.entity);
+									grass = grass_region_properties[region];
+									grass.viewDistance = grass_properties.viewDistance;
+									grass.meshID = chunk_data.entity;
+									grass.vertex_lengths = lengths;
+									grass.indices.clear();
+									grass.strandCount = 0;
+									chunk_data.grass_density_current = grass_density;
+									build_grass_index_range(grass, patch.x0, patch.z0, patch.x1, patch.z1);
+									if (grass.indices.empty())
+									{
+										generator->scene.Entity_Remove(patch.entity);
+										patch.entity = INVALID_ENTITY;
+										patch.base_strand_count = 0;
+										continue;
+									}
+									grass.strandCount = grass_patch_strand_count(*this, (uint32_t)region, base, chunk_scale);
+									grass.CreateRenderData();
+									generator->scene.materials.Create(patch.entity) = grass_region_materials[region];
+									generator->scene.transforms.Create(patch.entity);
+									generator->scene.names.Create(patch.entity) = "grass_" + std::to_string(region) + "_" + std::to_string(x0) + "_" + std::to_string(z0);
+									generator->scene.Component_Attach(patch.entity, chunk_data.entity, true);
+									generated_something = true;
+									if (timer.elapsed_milliseconds() > generation_time_budget_milliseconds)
+									{
+										budget_hit = true;
+										break;
+									}
+								}
 							}
-							wi::HairParticleSystem& grass = generator->scene.hairs.Create(chunk_data.grass_entity);
-							grass = chunk_data.grass;
-							chunk_data.grass_density_current = grass_density;
-							grass.strandCount = uint32_t(grass.strandCount * chunk_data.grass_density_current);
-							grass.CreateRenderData();
-							generator->scene.materials.Create(chunk_data.grass_entity) = grass_material;
-							generator->scene.transforms.Create(chunk_data.grass_entity);
-							generator->scene.names.Create(chunk_data.grass_entity) = "grass";
-							generator->scene.Component_Attach(chunk_data.grass_entity, chunk_data.entity, true);
-							generated_something = true;
 						}
 					}
 				}
 
-				// Prop placement:
-				if (dist <= prop_generation)
+				// Prop objects are placed in the prop cells within prop distance, the other placements remain static impostors:
+				it = chunks.find(chunk);
+				if (it != chunks.end() && it->second.entity != INVALID_ENTITY && it->second.props_placed)
 				{
-					it = chunks.find(chunk);
-					if (it != chunks.end() && it->second.entity != INVALID_ENTITY)
+					ChunkData& chunk_data = it->second;
+					const float prop_distance = float(prop_generation * (chunk_width - 1)); // prop distance is in unscaled chunks
+					const float chunk_min_x = chunk_data.position.x - chunk_half_width * chunk_scale;
+					const float chunk_min_z = chunk_data.position.z - chunk_half_width * chunk_scale;
+					if (rect_distance(chunk_min_x, chunk_min_z, float(chunk_width - 1) * chunk_scale, cam_x, cam_z) <= prop_distance)
 					{
-						ChunkData& chunk_data = it->second;
-
-						if (prop_density > 0 && chunk_data.props_entity == INVALID_ENTITY && chunk_data.mesh_vertex_positions != nullptr)
+						const int cells = cells_per_axis(chunk_scale);
+						const float cell_size = float(chunk_width - 1) * chunk_scale / float(cells);
+						for (int cell_index = 0; cell_index < (int)chunk_data.prop_cells.size(); ++cell_index)
 						{
-							chunk_data.props_entity = CreateEntity();
-							generator->scene.transforms.Create(chunk_data.props_entity);
-							generator->scene.names.Create(chunk_data.props_entity) = "props";
-							generator->scene.Component_Attach(chunk_data.props_entity, chunk_data.entity, true);
-							chunk_data.prop_density_current = prop_density;
-
-							wi::random::RNG rng(chunk.compute_hash());
-
-							for (const auto& prop : props)
+							ChunkData::PropCell& cell = chunk_data.prop_cells[cell_index];
+							if (cell.entity != INVALID_ENTITY)
+								continue;
+							if (rect_distance(chunk_min_x + float(cell_index % cells) * cell_size, chunk_min_z + float(cell_index / cells) * cell_size, cell_size, cam_x, cam_z) > prop_distance)
+								continue;
+							bool has_placements = false;
+							for (auto& placements : cell.placements)
 							{
-								if (prop.data.empty())
-									continue;
-								const int gen_count = rng.next_int(
-									int(std::floor(float(prop.min_count_per_chunk) * chunk_data.prop_density_current)),
-									int(std::ceil(float(prop.max_count_per_chunk) * chunk_data.prop_density_current))
-								);
-								for (int i = 0; i < gen_count; ++i)
-								{
-									const uint32_t tri = rng.next_uint(0, chunk_indices().lods[0].indexCount / 3); // random triangle on the chunk mesh
-									const uint32_t ind0 = chunk_indices().indices[tri * 3 + 0];
-									const uint32_t ind1 = chunk_indices().indices[tri * 3 + 1];
-									const uint32_t ind2 = chunk_indices().indices[tri * 3 + 2];
-									const XMFLOAT3& pos0 = chunk_data.mesh_vertex_positions[ind0];
-									const XMFLOAT3& pos1 = chunk_data.mesh_vertex_positions[ind1];
-									const XMFLOAT3& pos2 = chunk_data.mesh_vertex_positions[ind2];
-									XMFLOAT4 region0 = wi::Color(chunk_data.blendmap_layers[0].pixels[ind0], chunk_data.blendmap_layers[1].pixels[ind0], chunk_data.blendmap_layers[2].pixels[ind0], chunk_data.blendmap_layers[3].pixels[ind0]);
-									XMFLOAT4 region1 = wi::Color(chunk_data.blendmap_layers[0].pixels[ind1], chunk_data.blendmap_layers[1].pixels[ind1], chunk_data.blendmap_layers[2].pixels[ind1], chunk_data.blendmap_layers[3].pixels[ind1]);
-									XMFLOAT4 region2 = wi::Color(chunk_data.blendmap_layers[0].pixels[ind2], chunk_data.blendmap_layers[1].pixels[ind2], chunk_data.blendmap_layers[2].pixels[ind2], chunk_data.blendmap_layers[3].pixels[ind2]);
-									weight_norm(region0);
-									weight_norm(region1);
-									weight_norm(region2);
-									float spline_factor0 = 0;
-									float spline_factor1 = 0;
-									float spline_factor2 = 0;
-									if (!chunk_data.spline_blendmap_layers.empty())
-									{
-										for (auto& y : chunk_data.spline_blendmap_layers)
-										{
-											spline_factor0 += float(y.pixels[ind0]) / 255.0f;
-											spline_factor1 += float(y.pixels[ind1]) / 255.0f;
-											spline_factor2 += float(y.pixels[ind2]) / 255.0f;
-										}
-										const float rcp = 1.0f / float(chunk_data.spline_blendmap_layers.size());
-										spline_factor0 *= rcp;
-										spline_factor1 *= rcp;
-										spline_factor2 *= rcp;
-									}
-									// random barycentric coords on the triangle:
-									float f = rng.next_float();
-									float g = rng.next_float();
-									if (f + g > 1)
-									{
-										f = 1 - f;
-										g = 1 - g;
-									}
-									const XMFLOAT3 vertex_pos = XMFLOAT3(
-										pos0.x + f * (pos1.x - pos0.x) + g * (pos2.x - pos0.x),
-										pos0.y + f * (pos1.y - pos0.y) + g * (pos2.y - pos0.y),
-										pos0.z + f * (pos1.z - pos0.z) + g * (pos2.z - pos0.z)
-									);
-									const XMFLOAT4 region = XMFLOAT4(
-										region0.x + f * (region1.x - region0.x) + g * (region2.x - region0.x),
-										region0.y + f * (region1.y - region0.y) + g * (region2.y - region0.y),
-										region0.z + f * (region1.z - region0.z) + g * (region2.z - region0.z),
-										region0.w + f * (region1.w - region0.w) + g * (region2.w - region0.w)
-									);
-									const float spline_factor = spline_factor0 + f * (spline_factor1 - spline_factor0) + g * (spline_factor2 - spline_factor0);
+								has_placements |= !placements.empty();
+							}
+							if (!has_placements)
+								continue;
 
-									const float noise = std::pow(perlin_noise.compute((vertex_pos.x + chunk_data.position.x) * prop.noise_frequency, vertex_pos.y * prop.noise_frequency, (vertex_pos.z + chunk_data.position.z) * prop.noise_frequency) * 0.5f + 0.5f, prop.noise_power);
-									const float chance = std::pow(((float*)&region)[clamp(prop.region, 0, 3)], prop.region_power) * noise * (1 - saturate(spline_factor));
-									if (chance > prop.threshold)
-									{
-										wi::Archive archive = wi::Archive(prop.data.data(), prop.data.size());
-										EntitySerializer seri;
-										Entity entity = generator->scene.Entity_Serialize(
-											archive,
-											seri,
-											INVALID_ENTITY,
-											wi::scene::Scene::EntitySerializeFlags::RECURSIVE |
-											wi::scene::Scene::EntitySerializeFlags::KEEP_INTERNAL_ENTITY_REFERENCES
-										);
-										NameComponent* name = generator->scene.names.GetComponent(entity);
-										if (name != nullptr)
-										{
-											name->name += std::to_string(i);
-										}
-										TransformComponent* transform = generator->scene.transforms.GetComponent(entity);
-										if (transform == nullptr)
-										{
-											transform = &generator->scene.transforms.Create(entity);
-										}
-										transform->translation_local = vertex_pos;
-										transform->translation_local.y += wi::math::Lerp(prop.min_y_offset, prop.max_y_offset, rng.next_float());
-										const float scaling = wi::math::Lerp(prop.min_size, prop.max_size, rng.next_float());
-										transform->Scale(XMFLOAT3(scaling, scaling, scaling));
-										transform->RotateRollPitchYaw(XMFLOAT3(0, XM_2PI * rng.next_float(), 0));
-										transform->SetDirty();
-										transform->UpdateTransform();
-										generator->scene.Component_Attach(entity, chunk_data.props_entity, true);
-										generated_something = true;
-									}
+							cell.entity = CreateEntity();
+							generator->scene.transforms.Create(cell.entity);
+							generator->scene.names.Create(cell.entity) = "props";
+							generator->scene.Component_Attach(cell.entity, chunk_data.entity, true);
+
+							for (size_t prop_index = 0; prop_index < props.size() && prop_index < cell.placements.size(); ++prop_index)
+							{
+								const Prop& prop = props[prop_index];
+								if (prop.data.empty())
+								{
+									continue;
 								}
+								const wi::vector<ImpostorComponent::StaticImpostor>& placements = cell.placements[prop_index];
+								for (size_t placement_index = 0; placement_index < placements.size(); ++placement_index)
+								{
+									const ImpostorComponent::StaticImpostor& placement = placements[placement_index];
+									wi::Archive archive = wi::Archive(prop.data.data(), prop.data.size());
+									EntitySerializer seri;
+									Entity entity = generator->scene.Entity_Serialize(
+										archive,
+										seri,
+										INVALID_ENTITY,
+										wi::scene::Scene::EntitySerializeFlags::RECURSIVE |
+										wi::scene::Scene::EntitySerializeFlags::KEEP_INTERNAL_ENTITY_REFERENCES
+									);
+									NameComponent* name = generator->scene.names.GetComponent(entity);
+									if (name != nullptr)
+									{
+										name->name += std::to_string(chunk.x) + "_" + std::to_string(chunk.z) + "_" + std::to_string(cell_index) + "_" + std::to_string(placement_index);
+									}
+									TransformComponent* transform = generator->scene.transforms.GetComponent(entity);
+									if (transform == nullptr)
+									{
+										transform = &generator->scene.transforms.Create(entity);
+									}
+									transform->translation_local = XMFLOAT3(
+										placement.position.x - chunk_data.position.x,
+										placement.position.y,
+										placement.position.z - chunk_data.position.z
+									);
+									const float scaling = placement.GetScale();
+									transform->Scale(XMFLOAT3(scaling, scaling, scaling));
+									transform->RotateRollPitchYaw(XMFLOAT3(0, placement.GetRotationY(), 0));
+									transform->SetDirty();
+									transform->UpdateTransform();
+									generator->scene.Component_Attach(entity, cell.entity, true);
+								}
+							}
+							chunk_data.prop_objects = true;
+							prop_impostors_dirty = true; // placements of this cell are no longer static impostors
+							generated_something = true;
+							if (timer.elapsed_milliseconds() > generation_time_budget_milliseconds)
+							{
+								break;
 							}
 						}
 					}
@@ -1469,8 +2397,7 @@ namespace wi::terrain
 			//  the job pool. setup_chunk() (which mutates the scene) runs
 			//  serially up front for the whole batch, so the component managers
 			//  stay stable while the build jobs run; the batch is then placed
-			//  (grass/props) before moving on, so props stream in progressively
-			//  alongside the terrain.
+			//  (grass) before moving on.
 			//  generator->build_batch is reused across runs: clear() keeps its
 			//  capacity, so after the first run it never reallocates.
 			const uint32_t batch_capacity = std::max(
@@ -1483,11 +2410,30 @@ namespace wi::terrain
 			wi::jobsystem::context build_ctx;
 			build_ctx.priority = wi::jobsystem::Priority::Low;
 
+			// Prop placements that are missing on existing chunks (loaded from file, or props were changed) are recomputed:
+			for (auto& it : chunks)
+			{
+				const ChunkData& chunk_data = it.second;
+				if (!chunk_data.props_placed && !chunk_data.invalidated && chunk_data.entity != INVALID_ENTITY && chunk_data.mesh_vertex_positions != nullptr)
+				{
+					generator->build_batch.push_back(it.first);
+				}
+			}
+			if (!generator->build_batch.empty())
+			{
+				wi::jobsystem::Dispatch(build_ctx, uint32_t(generator->build_batch.size()), 1, [&](wi::jobsystem::JobArgs args) {
+					const Chunk& chunk = generator->build_batch[args.jobIndex];
+					ComputePropPlacements(chunk, chunks.find(chunk)->second);
+				});
+				wi::jobsystem::Wait(build_ctx);
+				generator->build_batch.clear();
+				prop_impostors_dirty = true;
+			}
+
 			// Set up and build every chunk queued in the batch, then clear it.
 			// Returns false if the per-frame time budget was exceeded (the
 			// caller should stop).
-			auto flush_build_batch = [&]() -> bool
-			{
+			auto flush_build_batch = [&]() -> bool {
 				if (generator->build_batch.empty())
 				{
 					return true;
@@ -1509,10 +2455,9 @@ namespace wi::terrain
 
 				wi::jobsystem::Wait(build_ctx);
 				generated_something = true;
+				prop_impostors_dirty |= !props.empty(); // prop placements of the built chunks are static impostors until objects are placed on them
 
-				// Place grass/props on the chunks we just built, so props
-				// appear progressively alongside terrain instead of only once
-				// it is all generated:
+				// Place grass and prop objects on the chunks we just built:
 				for (const Chunk& chunk : generator->build_batch)
 				{
 					place_chunk(chunk);
@@ -1530,13 +2475,7 @@ namespace wi::terrain
 				return true;
 			};
 
-			// Visit one chunk position. If it still needs (re)generation, add
-			// it to the build batch (flushed, and then placed, when the batch
-			// is full). Otherwise it is already built, so place its
-			// grass/props now. Returns false if the per-frame time budget was
-			// exceeded (the caller should stop).
-			auto request_chunk = [&](int offset_x, int offset_z) -> bool
-			{
+			auto request_chunk = [&](int offset_x, int offset_z) -> bool {
 				Chunk chunk = center_chunk;
 				chunk.x += offset_x;
 				chunk.z += offset_z;
@@ -1546,6 +2485,13 @@ namespace wi::terrain
 					|| it->second.entity == INVALID_ENTITY
 					|| it->second.invalidated
 				) {
+					for (const Chunk& queued : generator->build_batch)
+					{
+						if (queued == chunk)
+						{
+							return true;
+						}
+					}
 					generator->build_batch.push_back(chunk);
 
 					if (generator->build_batch.size() >= batch_capacity)
@@ -1556,8 +2502,7 @@ namespace wi::terrain
 					return true;
 				}
 
-				// Already generated: place grass/props now, within the time
-				// budget.
+				// Already generated: place grass now, within the time budget.
 				place_chunk(chunk);
 				if (generated_something && timer.elapsed_milliseconds() > generation_time_budget_milliseconds)
 				{
@@ -1568,36 +2513,13 @@ namespace wi::terrain
 
 				return true;
 			};
-
-			// Walk chunk positions (priority invalidations first, then center,
-			// then outward spiral) queueing generation. Stops early when the
-			// time budget is hit.
-			auto request_all_chunks = [&]()
-			{
-				// priority invalidation queue:
-				//	This doesn't necessarily finish every frame, that's why it's a queue, next frame will pick up earlier requests before newer ones
-				while (!generator->priority_invalidation.empty())
-				{
-					Chunk chunk = generator->priority_invalidation.front();
-					generator->priority_invalidation.pop_front();
-					auto it = chunks.find(chunk);
-					if (it != chunks.end() && it->second.invalidated) // Check here too in this special case, because multiple of the same entries can easily exist on the queue. Already refreshes chunks will not be refreshed again
-					{
-						if (!request_chunk(chunk.x, chunk.z))
-						{
-							return;
-						}
-					}
-				}
-
-				// generate center chunk first:
-				if (!request_chunk(0, 0))
-				{
+			auto request_chunk_spiral = [&](int start, int radius) {
+				if (generator->cancelled.load())
 					return;
-				}
+				if (!request_chunk(0, 0))
+					return;
 
-				// then generate neighbor chunks in outward spiral:
-				for (int growth = 0; growth < generation; ++growth)
+				for (int growth = start; growth < radius; ++growth)
 				{
 					const int side = 2 * (growth + 1);
 					int x = -growth - 1;
@@ -1608,7 +2530,6 @@ namespace wi::terrain
 						{
 							return;
 						}
-
 						x++;
 					}
 					for (int i = 0; i < side; ++i)
@@ -1617,7 +2538,6 @@ namespace wi::terrain
 						{
 							return;
 						}
-
 						z++;
 					}
 					for (int i = 0; i < side; ++i)
@@ -1626,7 +2546,6 @@ namespace wi::terrain
 						{
 							return;
 						}
-
 						x--;
 					}
 					for (int i = 0; i < side; ++i)
@@ -1635,23 +2554,42 @@ namespace wi::terrain
 						{
 							return;
 						}
-
 						z--;
 					}
 				}
+				flush_build_batch();
 			};
 
-			request_all_chunks();
-
-			// Build (and place) any chunks left in a partial batch, unless we
-			//  already stopped for the time budget — those are picked up on a
-			//  later frame:
-			if (!generator->cancelled.load())
+			// priority invalidation queue:
+			//	This doesn't necessarily finish every frame, that's why it's a queue, next frame will pick up earlier requests before newer ones
+			while (!generator->priority_invalidation.empty())
 			{
-				flush_build_batch();
+				Chunk chunk = generator->priority_invalidation.front();
+				generator->priority_invalidation.pop_front();
+				auto it = chunks.find(chunk);
+				if (it != chunks.end() && it->second.invalidated) // Check here too in this special case, because multiple of the same entries can easily exist on the queue. Already refreshes chunks will not be refreshed again
+				{
+					if (!request_chunk(chunk.x - center_chunk.x, chunk.z - center_chunk.z))
+					{
+						break; // cancelled
+					}
+				}
 			}
 
-			});
+			for (int i = 0; i < generation; ++i)
+			{
+				if (generator->cancelled.load())
+					break;
+
+				request_chunk_spiral(i, i + 1);
+			}
+
+			if (prop_impostors_dirty)
+			{
+				UpdatePropStaticImpostors();
+			}
+
+		});
 
 	}
 
@@ -1827,7 +2765,7 @@ namespace wi::terrain
 				}
 
 #ifndef NOSPARSE
-				tile_pool_desc.misc_flags = ResourceMiscFlag::SPARSE_TILE_POOL_TEXTURE_NON_RT_DS;
+				tile_pool_desc.misc_flags = ResourceMiscFlag::ALIASING_TEXTURE_NON_RT_DS;
 				bool success = device->CreateBuffer(&tile_pool_desc, nullptr, &atlas.tile_pool);
 				assert(success);
 #endif // NOSPARSE
@@ -2469,10 +3407,9 @@ namespace wi::terrain
 
 	void Terrain::InvalidateProps()
 	{
-		for (auto it = chunks.begin(); it != chunks.end(); it++)
+		for (auto it = chunks.begin(); it != chunks.end(); ++it)
 		{
-			ChunkData& chunk_data = it->second;
-			chunk_data.prop_density_current = 0;
+			it->second.prop_density_current = 0;
 		}
 	}
 
@@ -2597,13 +3534,41 @@ namespace wi::terrain
 					);
 					archive.WriteData(prop.data);
 				}
-				archive >> prop.min_count_per_chunk;
-				archive >> prop.max_count_per_chunk;
-				archive >> prop.region;
-				archive >> prop.region_power;
-				archive >> prop.noise_frequency;
-				archive >> prop.noise_power;
-				archive >> prop.threshold;
+				if (terrain_version >= 7)
+				{
+					archive >> prop.density;
+					archive >> prop.clumping;
+					archive >> prop.clump_spacing;
+					archive >> prop.seed;
+					archive >> prop.region;
+					archive >> prop.region_power;
+				}
+				else
+				{
+					int min_count = 0;
+					int max_count = 10;
+					float noise_frequency = 1;
+					float noise_power = 1;
+					float threshold = 0.5f;
+					archive >> min_count;
+					archive >> max_count;
+					archive >> prop.region;
+					archive >> prop.region_power;
+					archive >> noise_frequency;
+					archive >> noise_power;
+					archive >> threshold;
+					prop.density = float(min_count + max_count) * 0.5f;
+					prop.seed = 0;
+					prop.region_power *= 2;
+
+					const float freq = noise_frequency > 1.0e-6f ? noise_frequency : 1.0e-6f;
+					const float wavelength = 1.0f / freq;
+					const float scale = saturate((wavelength - 8.0f) / 192.0f);
+					const float peakiness = saturate((noise_power - 1.0f) / 3.0f);
+					const float pickiness = saturate(threshold);
+					prop.clumping = saturate(scale * 0.5f + peakiness * 0.35f + pickiness * 0.15f);
+					prop.clump_spacing = 64;
+				}
 				archive >> prop.min_size;
 				archive >> prop.max_size;
 				archive >> prop.min_y_offset;
@@ -2616,6 +3581,7 @@ namespace wi::terrain
 
 			archive >> count;
 			chunks.reserve(count);
+			ComponentManager<wi::HairParticleSystem>* scene_hairs = library.Get<wi::HairParticleSystem>("wi::scene::Scene::hairs");
 			for (size_t i = 0; i < count; ++i)
 			{
 				Chunk chunk;
@@ -2624,12 +3590,24 @@ namespace wi::terrain
 				ChunkData& chunk_data = chunks[chunk];
 				SerializeEntity(archive, chunk_data.entity, seri);
 				SerializeEntity(archive, chunk_data.grass_entity, seri);
-				SerializeEntity(archive, chunk_data.props_entity, seri);
+				SerializeEntity(archive, chunk_data.props_entity_old, seri);
 				archive >> chunk_data.prop_density_current;
 
-				seri.version = grass_version;
-				chunk_data.grass.Serialize(archive, seri);
-				seri.version = terrain_version;
+				if (terrain_version < 8)
+				{
+					wi::HairParticleSystem grass;
+					seri.version = grass_version;
+					grass.Serialize(archive, seri);
+					seri.version = terrain_version;
+					chunk_data.grass_region_lengths[MATERIAL_BASE] = std::move(grass.vertex_lengths);
+				}
+				else
+				{
+					for (int region = 0; region < MATERIAL_COUNT; ++region)
+					{
+						archive >> chunk_data.grass_region_lengths[region];
+					}
+				}
 
 				archive >> chunk_data.grass_density_current;
 				if (terrain_version >= 5)
@@ -2663,6 +3641,56 @@ namespace wi::terrain
 				archive >> chunk_data.sphere.center;
 				archive >> chunk_data.sphere.radius;
 				archive >> chunk_data.position;
+				if (terrain_version >= 8)
+				{
+					size_t patch_count = 0;
+					archive >> patch_count;
+					chunk_data.grass_patches.resize(patch_count);
+					for (size_t patch_index = 0; patch_index < patch_count; ++patch_index)
+					{
+						ChunkData::GrassPatch& patch = chunk_data.grass_patches[patch_index];
+						SerializeEntity(archive, patch.entity, seri);
+						archive >> patch.base_strand_count;
+						archive >> patch.x0;
+						archive >> patch.z0;
+						archive >> patch.x1;
+						archive >> patch.z1;
+						archive >> patch.region;
+					}
+					if (scene_hairs != nullptr)
+					{
+						for (ChunkData::GrassPatch& patch : chunk_data.grass_patches)
+						{
+							wi::HairParticleSystem* grass = scene_hairs->GetComponent(patch.entity);
+							if (grass == nullptr)
+							{
+								continue;
+							}
+							build_grass_index_range(*grass, patch.x0, patch.z0, patch.x1, patch.z1);
+							if (grass->indices.empty())
+							{
+								scene_hairs->Remove(patch.entity);
+								patch.entity = INVALID_ENTITY;
+								patch.base_strand_count = 0;
+							}
+							else
+							{
+								grass->_flags &= ~wi::HairParticleSystem::REBUILD_BUFFERS;
+							}
+						}
+					}
+				}
+				if (terrain_version >= 9)
+				{
+					size_t prop_cell_count = 0;
+					archive >> prop_cell_count;
+					chunk_data.prop_cells.resize(prop_cell_count);
+					for (ChunkData::PropCell& cell : chunk_data.prop_cells)
+					{
+						SerializeEntity(archive, cell.entity, seri);
+					}
+					chunk_data.prop_objects = prop_cell_count > 0;
+				}
 			}
 
 			archive >> count;
@@ -2756,13 +3784,12 @@ namespace wi::terrain
 			{
 				Prop& prop = props[i];
 				archive << prop.data;
-				archive << prop.min_count_per_chunk;
-				archive << prop.max_count_per_chunk;
+				archive << prop.density;
+				archive << prop.clumping;
+				archive << prop.clump_spacing;
+				archive << prop.seed;
 				archive << prop.region;
 				archive << prop.region_power;
-				archive << prop.noise_frequency;
-				archive << prop.noise_power;
-				archive << prop.threshold;
 				archive << prop.min_size;
 				archive << prop.max_size;
 				archive << prop.min_y_offset;
@@ -2779,12 +3806,25 @@ namespace wi::terrain
 				ChunkData& chunk_data = it.second;
 				SerializeEntity(archive, chunk_data.entity, seri);
 				SerializeEntity(archive, chunk_data.grass_entity, seri);
-				SerializeEntity(archive, chunk_data.props_entity, seri);
+				SerializeEntity(archive, chunk_data.props_entity_old, seri);
 				archive << chunk_data.prop_density_current;
 
-				seri.version = grass_version;
-				chunk_data.grass.Serialize(archive, seri);
-				seri.version = terrain_version;
+				if (terrain_version < 8)
+				{
+					wi::HairParticleSystem grass;
+					grass.vertex_lengths = chunk_data.grass_region_lengths[MATERIAL_BASE];
+					grass.meshID = chunk_data.entity;
+					seri.version = grass_version;
+					grass.Serialize(archive, seri);
+					seri.version = terrain_version;
+				}
+				else
+				{
+					for (int region = 0; region < MATERIAL_COUNT; ++region)
+					{
+						archive << chunk_data.grass_region_lengths[region];
+					}
+				}
 
 				archive << chunk_data.grass_density_current;
 				archive << chunk_data.blendmap_layers.size();
@@ -2796,6 +3836,28 @@ namespace wi::terrain
 				archive << chunk_data.sphere.center;
 				archive << chunk_data.sphere.radius;
 				archive << chunk_data.position;
+				if (terrain_version >= 8)
+				{
+					archive << chunk_data.grass_patches.size();
+					for (ChunkData::GrassPatch& patch : chunk_data.grass_patches)
+					{
+						SerializeEntity(archive, patch.entity, seri);
+						archive << patch.base_strand_count;
+						archive << patch.x0;
+						archive << patch.z0;
+						archive << patch.x1;
+						archive << patch.z1;
+						archive << patch.region;
+					}
+				}
+				if (terrain_version >= 9)
+				{
+					archive << chunk_data.prop_cells.size();
+					for (ChunkData::PropCell& cell : chunk_data.prop_cells)
+					{
+						SerializeEntity(archive, cell.entity, seri);
+					}
+				}
 			}
 
 			archive << modifiers.size();
@@ -2846,7 +3908,14 @@ namespace wi::terrain
 				{
 					SerializeEntity(archive, materialEntities[i], seri);
 				}
-				SerializeEntity(archive, grassEntity, seri);
+				SerializeEntity(archive, grassEntities[MATERIAL_BASE], seri);
+				if (terrain_version >= 8)
+				{
+					for (int region = MATERIAL_SLOPE; region < MATERIAL_COUNT; ++region)
+					{
+						SerializeEntity(archive, grassEntities[region], seri);
+					}
+				}
 			}
 			else
 			{
@@ -2856,7 +3925,14 @@ namespace wi::terrain
 				{
 					SerializeEntity(archive, materialEntities[i], seri);
 				}
-				SerializeEntity(archive, grassEntity, seri);
+				SerializeEntity(archive, grassEntities[MATERIAL_BASE], seri);
+				if (terrain_version >= 8)
+				{
+					for (int region = MATERIAL_SLOPE; region < MATERIAL_COUNT; ++region)
+					{
+						SerializeEntity(archive, grassEntities[region], seri);
+					}
+				}
 			}
 		}
 		else if (terrain_version >= 4)
@@ -2866,7 +3942,7 @@ namespace wi::terrain
 			{
 				SerializeEntity(archive, materialEntities[i], seri);
 			}
-			SerializeEntity(archive, grassEntity, seri);
+			SerializeEntity(archive, grassEntities[MATERIAL_BASE], seri);
 		}
 		else
 		{
@@ -2884,21 +3960,21 @@ namespace wi::terrain
 			materialEntities[MATERIAL_SLOPE] = CreateEntity();
 			materialEntities[MATERIAL_LOW_ALTITUDE] = CreateEntity();
 			materialEntities[MATERIAL_HIGH_ALTITUDE] = CreateEntity();
-			grassEntity = CreateEntity();
+			grassEntities[MATERIAL_BASE] = CreateEntity();
 
 			ComponentManager<MaterialComponent>* scene_materials = library.Get<MaterialComponent>("wi::scene::Scene::materials");
 			scene_materials->Create(materialEntities[MATERIAL_BASE]) = materials[MATERIAL_BASE];
 			scene_materials->Create(materialEntities[MATERIAL_SLOPE]) = materials[MATERIAL_SLOPE];
 			scene_materials->Create(materialEntities[MATERIAL_LOW_ALTITUDE]) = materials[MATERIAL_LOW_ALTITUDE];
 			scene_materials->Create(materialEntities[MATERIAL_HIGH_ALTITUDE]) = materials[MATERIAL_HIGH_ALTITUDE];
-			scene_materials->Create(grassEntity) = grass_material;
+			scene_materials->Create(grassEntities[MATERIAL_BASE]) = grass_material;
 
 			ComponentManager<NameComponent>* scene_names = library.Get<NameComponent>("wi::scene::Scene::names");
 			scene_names->Create(materialEntities[MATERIAL_BASE]).name = "material_base";
 			scene_names->Create(materialEntities[MATERIAL_SLOPE]).name = "material_slope";
 			scene_names->Create(materialEntities[MATERIAL_LOW_ALTITUDE]).name = "material_low_altitude";
 			scene_names->Create(materialEntities[MATERIAL_HIGH_ALTITUDE]).name = "material_high_altitude";
-			scene_names->Create(grassEntity).name = "grass";
+			scene_names->Create(grassEntities[MATERIAL_BASE]).name = "grass";
 		}
 
 		seri.version = weather_version;
@@ -2911,10 +3987,31 @@ namespace wi::terrain
 			seri.version = terrain_version;
 
 			ComponentManager<wi::HairParticleSystem>* scene_hairs = library.Get<wi::HairParticleSystem>("wi::scene::Scene::hairs");
-			scene_hairs->Create(grassEntity) = grass_properties;
+			scene_hairs->Create(grassEntities[MATERIAL_BASE]) = grass_properties;
 		}
 
 		perlin_noise.Serialize(archive);
+
+		if (archive.IsReadMode() && terrain_version >= 7 && terrain_version < 9)
+		{
+			// Back compat stuff
+			Chunk prop_center_chunk;
+			archive >> prop_center_chunk.x;
+			archive >> prop_center_chunk.z;
+			size_t prop_chunk_count = 0;
+			archive >> prop_chunk_count;
+			for (size_t i = 0; i < prop_chunk_count; ++i)
+			{
+				Chunk prop_chunk;
+				archive >> prop_chunk.x;
+				archive >> prop_chunk.z;
+				Entity entity = INVALID_ENTITY;
+				SerializeEntity(archive, entity, seri);
+				prop_entities_old.push_back(entity);
+				float prop_density_current = 0;
+				archive >> prop_density_current;
+			}
+		}
 	}
 
 }

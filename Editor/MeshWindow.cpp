@@ -196,6 +196,18 @@ void MeshWindow::Create(EditorComponent* _editor)
 	}));
 	AddWidget(&quantizeCheckBox);
 
+	clusterLODCheckBox.Create("Cluster LOD: ");
+	clusterLODCheckBox.SetTooltip("Generate a hierarchy of simplified clusters for continuous level of detail.\nThe detail is selected per cluster from the screen space error (Graphics window: Cluster LOD error).\nRequires mesh shaders. Not used for skinned and morphed meshes. Increases memory usage and loading time.");
+	clusterLODCheckBox.OnClick(forEachSelected([] (auto mesh, auto args) {
+		mesh->SetClusterLODEnabled(args.bValue);
+		mesh->CreateRenderData();
+		if (!mesh->BLASes.empty())
+		{
+			mesh->CreateRaytracingRenderData();
+		}
+	}));
+	AddWidget(&clusterLODCheckBox);
+
 	impostorCreateButton.Create("Create Impostor");
 	impostorCreateButton.SetTooltip("Create an impostor image of the mesh. The mesh will be replaced by this image when far away, to render faster.");
 	impostorCreateButton.OnClick([this](wi::gui::EventArgs args) {
@@ -402,7 +414,8 @@ void MeshWindow::Create(EditorComponent* _editor)
 		bool valid_boneweights2 = false;
 		bool valid_colors = false;
 		bool valid_windweights = false;
-		wi::unordered_set<Entity> entities_to_remove;
+		wi::unordered_set<Entity> objects_to_remove;
+		wi::unordered_set<Entity> meshes_to_remove;
 		Entity prev_subset_material = INVALID_ENTITY;
 
 		// Search for first object with a mesh from selection, that will be the base:
@@ -428,8 +441,11 @@ void MeshWindow::Create(EditorComponent* _editor)
 		merged_object.meshID = baseObject->meshID;
 
 		// Merge all other meshes into the base object:
+		wi::unordered_set<Entity> visited_entities;
 		for (auto& picked : editor->translator.selected)
 		{
+			if (!visited_entities.insert(picked.entity).second)
+				continue;
 			ObjectComponent* object = scene.objects.GetComponent(picked.entity);
 			if (object == nullptr)
 				continue;
@@ -453,7 +469,7 @@ void MeshWindow::Create(EditorComponent* _editor)
 			for (uint32_t subsetIndex = first_subset; subsetIndex < last_subset; ++subsetIndex)
 			{
 				const MeshComponent::MeshSubset& subset = mesh->subsets[subsetIndex];
-				if (subset.materialID != prev_subset_material)
+				if (merged_mesh.subsets.empty() || subset.materialID != prev_subset_material)
 				{
 					// new subset
 					prev_subset_material = subset.materialID;
@@ -591,25 +607,12 @@ void MeshWindow::Create(EditorComponent* _editor)
 
 			if (object != baseObject) // don't remove base object
 			{
-				entities_to_remove.insert(picked.entity);
+				objects_to_remove.insert(picked.entity);
 			}
 
 			if (mesh != baseMesh)
 			{
-				// Only remove mesh if it is no longer used by any other objects:
-				bool mesh_still_used = false;
-				for (size_t i = 0; i < scene.objects.GetCount(); ++i)
-				{
-					if (entities_to_remove.count(scene.objects.GetEntity(i)) == 0 && scene.objects[i].meshID == object->meshID)
-					{
-						mesh_still_used = true;
-						break;
-					}
-				}
-				if (!mesh_still_used)
-				{
-					entities_to_remove.insert(object->meshID);
-				}
+				meshes_to_remove.insert(object->meshID);
 			}
 		}
 
@@ -648,10 +651,68 @@ void MeshWindow::Create(EditorComponent* _editor)
 			}
 		}
 
-		for (auto& x : entities_to_remove)
+		wi::unordered_set<Entity> entities_to_cleanup;
+		for (Entity x : objects_to_remove)
 		{
-			scene.Entity_Remove(x);
+			scene.objects.Remove(x);
+			entities_to_cleanup.insert(x);
 		}
+		for (Entity x : meshes_to_remove)
+		{
+			// Only remove mesh if it is no longer used by any other objects:
+			bool mesh_still_used = false;
+			for (size_t i = 0; i < scene.objects.GetCount(); ++i)
+			{
+				if (scene.objects[i].meshID == x)
+				{
+					mesh_still_used = true;
+					break;
+				}
+			}
+			if (!mesh_still_used)
+			{
+				scene.meshes.Remove(x);
+				entities_to_cleanup.insert(x);
+			}
+		}
+		for (Entity x : entities_to_cleanup)
+		{
+			bool has_other_components = false;
+			for (auto& entry : scene.componentLibrary.entries)
+			{
+				const auto* manager = entry.second.component_manager.get();
+				if (manager == &scene.names ||
+					manager == &scene.layers ||
+					manager == &scene.transforms ||
+					manager == &scene.hierarchy ||
+					manager == &scene.materials)
+				{
+					continue;
+				}
+				if (manager->Contains(x))
+				{
+					has_other_components = true;
+					break;
+				}
+			}
+			if (!has_other_components)
+			{
+				if (scene.materials.Contains(x))
+				{
+					// Keep the entity as a material entity so subsets referencing it remain valid:
+					scene.Component_Detach(x);
+					scene.transforms.Remove(x);
+					scene.layers.Remove(x);
+				}
+				else
+				{
+					scene.Entity_Remove(x);
+				}
+			}
+		}
+
+		editor->ClearSelected();
+		editor->AddSelected(baseEntity);
 
 	});
 	AddWidget(&mergeButton);
@@ -1126,6 +1187,7 @@ void MeshWindow::SetEntity(Entity entity, int subset)
 		doubleSidedShadowCheckBox.SetCheck(mesh->IsDoubleSidedShadow());
 		bvhCheckBox.SetCheck(mesh->bvh.IsValid());
 		quantizeCheckBox.SetCheck(mesh->IsQuantizedPositionsDisabled());
+		clusterLODCheckBox.SetCheck(mesh->IsClusterLODEnabled());
 
 		const ImpostorComponent* impostor = scene.impostors.GetComponent(entity);
 		if (impostor != nullptr)
@@ -1195,6 +1257,7 @@ void MeshWindow::ResizeLayout()
 	layout.add_right(doubleSidedShadowCheckBox);
 	layout.add_right(bvhCheckBox);
 	layout.add_right(quantizeCheckBox);
+	layout.add_right(clusterLODCheckBox);
 	layout.add_fullwidth(impostorCreateButton);
 	layout.add(impostorDistanceSlider);
 	layout.add(tessellationFactorSlider);

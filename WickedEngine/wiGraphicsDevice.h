@@ -177,6 +177,10 @@ namespace wi::graphics
 		// Returns the minimum required alignment for buffer offsets when creating subresources
 		virtual uint32_t GetMinOffsetAlignment(const GPUBufferDesc* desc) const = 0;
 
+		// Returns the real GPU dependent memory allocation size of a texture.
+		//	It includes GPU-specific memory allocations, not only the pixel data size. For pixel data size only, use the ComputeTextureMemorySizeInBytes helper function
+		virtual SizeAlignment GetDeviceTextureMemoryRequirements(const TextureDesc* desc) const = 0;
+
 		struct MemoryUsage
 		{
 			uint64_t budget = 0ull;		// total video memory available for use by the current application (in bytes)
@@ -190,6 +194,14 @@ namespace wi::graphics
 
 		// Performs a batched mapping of sparse resource pages to a tile pool
 		virtual void SparseUpdate(QUEUE_TYPE queue, const SparseUpdateCommand* commands, uint32_t command_count) {};
+
+		// Copies buffer data, submitted immediately to a GPU COPY QUEUE independently from the SubmitCommandLists, so this can straddle frame boundaries. All other queues will be synced to the completion of this.
+		//	Name can be provided for debugging purposes optionally
+		virtual void CopyBufferAsync(const GPUBufferCopyCommand* commands, uint32_t command_count, const char* name = nullptr) const {}
+
+		// Copies texture data, submitted immediately to a GPU COPY QUEUE independently from the SubmitCommandLists, so this can straddle frame boundaries. All other queues will be synced to the completion of this.
+		//	Name can be provided for debugging purposes optionally
+		virtual void CopyTextureAsync(const TextureCopyCommand* commands, uint32_t command_count, const char* name = nullptr) const {}
 
 		// Returns an identifier string for the graphics device subclass
 		virtual const char* GetTag() const { return ""; }
@@ -277,6 +289,14 @@ namespace wi::graphics
 		bool CreateBufferCleared(const GPUBufferDesc* desc, uint8_t value, GPUBuffer* buffer, const GPUResource* alias = nullptr, uint64_t alias_offset = 0ull) const
 		{
 			return CreateBuffer2(desc, [&](void* dest) { std::memset(dest, value, desc->size); }, buffer, alias, alias_offset);
+		}
+
+		// This can be used to create a buffer filled with a single value, the data initialization will be done on the CPU (and additional GPU copy for non-UMA)
+		//	This version can clear with larger than byte types but you must ensure that buffer size is multiple of the clear value size
+		template <typename T>
+		bool CreateBufferClearedWithType(const GPUBufferDesc* desc, T value, GPUBuffer* buffer, const GPUResource* alias = nullptr, uint64_t alias_offset = 0ull) const
+		{
+			return CreateBuffer2(desc, [&](void* dest) { std::fill((T*)dest, (T*)dest + (desc->size / sizeof(T)), value); }, buffer, alias, alias_offset);
 		}
 
 		// This can be used to create a buffer filled with zeroes, the data initialization will be done on the CPU (and additional GPU copy for non-UMA)
@@ -429,32 +449,64 @@ namespace wi::graphics
 			}
 		}
 
-		WI_DISABLE_DEPRECATED_BEGIN
-		// Deprecated, kept for back-compat:
-		[[deprecated]]
-		bool CreateRenderPass(const RenderPassDesc* desc, RenderPass* renderpass) const
+		// Resource aliasing helper utility
+		struct AliasingAllocator
 		{
-			renderpass->valid = true;
-			renderpass->desc = *desc;
-			return true;
-		}
-		// Deprecated, kept for back-compat:
-		[[deprecated]]
-		void RenderPassBegin(const RenderPass* renderpass, CommandList cmd)
+			GraphicsDevice* device = nullptr;
+			uint64_t size = 0;
+			uint64_t alignment = 0;
+			bool rt_ds = false;
+
+			// Add a single texture into the heap, return its offset
+			uint64_t Add(const TextureDesc* desc)
+			{
+				rt_ds |= has_flag(desc->bind_flags, BindFlag::RENDER_TARGET) || has_flag(desc->bind_flags, BindFlag::DEPTH_STENCIL);
+				SizeAlignment sizealign = device->GetDeviceTextureMemoryRequirements(desc);
+				size = align(size, sizealign.alignment);
+				alignment = std::max(alignment, sizealign.alignment);
+				uint64_t offset = size;
+				size += sizealign.size;
+				return offset;
+			}
+
+			// Add multiple textures into the heap on the same offset, aliasing each others' memory, returns the single offset for all of them
+			uint64_t Add(std::initializer_list<const TextureDesc*> descs)
+			{
+				uint64_t batch_size = 0;
+				uint64_t batch_alignment = 0;
+				for (const TextureDesc* desc : descs)
+				{
+					rt_ds |= has_flag(desc->bind_flags, BindFlag::RENDER_TARGET) || has_flag(desc->bind_flags, BindFlag::DEPTH_STENCIL);
+					SizeAlignment sizealign = device->GetDeviceTextureMemoryRequirements(desc);
+					batch_size = std::max(batch_size, sizealign.size);
+					batch_alignment = std::max(batch_alignment, sizealign.alignment);
+				}
+				size = align(size, batch_alignment);
+				alignment = std::max(alignment, batch_alignment);
+				uint64_t offset = size;
+				size += batch_size;
+				return offset;
+			}
+
+			// Return the buffer that can hold all the resources that were allocated up to this point
+			GPUBuffer Commit()
+			{
+				GPUBuffer heap;
+				GPUBufferDesc bd;
+				bd.usage = Usage::DEFAULT;
+				bd.size = size;
+				bd.alignment = (uint32_t)alignment;
+				bd.misc_flags = rt_ds ? ResourceMiscFlag::ALIASING_TEXTURE_RT_DS : ResourceMiscFlag::ALIASING_TEXTURE_NON_RT_DS;
+				device->CreateBuffer(&bd, nullptr, &heap);
+				return heap;
+			}
+		};
+		AliasingAllocator CreateAliasingAllocator()
 		{
-			RenderPassFlags flags = {};
-			if (has_flag(renderpass->desc.flags, RenderPassDesc::Flags::ALLOW_UAV_WRITES))
-			{
-				flags |= RenderPassFlags::ALLOW_UAV_WRITES;
-			}
-			RenderPassImage rp[32] = {};
-			for (size_t i = 0; i < renderpass->desc.attachments.size(); ++i)
-			{
-				rp[i] = renderpass->desc.attachments[i];
-			}
-			RenderPassBegin(rp, (uint32_t)renderpass->desc.attachments.size(), cmd, flags);
+			AliasingAllocator ret;
+			ret.device = this;
+			return ret;
 		}
-		WI_DISABLE_DEPRECATED_END
 	};
 
 

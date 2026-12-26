@@ -258,8 +258,8 @@ void HeightmapModifierWindow::From(wi::terrain::HeightmapModifier* ptr)
 	amountSlider.SetValue(ptr->amount);
 }
 
-PropWindow::PropWindow(wi::terrain::Terrain* terrain, wi::terrain::Prop* prop, wi::scene::Scene* scene)
-	:prop(prop)
+PropWindow::PropWindow(wi::terrain::Terrain* terrain, wi::terrain::Prop* prop_ptr, wi::scene::Scene* scene)
+	:prop(prop_ptr)
 	,scene(scene)
 {
 	if (terrain == nullptr)
@@ -337,27 +337,45 @@ PropWindow::PropWindow(wi::terrain::Terrain* terrain, wi::terrain::Prop* prop, w
 		generation_callback();
 	});
 
-	minCountPerChunkInput.Create("");
-	minCountPerChunkInput.SetDescription("Min count per chunk: ");
-	minCountPerChunkInput.SetSize(elementSize);
-	minCountPerChunkInput.SetValue(prop->min_count_per_chunk);
-	minCountPerChunkInput.SetTooltip("A chunk will try to generate min this many props of this type");
-	minCountPerChunkInput.OnInputAccepted([=](wi::gui::EventArgs args) {
-		prop->min_count_per_chunk = std::min(prop->max_count_per_chunk, args.iValue);
+	densitySlider.Create(0.0f, 64.0f, 10.0f, 1000, "Density: ");
+	densitySlider.SetSize(elementSize);
+	densitySlider.SetValue(prop->density);
+	densitySlider.SetTooltip("How many props to place on each unscaled chunk");
+	densitySlider.OnSlide([=](wi::gui::EventArgs args) {
+		prop->density = std::max(0.0f, args.fValue);
 		generation_callback();
 	});
-	AddWidget(&minCountPerChunkInput);
+	AddWidget(&densitySlider);
 
-	maxCountPerChunkInput.Create("");
-	maxCountPerChunkInput.SetDescription("Max count per chunk: ");
-	maxCountPerChunkInput.SetSize(elementSize);
-	maxCountPerChunkInput.SetValue(prop->max_count_per_chunk);
-	maxCountPerChunkInput.SetTooltip("A chunk will try to generate max this many props of this type");
-	maxCountPerChunkInput.OnInputAccepted([=](wi::gui::EventArgs args) {
-		prop->max_count_per_chunk = std::max(prop->min_count_per_chunk, args.iValue);
+	clumpingSlider.Create(0.0f, 1.0f, 0.0f, 1000, "Clumping: ");
+	clumpingSlider.SetSize(elementSize);
+	clumpingSlider.SetValue(prop->clumping);
+	clumpingSlider.SetTooltip("Clumping of prop distribution");
+	clumpingSlider.OnSlide([=](wi::gui::EventArgs args) {
+		prop->clumping = saturate(args.fValue);
 		generation_callback();
 	});
-	AddWidget(&maxCountPerChunkInput);
+	AddWidget(&clumpingSlider);
+
+	spacingSlider.Create(8.0f, 256.0f, 64.0f, 248.0f, "Clump spacing: ");
+	spacingSlider.SetSize(elementSize);
+	spacingSlider.SetValue(prop->clump_spacing);
+	spacingSlider.SetTooltip("Spacing of clumpiness");
+	spacingSlider.OnSlide([=](wi::gui::EventArgs args) {
+		prop->clump_spacing = std::max(1.0f, args.fValue);
+		generation_callback();
+	});
+	AddWidget(&spacingSlider);
+
+	seedSlider.Create(0, 99999, 0, 99999, "Seed: ");
+	seedSlider.SetSize(elementSize);
+	seedSlider.SetValue((float)prop->seed);
+	seedSlider.SetTooltip("Distribution seed");
+	seedSlider.OnSlide([=](wi::gui::EventArgs args) {
+		prop->seed = (uint32_t)std::max(0.0f, args.fValue);
+		generation_callback();
+	});
+	AddWidget(&seedSlider);
 
 	regionCombo.Create("Region: ");
 	regionCombo.SetTooltip("Select a terrain region");
@@ -373,45 +391,15 @@ PropWindow::PropWindow(wi::terrain::Terrain* terrain, wi::terrain::Prop* prop, w
 	});
 	AddWidget(&regionCombo);
 
-	regionPowerSlider.Create(0.0f, 1.0f, 1.0f, 1000, "Region power: ");
+	regionPowerSlider.Create(0.0f, 8.0f, 1.0f, 1000, "Region power: ");
 	regionPowerSlider.SetSize(elementSize);
 	regionPowerSlider.SetValue(prop->region_power);
-	regionPowerSlider.SetTooltip("Region weight affection power factor");
+	regionPowerSlider.SetTooltip("0 = full region occupancy, higher: where region is blended out, the prop density will be reduced.");
 	regionPowerSlider.OnSlide([=](wi::gui::EventArgs args) {
 		prop->region_power = args.fValue;
 		generation_callback();
 		});
 	AddWidget(&regionPowerSlider);
-
-	noiseFrequencySlider.Create(0.0f, 1.0f, 1.0f, 1000, "Noise frequency: ");
-	noiseFrequencySlider.SetSize(elementSize);
-	noiseFrequencySlider.SetValue(prop->noise_frequency);
-	noiseFrequencySlider.SetTooltip("Perlin noise's frequency for placement factor");
-	noiseFrequencySlider.OnSlide([=](wi::gui::EventArgs args) {
-		prop->noise_frequency = args.fValue;
-		generation_callback();
-		});
-	AddWidget(&noiseFrequencySlider);
-
-	noisePowerSlider.Create(0.0f, 1.0f, 1.0f, 1000, "Noise pwer: ");
-	noisePowerSlider.SetSize(elementSize);
-	noisePowerSlider.SetValue(prop->noise_power);
-	noisePowerSlider.SetTooltip("Perlin noise's power");
-	noisePowerSlider.OnSlide([=](wi::gui::EventArgs args) {
-		prop->noise_power = args.fValue;
-		generation_callback();
-		});
-	AddWidget(&noisePowerSlider);
-
-	thresholdSlider.Create(0.0f, 1.0f, 0.5f, 1000, "Threshold: ");
-	thresholdSlider.SetSize(elementSize);
-	thresholdSlider.SetValue(prop->threshold);
-	thresholdSlider.SetTooltip("The chance of placement (higher is less chance)");
-	thresholdSlider.OnSlide([=](wi::gui::EventArgs args) {
-		prop->threshold = args.fValue;
-		generation_callback();
-	});
-	AddWidget(&thresholdSlider);
 
 	minSizeSlider.Create(0.0f, 10.0f, 1.0f, 1000, "Min size: ");
 	minSizeSlider.SetSize(elementSize);
@@ -466,13 +454,12 @@ void PropWindow::ResizeLayout()
 	layout.margin_left = 150;
 
 	layout.add(meshCombo);
-	layout.add(minCountPerChunkInput);
-	layout.add(maxCountPerChunkInput);
+	layout.add(densitySlider);
+	layout.add(clumpingSlider);
+	layout.add(spacingSlider);
+	layout.add(seedSlider);
 	layout.add(regionCombo);
 	layout.add(regionPowerSlider);
-	layout.add(noiseFrequencySlider);
-	layout.add(noisePowerSlider);
-	layout.add(thresholdSlider);
 	layout.add(minSizeSlider);
 	layout.add(maxSizeSlider);
 	layout.add(minYOffsetInput);
@@ -778,10 +765,13 @@ void TerrainWindow::Create(EditorComponent* _editor)
 	grassLengthSlider.SetPos(XMFLOAT2(x, y += step));
 	grassLengthSlider.OnSlide([this](wi::gui::EventArgs args) {
 		terrain->grass_properties.length = args.fValue;
-		wi::HairParticleSystem* hair = terrain->scene->hairs.GetComponent(terrain->grassEntity);
-		if (hair != nullptr)
+		for (int region = 0; region < wi::terrain::MATERIAL_COUNT; ++region)
 		{
-			hair->length = args.fValue;
+			wi::HairParticleSystem* hair = terrain->scene->hairs.GetComponent(terrain->grassEntities[region]);
+			if (hair != nullptr)
+			{
+				hair->length = args.fValue;
+			}
 		}
 		});
 	AddWidget(&grassLengthSlider);
@@ -792,10 +782,13 @@ void TerrainWindow::Create(EditorComponent* _editor)
 	grassDistanceSlider.SetPos(XMFLOAT2(x, y += step));
 	grassDistanceSlider.OnSlide([this](wi::gui::EventArgs args) {
 		terrain->grass_properties.viewDistance = args.fValue;
-		wi::HairParticleSystem* hair = terrain->scene->hairs.GetComponent(terrain->grassEntity);
-		if (hair != nullptr)
+		for (int region = 0; region < wi::terrain::MATERIAL_COUNT; ++region)
 		{
-			hair->viewDistance = args.fValue;
+			wi::HairParticleSystem* hair = terrain->scene->hairs.GetComponent(terrain->grassEntities[region]);
+			if (hair != nullptr)
+			{
+				hair->viewDistance = args.fValue;
+			}
 		}
 		});
 	AddWidget(&grassDistanceSlider);
@@ -1105,27 +1098,44 @@ void TerrainWindow::Create(EditorComponent* _editor)
 		AddWidget(&materialCombos[i]);
 	}
 
-	materialCombo_GrassParticle.Create("Grass material: ");
-	materialCombo_GrassParticle.SetTooltip("Select material entity");
-	materialCombo_GrassParticle.SetSize(XMFLOAT2(wid, hei));
-	materialCombo_GrassParticle.SetPos(XMFLOAT2(x, y += step));
-	materialCombo_GrassParticle.OnSelect([this](wi::gui::EventArgs args) {
-		const Scene& scene = editor->GetCurrentScene();
-		wi::ecs::Entity entity = static_cast<wi::ecs::Entity>(args.userdata);
-		if (entity != INVALID_ENTITY && scene.materials.Contains(entity))
-		{
-			if (terrain->grassEntity != entity)
+	const char* grass_labels[wi::terrain::MATERIAL_COUNT] = {
+		"Base grass: ",
+		"Slope grass: ",
+		"Low altitude grass: ",
+		"High altitude grass: ",
+	};
+	for (size_t i = 0; i < arraysize(grassCombos); ++i)
+	{
+		grassCombos[i].Create(grass_labels[i]);
+		grassCombos[i].SetTooltip("Grass entity for this region.");
+		grassCombos[i].SetSize(XMFLOAT2(wid, hei));
+		grassCombos[i].SetPos(XMFLOAT2(x, y += step));
+		grassCombos[i].OnSelect([this, i](wi::gui::EventArgs args) {
+			const Scene& scene = editor->GetCurrentScene();
+			wi::ecs::Entity entity = static_cast<wi::ecs::Entity>(args.userdata);
+			wi::ecs::Entity& slot = terrain->grassEntities[i];
+			if (entity != INVALID_ENTITY && scene.hairs.Contains(entity))
 			{
-				terrain->grassEntity = entity;
-				terrain->Generation_Restart();
+				const bool changed = slot != entity;
+				slot = entity;
+				// Non-base regions rebuild even when the same entity is chosen again, so a
+				// shared grass entity rebakes that region's mask.
+				if (changed || i != wi::terrain::MATERIAL_BASE)
+				{
+					terrain->Generation_Restart();
+				}
 			}
-		}
-		else
-		{
-			terrain->grassEntity = INVALID_ENTITY;
-		}
-	});
-	AddWidget(&materialCombo_GrassParticle);
+			else
+			{
+				slot = INVALID_ENTITY;
+				if (i != wi::terrain::MATERIAL_BASE)
+				{
+					terrain->Generation_Restart();
+				}
+			}
+		});
+		AddWidget(&grassCombos[i]);
+	}
 
 	propsWindow.reset(new PropsWindow(editor));
 	AddWidget(propsWindow.get());
@@ -1368,6 +1378,10 @@ void TerrainWindow::RefreshMaterialComboBoxes()
 	auto fillMaterialCombo = [&](wi::gui::ComboBox& comboBox, Entity selected) {
 		comboBox.ClearItems();
 		comboBox.AddItem("NO MATERIAL", INVALID_ENTITY);
+		if (selected == INVALID_ENTITY)
+		{
+			comboBox.SetSelectedWithoutCallback(0);
+		}
 		for (size_t i = 0; i < scene.materials.GetCount(); ++i)
 		{
 			if (scene.materials[i].IsInternal())
@@ -1397,7 +1411,65 @@ void TerrainWindow::RefreshMaterialComboBoxes()
 	{
 		fillMaterialCombo(materialCombos[i], terrain->materialEntities[i]);
 	}
-	fillMaterialCombo(materialCombo_GrassParticle, terrain->grassEntity);
+
+	wi::vector<Entity> chunk_entities;
+	for (size_t terrain_index = 0; terrain_index < scene.terrains.GetCount(); ++terrain_index)
+	{
+		for (const auto& it : scene.terrains[terrain_index].chunks)
+		{
+			if (it.second.entity != INVALID_ENTITY)
+			{
+				chunk_entities.push_back(it.second.entity);
+			}
+		}
+	}
+	auto fillGrassCombo = [&](wi::gui::ComboBox& comboBox, Entity selected) {
+		comboBox.ClearItems();
+		comboBox.AddItem("NONE", INVALID_ENTITY);
+		if (selected == INVALID_ENTITY)
+		{
+			comboBox.SetSelectedWithoutCallback(0);
+		}
+		int item = 1;
+		for (size_t i = 0; i < scene.hairs.GetCount(); ++i)
+		{
+			const Entity entity = scene.hairs.GetEntity(i);
+			const HierarchyComponent* hierarchy = scene.hierarchy.GetComponent(entity);
+			bool spawned_patch = false;
+			if (hierarchy != nullptr)
+			{
+				for (Entity chunk_entity : chunk_entities)
+				{
+					if (hierarchy->parentID == chunk_entity)
+					{
+						spawned_patch = true;
+						break;
+					}
+				}
+			}
+			if (spawned_patch)
+			{
+				continue;
+			}
+			if (scene.names.Contains(entity))
+			{
+				comboBox.AddItem(scene.names.GetComponent(entity)->name, entity);
+			}
+			else
+			{
+				comboBox.AddItem(std::to_string(entity), entity);
+			}
+			if (selected == entity)
+			{
+				comboBox.SetSelectedWithoutCallback(item);
+			}
+			++item;
+		}
+	};
+	for (size_t i = 0; i < arraysize(grassCombos); ++i)
+	{
+		fillGrassCombo(grassCombos[i], terrain->grassEntities[i]);
+	}
 }
 void TerrainWindow::AddModifier(ModifierWindow* modifier_window)
 {
@@ -1622,10 +1694,11 @@ void TerrainWindow::SetupAssets()
 	config.Open(std::string(asset_path + "props.ini").c_str());
 	std::unordered_map<std::string, Scene> prop_scenes;
 
-	for (const auto& it : config)
+	auto sorted_sections = config.GetSortedSections(); // note: prop order must be exactly the same across platforms!
+	for (const auto& it : sorted_sections)
 	{
 		const std::string& section_name = it.first;
-		const wi::config::Section& section = it.second;
+		const wi::config::Section& section = *it.second;
 		Entity entity = INVALID_ENTITY;
 		Scene* scene = &editor->GetCurrentScene();
 
@@ -1653,13 +1726,27 @@ void TerrainWindow::SetupAssets()
 
 		wi::terrain::Prop& prop = terrain_preset.props.emplace_back();
 
-		if (section.Has("min_count_per_chunk"))
+		if (section.Has("density"))
 		{
-			prop.min_count_per_chunk = section.GetInt("min_count_per_chunk");
+			prop.density = section.GetFloat("density");
 		}
-		if (section.Has("max_count_per_chunk"))
+		else if (section.Has("min_count_per_chunk") || section.Has("max_count_per_chunk"))
 		{
-			prop.max_count_per_chunk = section.GetInt("max_count_per_chunk");
+			const int min_count = section.Has("min_count_per_chunk") ? section.GetInt("min_count_per_chunk") : 0;
+			const int max_count = section.Has("max_count_per_chunk") ? section.GetInt("max_count_per_chunk") : 10;
+			prop.density = 0.5f * float(min_count + max_count);
+		}
+		if (section.Has("clumping"))
+		{
+			prop.clumping = section.GetFloat("clumping");
+		}
+		if (section.Has("clump_spacing"))
+		{
+			prop.clump_spacing = std::max(1.0f, section.GetFloat("clump_spacing"));
+		}
+		if (section.Has("seed"))
+		{
+			prop.seed = (uint32_t)std::max(0, section.GetInt("seed"));
 		}
 		if (section.Has("region"))
 		{
@@ -1668,18 +1755,6 @@ void TerrainWindow::SetupAssets()
 		if (section.Has("region_power"))
 		{
 			prop.region_power = section.GetFloat("region_power");
-		}
-		if (section.Has("noise_frequency"))
-		{
-			prop.noise_frequency = section.GetFloat("noise_frequency");
-		}
-		if (section.Has("noise_power"))
-		{
-			prop.noise_power = section.GetFloat("noise_power");
-		}
-		if (section.Has("threshold"))
-		{
-			prop.threshold = section.GetFloat("threshold");
 		}
 		if (section.Has("min_size"))
 		{
@@ -1726,19 +1801,19 @@ void TerrainWindow::SetupAssets()
 		LoadModel(grassScene, grassWiscenePath);
 		if (grassScene.hairs.GetCount() > 0)
 		{
-			terrain_preset.grassEntity = grassScene.hairs.GetEntity(0);
+			terrain_preset.grassEntities[wi::terrain::MATERIAL_BASE] = grassScene.hairs.GetEntity(0);
 			currentScene.Merge(grassScene);
 		}
 	}
 	else
 	{
 		// Old method: from grass.ini, doesn't support some spritesheet features...
-		terrain_preset.grassEntity = CreateEntity();
-		currentScene.Component_Attach(terrain_preset.grassEntity, entity);
-		currentScene.materials.Create(terrain_preset.grassEntity);
-		currentScene.hairs.Create(terrain_preset.grassEntity) = terrain_preset.grass_properties;
-		MaterialComponent* material_Grass = currentScene.materials.GetComponent(terrain_preset.grassEntity);
-		wi::HairParticleSystem* grass = currentScene.hairs.GetComponent(terrain_preset.grassEntity);
+		terrain_preset.grassEntities[wi::terrain::MATERIAL_BASE] = CreateEntity();
+		currentScene.Component_Attach(terrain_preset.grassEntities[wi::terrain::MATERIAL_BASE], entity);
+		currentScene.materials.Create(terrain_preset.grassEntities[wi::terrain::MATERIAL_BASE]);
+		currentScene.hairs.Create(terrain_preset.grassEntities[wi::terrain::MATERIAL_BASE]) = terrain_preset.grass_properties;
+		MaterialComponent* material_Grass = currentScene.materials.GetComponent(terrain_preset.grassEntities[wi::terrain::MATERIAL_BASE]);
+		wi::HairParticleSystem* grass = currentScene.hairs.GetComponent(terrain_preset.grassEntities[wi::terrain::MATERIAL_BASE]);
 		wi::config::File grass_config;
 		grass_config.Open(std::string(asset_path + "grass.ini").c_str());
 		if (grass_config.Has("texture"))
@@ -1847,7 +1922,10 @@ void TerrainWindow::ResizeLayout()
 	{
 		layout.add(materialCombos[i]);
 	}
-	layout.add(materialCombo_GrassParticle);
+	for (size_t i = 0; i < arraysize(grassCombos); ++i)
+	{
+		layout.add(grassCombos[i]);
+	}
 	layout.add(saveHeightmapButton);
 	layout.add(saveRegionButton);
 	layout.add(addModifierCombo);

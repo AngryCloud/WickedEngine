@@ -347,12 +347,17 @@ inline half shadow_2D_volumetricclouds(float3 P)
 // Used with SkyAtmosphere and Volumetric Clouds
 inline bool furthest_cascade_volumetrics(inout ShaderEntity light, inout uint furthestCascade)
 {
-	light = load_entity(lights().first_item() + GetWeather().most_important_light_index);
-	furthestCascade = light.GetShadowCascadeCount() - 1;
+	ShaderEntityIterator iterator = directional_lights();
+	if (iterator.empty())
+		return false;
+
+	light = load_entity(iterator.first_item());
+	const uint cascade_count = light.GetShadowCascadeCount();
 	
-	if (!light.IsStaticLight() && light.IsCastingShadow() && furthestCascade >= 0)
+	if (!light.IsStaticLight() && light.IsCastingShadow() && cascade_count > 0)
 	{
 		// We consider this light useless if it is static, is not casting shadow and if there are no available cascades
+		furthestCascade = cascade_count - 1;
 		return true;
 	}
 	

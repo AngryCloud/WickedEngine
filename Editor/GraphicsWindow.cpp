@@ -163,6 +163,22 @@ void GraphicsWindow::Create(EditorComponent* _editor)
 	AddWidget(&meshletOcclusionCullingCheckBox);
 	meshletOcclusionCullingCheckBox.SetEnabled(wi::graphics::GetDevice()->CheckCapability(wi::graphics::GraphicsDeviceCapability::MESH_SHADER));
 
+	clusterLODSlider.Create(0, 8, 1, 32, "Cluster LOD error: ");
+	clusterLODSlider.SetTooltip("Allowed screen space error in pixels for meshes that use cluster LOD (Mesh window).\nHigher values select simplified clusters closer to the camera. 0 = always full detail.\nRequires mesh shaders.");
+	clusterLODSlider.SetSize(XMFLOAT2(wid, itemheight));
+	clusterLODSlider.SetPos(XMFLOAT2(x, y += step));
+	if (editor->main->config.GetSection("graphics").Has("cluster_lod_error"))
+	{
+		wi::renderer::SetClusterLODErrorThreshold(editor->main->config.GetSection("graphics").GetFloat("cluster_lod_error"));
+	}
+	clusterLODSlider.OnSlide([=](wi::gui::EventArgs args) {
+		wi::renderer::SetClusterLODErrorThreshold(args.fValue);
+		editor->main->config.GetSection("graphics").Set("cluster_lod_error", args.fValue);
+		editor->main->config.Commit();
+	});
+	AddWidget(&clusterLODSlider);
+	clusterLODSlider.SetEnabled(wi::graphics::GetDevice()->CheckCapability(wi::graphics::GraphicsDeviceCapability::MESH_SHADER));
+
 	shadowLODCheckBox.Create("Shadow LOD override: ");
 	shadowLODCheckBox.SetTooltip("Enable custom LOD selection for shadow maps.\nThis can cause LOD mismatch between objects in the camera and shadows, but can be a performance benefit.");
 	shadowLODCheckBox.SetPos(XMFLOAT2(x, y += step));
@@ -177,6 +193,15 @@ void GraphicsWindow::Create(EditorComponent* _editor)
 		editor->main->config.Commit();
 		});
 	AddWidget(&shadowLODCheckBox);
+
+	meshletDebugCheckBox.Create("Meshlet DEBUG: ");
+	meshletDebugCheckBox.SetTooltip("Debug meshlets with colors.");
+	meshletDebugCheckBox.SetPos(XMFLOAT2(x, y += step));
+	meshletDebugCheckBox.SetSize(XMFLOAT2(itemheight, itemheight));
+	meshletDebugCheckBox.OnClick([=](wi::gui::EventArgs args) {
+		wi::renderer::SetDebugMeshlets(args.bValue);
+	});
+	AddWidget(&meshletDebugCheckBox);
 
 	GIBoostSlider.Create(1, 10, 1.0f, 1000.0f, "GI Boost: ");
 	GIBoostSlider.SetTooltip("Adjust the strength of GI.\nNote that values other than 1.0 will cause mismatch with path tracing reference!");
@@ -708,9 +733,9 @@ void GraphicsWindow::Create(EditorComponent* _editor)
 	raytraceBounceCountSlider.SetTooltip("How many light bounces to compute when doing these ray tracing effects:\n- Path tracing\n- Lightmap baking");
 	raytraceBounceCountSlider.SetSize(XMFLOAT2(wid, itemheight));
 	raytraceBounceCountSlider.SetPos(XMFLOAT2(x, y += step));
-	if (editor->main->config.GetSection("graphics").Has("raytracing_bounce_count"))
+	if (editor->main->config.GetSection("graphics").Has("raytracing_bounces"))
 	{
-		wi::renderer::SetRaytraceBounceCount(editor->main->config.GetSection("graphics").GetInt("raytracing_bounce_count"));
+		wi::renderer::SetRaytraceBounceCount(editor->main->config.GetSection("graphics").GetInt("raytracing_bounces"));
 	}
 	raytraceBounceCountSlider.SetValue((float)wi::renderer::GetRaytraceBounceCount());
 	raytraceBounceCountSlider.OnSlide([this](wi::gui::EventArgs args) {
@@ -729,7 +754,7 @@ void GraphicsWindow::Create(EditorComponent* _editor)
 	float mod_wid = 100;
 
 	hdrcalibrationSlider.Create(0, 8, 1, 100, "HDR calibration: ");
-	hdrcalibrationSlider.SetTooltip("Set multiplier for HDR output for the 3D rendering, this only takes effect when swapchain output format is non-SRGB.\nNote: 3D content (RenderPath3D) is always rendered in HDR internally, this affects the output mapping for HDR display.");
+	hdrcalibrationSlider.SetTooltip("HDR output calibration. Doesn't affect the UI, that is set by the operating system's SDR white level setting.");
 	hdrcalibrationSlider.OnSlide([=](wi::gui::EventArgs args) {
 		editor->renderPath->setHDRCalibration(args.fValue);
 		editor->main->config.GetSection("graphics").Set("hdr_calibration", args.fValue);
@@ -741,25 +766,13 @@ void GraphicsWindow::Create(EditorComponent* _editor)
 	}
 	AddWidget(&hdrcalibrationSlider);
 
-	hdrScalingSlider.Create(0.1f, 18, 1, 100, "HDR UI calibration: ");
-	hdrScalingSlider.SetTooltip("Set multiplier for HDR output for the 2D rendering, this only takes effect when swapchain output format is non-SRGB.\nNote: 2D content (RenderPath2D) is always rendered in SDR internally, this affects the output mapping for HDR display.");
-	hdrScalingSlider.OnSlide([=](wi::gui::EventArgs args) {
-		editor->SetHDRScaling(args.fValue);
-		editor->main->config.GetSection("graphics").Set("hdr_scaling", args.fValue);
-		editor->main->config.Commit();
-		});
-	if (editor->main->config.GetSection("graphics").Has("hdr_scaling"))
-	{
-		editor->SetHDRScaling(editor->main->config.GetSection("graphics").GetFloat("hdr_scaling"));
-	}
-	AddWidget(&hdrScalingSlider);
-
 	tonemapCombo.Create("Tonemap: ");
 	tonemapCombo.SetTooltip("Choose tone mapping type");
 	tonemapCombo.SetScriptTip("RenderPath3D::SetTonemap(Tonemap value)");
 	tonemapCombo.AddItem("Reinhard", (uint64_t)wi::renderer::Tonemap::Reinhard);
 	tonemapCombo.AddItem("ACES", (uint64_t)wi::renderer::Tonemap::ACES);
 	tonemapCombo.AddItem("Uchimura", (uint64_t)wi::renderer::Tonemap::Uchimura);
+	tonemapCombo.AddItem("Clamp", (uint64_t)wi::renderer::Tonemap::Clamp);
 	tonemapCombo.OnSelect([=](wi::gui::EventArgs args) {
 		editor->renderPath->setTonemap((wi::renderer::Tonemap)args.iValue);
 		editor->main->config.GetSection("graphics").Set("tonemap", args.iValue);
@@ -1750,7 +1763,7 @@ void GraphicsWindow::UpdateData()
 		editor->renderPath->resolutionScale = editor->resolutionScale;
 		editor->ResizeBuffers();
 	}
-	if (MSAAComboBox.GetItemUserData(MSAAComboBox.GetSelected()) != editor->renderPath->getMSAASampleCount())
+	if (editor->pathtracer == nullptr && MSAAComboBox.GetItemUserData(MSAAComboBox.GetSelected()) != editor->renderPath->getMSAASampleCount())
 	{
 		editor->renderPath->setMSAASampleCount((uint32_t)MSAAComboBox.GetItemUserData(MSAAComboBox.GetSelected()));
 		editor->ResizeBuffers();
@@ -1766,16 +1779,20 @@ void GraphicsWindow::UpdateData()
 	ddgiZ.SetValue(std::to_string(scene.ddgi.grid_dimensions.z));
 
 	hdrcalibrationSlider.SetValue(editor->renderPath->getHDRCalibration());
-	hdrScalingSlider.SetValue(editor->GetHDRScaling());
 	occlusionCullingCheckBox.SetCheck(wi::renderer::GetOcclusionCullingEnabled());
 	GIBoostSlider.SetValue(wi::renderer::GetGIBoost());
 	visibilityComputeShadingCheckBox.SetCheck(editor->renderPath->getVisibilityComputeShadingEnabled());
 	meshShaderCheckBox.SetCheck(wi::renderer::IsMeshShaderAllowed());
 	meshletOcclusionCullingCheckBox.SetCheck(wi::renderer::IsMeshletOcclusionCullingEnabled());
+	clusterLODSlider.SetValue(wi::renderer::GetClusterLODErrorThreshold());
 	shadowLODCheckBox.SetCheck(wi::renderer::IsShadowLODOverrideEnabled());
+	meshletDebugCheckBox.SetCheck(wi::renderer::GetDebugMeshlets());
 	resolutionScaleSlider.SetValue(editor->resolutionScale);
 	streamingSlider.SetValue(wi::resourcemanager::GetStreamingMemoryThreshold());
-	MSAAComboBox.SetSelectedByUserdataWithoutCallback(editor->renderPath->getMSAASampleCount());
+	if (editor->pathtracer == nullptr)
+	{
+		MSAAComboBox.SetSelectedByUserdataWithoutCallback(editor->renderPath->getMSAASampleCount());
+	}
 	tonemapCombo.SetSelectedByUserdataWithoutCallback((uint64_t)editor->renderPath->getTonemap());
 	exposureSlider.SetValue(editor->renderPath->getExposure());
 	brightnessSlider.SetValue(editor->renderPath->getBrightness());
@@ -1854,6 +1871,7 @@ void GraphicsWindow::UpdateData()
 
 void GraphicsWindow::ChangeRenderPath(RENDERPATH path)
 {
+	const float hdr_calibration = editor->renderPath ? editor->renderPath->getHDRCalibration() : 1.0f;
 	editor->pathtracer = nullptr;
 
 	switch (path)
@@ -1884,6 +1902,7 @@ void GraphicsWindow::ChangeRenderPath(RENDERPATH path)
 
 	editor->renderPath->resolutionScale = editor->resolutionScale;
 	editor->renderPath->setBloomThreshold(3.0f);
+	editor->renderPath->setHDRCalibration(hdr_calibration);
 
 	editor->renderPath->Load();
 	editor->ResizeBuffers();
@@ -1898,7 +1917,6 @@ void GraphicsWindow::ResizeLayout()
 	layout.add_right(vsyncCheckBox);
 	layout.add(swapchainComboBox);
 	layout.add(hdrcalibrationSlider);
-	layout.add(hdrScalingSlider);
 	layout.add(renderPathComboBox);
 	layout.add(resolutionScaleSlider);
 	layout.add(streamingSlider);
@@ -1922,7 +1940,9 @@ void GraphicsWindow::ResizeLayout()
 		visibilityComputeShadingCheckBox.SetVisible(false);
 		meshShaderCheckBox.SetVisible(false);
 		meshletOcclusionCullingCheckBox.SetVisible(false);
+		clusterLODSlider.SetVisible(false);
 		shadowLODCheckBox.SetVisible(false);
+		meshletDebugCheckBox.SetVisible(false);
 		tessellationCheckBox.SetVisible(false);
 		meshblendCheckBox.SetVisible(false);
 		reflectionsCheckBox.SetVisible(false);
@@ -1945,7 +1965,9 @@ void GraphicsWindow::ResizeLayout()
 		visibilityComputeShadingCheckBox.SetVisible(true);
 		meshShaderCheckBox.SetVisible(true);
 		meshletOcclusionCullingCheckBox.SetVisible(true);
+		clusterLODSlider.SetVisible(true);
 		shadowLODCheckBox.SetVisible(true);
+		meshletDebugCheckBox.SetVisible(true);
 		tessellationCheckBox.SetVisible(true);
 		meshblendCheckBox.SetVisible(true);
 		reflectionsCheckBox.SetVisible(true);
@@ -1961,8 +1983,9 @@ void GraphicsWindow::ResizeLayout()
 		layout.add_right(advancedLightCullingCheckBox, debugLightCullingCheckBox);
 		layout.add_right(occlusionCullingCheckBox);
 		layout.add_right(visibilityComputeShadingCheckBox);
-		layout.add_right(meshShaderCheckBox);
+		layout.add_right(meshletDebugCheckBox, meshShaderCheckBox);
 		layout.add_right(meshletOcclusionCullingCheckBox);
+		layout.add(clusterLODSlider);
 		layout.add_right(shadowLODCheckBox);
 		layout.add_right(tessellationCheckBox);
 		layout.add_right(meshblendCheckBox);

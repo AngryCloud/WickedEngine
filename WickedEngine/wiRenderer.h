@@ -160,14 +160,15 @@ namespace wi::renderer
 
 		std::atomic<uint32_t> object_counter;
 		std::atomic<uint32_t> light_counter;
+		std::atomic<uint32_t> meshlet_counter;
 
-		wi::SpinLock locker;
 		bool planar_reflection_visible = false;
-		float closestRefPlane = std::numeric_limits<float>::max();
+		int64_t closest_ref = INT64_MAX;
 		XMFLOAT4 reflectionPlane = XMFLOAT4(0, 1, 0, 0);
 		std::atomic_bool volumetriclight_request{ false };
 		std::atomic_bool transparents_visible{ false };
 		std::atomic_bool mesh_blend_visible{ false };
+		std::atomic_bool foreground_object_visible{ false };
 
 		void Clear()
 		{
@@ -181,12 +182,14 @@ namespace wi::renderer
 
 			object_counter.store(0);
 			light_counter.store(0);
+			meshlet_counter.store(0);
 
-			closestRefPlane = std::numeric_limits<float>::max();
+			closest_ref = INT64_MAX;
 			planar_reflection_visible = false;
 			volumetriclight_request.store(false);
 			transparents_visible.store(false);
 			mesh_blend_visible.store(false);
+			foreground_object_visible.store(false);
 		}
 
 		bool IsRequestedPlanarReflections() const
@@ -204,6 +207,10 @@ namespace wi::renderer
 		bool IsMeshBlendVisible() const
 		{
 			return mesh_blend_visible.load();
+		}
+		bool IsForegroundObjectVisible() const
+		{
+			return foreground_object_visible.load();
 		}
 	};
 
@@ -247,6 +254,7 @@ namespace wi::renderer
 		wi::graphics::CommandList cmd
 	);
 
+	// Rebuild or update all required acceleration structures for the frame
 	void UpdateRaytracingAccelerationStructures(const wi::scene::Scene& scene, wi::graphics::CommandList cmd);
 
 	// Binds all common constant buffers and samplers that may be used in all shaders
@@ -266,15 +274,14 @@ namespace wi::renderer
 	{
 		DRAWSCENE_OPAQUE = 1 << 0, // include opaque objects
 		DRAWSCENE_TRANSPARENT = 1 << 1, // include transparent objects
-		DRAWSCENE_OCCLUSIONCULLING = 1 << 2, // enable skipping objects based on occlusion culling results
-		DRAWSCENE_TESSELLATION = 1 << 3, // enable tessellation
-		DRAWSCENE_HAIRPARTICLE = 1 << 4, // include hair particles
-		DRAWSCENE_IMPOSTOR = 1 << 5, // include impostors
-		DRAWSCENE_OCEAN = 1 << 6, // include ocean
-		DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS = 1 << 7, // don't draw subsets which have planar reflection material
-		DRAWSCENE_FOREGROUND_ONLY = 1 << 8, // only include objects that are tagged as foreground
-		DRAWSCENE_MAINCAMERA = 1 << 9, // If this is active, then ObjectComponent with SetNotVisibleInMainCamera(true) won't be drawn
-		DRAWSCENE_WIREFRAME_OVERLAY = 1 << 10, // draw wireframe overlay
+		DRAWSCENE_TESSELLATION = 1 << 2, // enable tessellation
+		DRAWSCENE_HAIRPARTICLE = 1 << 3, // include hair particles
+		DRAWSCENE_IMPOSTOR = 1 << 4, // include impostors
+		DRAWSCENE_OCEAN = 1 << 5, // include ocean
+		DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS = 1 << 6, // don't draw subsets which have planar reflection material
+		DRAWSCENE_FOREGROUND_ONLY = 1 << 7, // only include objects that are tagged as foreground
+		DRAWSCENE_MAINCAMERA = 1 << 8, // If this is active, then ObjectComponent with SetNotVisibleInMainCamera(true) won't be drawn
+		DRAWSCENE_WIREFRAME_OVERLAY = 1 << 9, // draw wireframe overlay
 	};
 
 	// Draw the world from a camera. You must call BindCameraCB() at least once in this command list prior to this
@@ -311,6 +318,10 @@ namespace wi::renderer
 		const Visibility& vis,
 		wi::graphics::CommandList cmd
 	);
+	// Called once per shadow map batch in DrawShadowmaps(), inside the shadow atlas render pass, after the scene was drawn.
+	//	The batch's view_count cameras are bound in CameraCB (CBSLOT_RENDERER_CAMERA) and its viewports and scissors are bound, as for RENDERPASS_SHADOW.
+	using CustomShadowCallback = void(*)(const Visibility& vis, uint32_t view_count, wi::graphics::CommandList cmd, void* user_data);
+	void SetCustomShadowCallback(CustomShadowCallback callback, void* user_data);
 	// Draw debug world. You must also enable what parts to draw, eg. SetToDrawGridHelper, etc, see implementation for details what can be enabled.
 	void DrawDebugWorld(
 		const wi::scene::Scene& scene,
@@ -537,8 +548,14 @@ namespace wi::renderer
 	// VXGI: Voxel-based Global Illumination (voxel cone tracing-based)
 	struct VXGIResources
 	{
+		// Full-resolution outputs, bilateral-upsampled from the half-res
+		// traces. These are what gets sampled during shading.
 		wi::graphics::Texture diffuse;
 		wi::graphics::Texture specular;
+		// Half-resolution cone-trace targets. The expensive cone tracing runs
+		// at half resolution here and is then upsampled into diffuse/specular.
+		wi::graphics::Texture diffuse_half;
+		wi::graphics::Texture specular_half;
 		mutable bool pre_clear = true;
 
 		bool IsValid() const { return diffuse.IsValid(); }
@@ -552,6 +569,7 @@ namespace wi::renderer
 	void VXGI_Resolve(
 		const VXGIResources& res,
 		const wi::scene::Scene& scene,
+		const wi::graphics::Texture& depth,
 		wi::graphics::CommandList cmd
 	);
 
@@ -841,6 +859,11 @@ namespace wi::renderer
 		const AerialPerspectiveResources& res,
 		wi::graphics::CommandList cmd
 	);
+	void Postprocess_AerialPerspective_Blend(
+		const AerialPerspectiveResources& res,
+		wi::graphics::CommandList cmd,
+		const wi::graphics::Texture* primitiveID_msaa = nullptr
+	);
 	struct VolumetricCloudResources
 	{
 		mutable int frame = -1;
@@ -869,7 +892,8 @@ namespace wi::renderer
 	);
 	void Postprocess_VolumetricClouds_Upsample(
 		const VolumetricCloudResources& res,
-		wi::graphics::CommandList cmd
+		wi::graphics::CommandList cmd,
+		const wi::graphics::Texture* primitiveID_msaa = nullptr
 	);
 	void VolumetricClouds_Capture(
 		const wi::scene::Scene& scene,
@@ -913,7 +937,8 @@ namespace wi::renderer
 	{
 		Reinhard,
 		ACES,
-		Uchimura
+		Uchimura,
+		Clamp
 	};
 	void Postprocess_Tonemap(
 		const wi::graphics::Texture& input,
@@ -1013,7 +1038,8 @@ namespace wi::renderer
 		const wi::graphics::Texture& output,
 		wi::graphics::CommandList cmd,
 		bool is_pixelshader = false,
-		float threshold = 1.0f
+		float threshold = 1.0f,
+		const wi::graphics::Texture* primitiveID_msaa = nullptr
 	);
 	void Postprocess_Downsample4x(
 		const wi::graphics::Texture& input,
@@ -1041,6 +1067,7 @@ namespace wi::renderer
 		wi::graphics::Texture mask;
 		wi::graphics::Texture tmp;
 		wi::graphics::Texture expand[2];
+		wi::graphics::GPUBuffer aliasingAllocation;
 
 		bool IsValid() const { return mask.IsValid(); }
 	};
@@ -1070,6 +1097,12 @@ namespace wi::renderer
 		const wi::graphics::Texture& input,
 		int input_subresource_luminance,
 		int input_subresource_chrominance,
+		const wi::graphics::Texture& output,
+		wi::graphics::CommandList cmd
+	);
+
+	void RenderDebugMeshlets(
+		const wi::graphics::Texture& input_primitiveID,
 		const wi::graphics::Texture& output,
 		wi::graphics::CommandList cmd
 	);
@@ -1280,6 +1313,9 @@ namespace wi::renderer
 	bool IsMeshShaderAllowed();
 	void SetMeshletOcclusionCullingEnabled(bool value);
 	bool IsMeshletOcclusionCullingEnabled();
+	// Allowed screen space error in pixels when selecting simplified clusters of meshes with cluster LOD (MeshComponent::SetClusterLODEnabled()). 0 = always full detail
+	void SetClusterLODErrorThreshold(float pixels);
+	float GetClusterLODErrorThreshold();
 	void Workaround( const int bug, wi::graphics::CommandList cmd);
 	void SetCapsuleShadowEnabled(bool value);
 	bool IsCapsuleShadowEnabled();
@@ -1289,6 +1325,8 @@ namespace wi::renderer
 	float GetCapsuleShadowFade();
 	void SetShadowLODOverrideEnabled(bool value); // Allow shadowmap rendering to request custom LOD for objects (can result in shadow mismatch, but increased GPU performance)
 	bool IsShadowLODOverrideEnabled();
+	void SetDebugMeshlets(bool enabled);
+	bool GetDebugMeshlets();
 
 	// Switch all debug rendering on/off globally
 	void SetDebugDrawEnabled(bool value);
@@ -1429,10 +1467,32 @@ namespace wi::renderer
 		std::string name;
 		uint32_t filterMask = wi::enums::FILTER_OPAQUE;
 		wi::graphics::PipelineState pso[wi::enums::RENDERPASS_COUNT] = {};
+		// Assigned by RegisterCustomShader(). The ID remains stable across updates.
+		int id = -1;
 	};
-	// Registers a custom shader that can be set to materials. 
+	// Registers a custom shader that can be set to materials.
 	//	Returns the ID of the custom shader that can be used with MaterialComponent::SetCustomShaderID()
+	//	The supplied shader must be fully created before registration.
+	//	Call from the main thread at a safe point when rendering is not reading the registry.
+	//	Registered shaders and their IDs persist across shader reloads. To rebuild your PSOs on reload,
+	//	subscribe to wi::eventhandler::EVENT_RELOAD_SHADERS and call UpdateCustomShader() (see the Hologram shader in wiRenderer.cpp).
 	int RegisterCustomShader(const CustomShader& customShader);
+	// Replaces a registered custom shader while preserving its ID. The replacement must be fully
+	//	created before this call. Call from the main thread at a safe point when rendering is not
+	//	reading the registry. Returns false if the ID is not registered.
+	bool UpdateCustomShader(int customShaderID, const CustomShader& customShader);
+	// Unregisters a custom shader at a main-thread safe point when rendering is not reading the
+	//	registry. Existing materials retaining the ID safely fall back to no custom shader.
+	//	Public IDs are never reused, so a stale material ID can't resolve to a later registration.
+	bool UnregisterCustomShader(int customShaderID);
+	// Copies a registered custom shader into result.
+	//	Must only be called from the main thread: the lookup is lock-free and is only correct while no registry mutation can run.
+	bool GetCustomShader(int customShaderID, CustomShader& result);
+	// Returns a registered custom shader without copying, or nullptr. Usable during rendering, since the registry
+	//	isn't mutated then. The pointer is invalidated by the next Register/Update/UnregisterCustomShader() call.
+	const CustomShader* FindCustomShader(int customShaderID);
+	// Returns active custom shaders for main-thread enumeration at a safe point.
+	//	Don't retain references across lifecycle calls.
 	const wi::vector<CustomShader>& GetCustomShaders();
 
 	// Thread-local barrier batching helpers:

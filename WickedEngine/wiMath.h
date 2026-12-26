@@ -433,6 +433,24 @@ namespace wi::math
 	void ConstructTriangleEquilateral(float radius, XMFLOAT4& A, XMFLOAT4& B, XMFLOAT4& C);
 	void GetBarycentric(const XMVECTOR& p, const XMVECTOR& a, const XMVECTOR& b, const XMVECTOR& c, float &u, float &v, float &w, bool clamp = false);
 
+	inline XMVECTOR RotationFromTo(XMVECTOR from, XMVECTOR to)
+	{
+		const float dot = clamp(XMVectorGetX(XMVector3Dot(from, to)), -1.0f, 1.0f);
+		if (dot >= 0.99999f)
+			return XMQuaternionIdentity();
+		if (dot <= -0.99999f)
+		{
+			XMVECTOR fallback = std::abs(XMVectorGetY(from)) < 0.99f ? XMVectorSet(0, 1, 0, 0) : XMVectorSet(1, 0, 0, 0);
+			XMVECTOR axis = XMVector3Normalize(XMVector3Cross(from, fallback));
+			return XMQuaternionNormalize(XMQuaternionRotationNormal(axis, XM_PI));
+		}
+		XMVECTOR cross = XMVector3Cross(from, to);
+		const float cross_len_sq = XMVectorGetX(XMVector3LengthSq(cross));
+		if (cross_len_sq <= 1e-10f)
+			return XMQuaternionIdentity();
+		return XMQuaternionNormalize(XMQuaternionRotationNormal(cross / std::sqrt(cross_len_sq), XMScalarACos(dot)));
+	}
+
 	inline XMFLOAT3 GetPosition(const XMFLOAT4X4& _m)
 	{
 		return *((XMFLOAT3*)&_m._41);
@@ -769,6 +787,26 @@ namespace wi::math
 			return false;
 
 		return true;
+	}
+
+	inline XMVECTOR PointOnLineSegmentNearestPoint(_In_ FXMVECTOR S1, _In_ FXMVECTOR S2, _In_ FXMVECTOR P) noexcept
+	{
+		XMVECTOR Dir = XMVectorSubtract(S2, S1);
+		XMVECTOR Projection = XMVectorSubtract(XMVector3Dot(P, Dir), XMVector3Dot(S1, Dir));
+		XMVECTOR LengthSq = XMVector3Dot(Dir, Dir);
+
+		XMVECTOR t = XMVectorMultiply(Projection, XMVectorReciprocal(LengthSq));
+		XMVECTOR Point = XMVectorMultiplyAdd(t, Dir, S1);
+
+		// t < 0
+		XMVECTOR SelectS1 = XMVectorLess(Projection, XMVectorZero());
+		Point = XMVectorSelect(Point, S1, SelectS1);
+
+		// t > 1
+		XMVECTOR SelectS2 = XMVectorGreater(Projection, LengthSq);
+		Point = XMVectorSelect(Point, S2, SelectS2);
+
+		return Point;
 	}
 };
 

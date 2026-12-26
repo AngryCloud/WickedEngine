@@ -23,6 +23,9 @@
 #ifdef SDL2
 #include <SDL2/SDL_vulkan.h>
 #include "sdl2.h"
+#elif defined(SDL3)
+#include <SDL3/SDL_vulkan.h>
+#include "sdl3.h"
 #endif
 
 #include <string>
@@ -477,6 +480,7 @@ namespace vulkan_internal
 		{
 			flags |= VK_ACCESS_2_SHADER_READ_BIT;
 			flags |= VK_ACCESS_2_SHADER_WRITE_BIT;
+			flags |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
 		}
 		if (has_flag(value, ResourceState::COPY_SRC))
 		{
@@ -567,6 +571,134 @@ namespace vulkan_internal
 		mapping.b = _ConvertComponentSwizzle(value.b);
 		mapping.a = _ConvertComponentSwizzle(value.a);
 		return mapping;
+	}
+	constexpr VkImageCreateInfo _ConvertTextureDesc(const TextureDesc& desc, const uint32_t* families, uint32_t family_count,
+		VkVideoProfileListInfoKHR& profile_list_info, const VkVideoProfileInfoKHR& profile_h264, const VkVideoProfileInfoKHR& profile_h265)
+	{
+		VkImageCreateInfo imageInfo = {};
+		imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+		imageInfo.extent.width = desc.width;
+		imageInfo.extent.height = desc.height;
+		imageInfo.extent.depth = desc.depth;
+		imageInfo.format = _ConvertFormat(desc.format);
+		imageInfo.arrayLayers = desc.array_size;
+		imageInfo.mipLevels = GetMipCount(desc);
+		imageInfo.samples = (VkSampleCountFlagBits)desc.sample_count;
+		imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+		imageInfo.usage = 0;
+		if (has_flag(desc.bind_flags, BindFlag::SHADER_RESOURCE))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+		}
+		if (has_flag(desc.bind_flags, BindFlag::UNORDERED_ACCESS))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+
+			if (IsFormatSRGB(desc.format))
+			{
+				imageInfo.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+			}
+		}
+		if (has_flag(desc.bind_flags, BindFlag::RENDER_TARGET))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+		}
+		if (has_flag(desc.bind_flags, BindFlag::DEPTH_STENCIL))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+		}
+		if (has_flag(desc.bind_flags, BindFlag::SHADING_RATE))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+		}
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::TRANSIENT_ATTACHMENT))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+		}
+		else
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		}
+
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::TEXTURECUBE))
+		{
+			imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+		}
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::TYPED_FORMAT_CASTING) || has_flag(desc.misc_flags, ResourceMiscFlag::TYPELESS_FORMAT_CASTING))
+		{
+			imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+		}
+
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::SPARSE))
+		{
+			imageInfo.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+			imageInfo.flags |= VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+			imageInfo.flags |= VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+		}
+
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
+			imageInfo.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR;
+			imageInfo.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
+		}
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE_OUTPUT_ONLY))
+		{
+			imageInfo.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
+		}
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE_DPB_ONLY))
+		{
+			imageInfo.usage = VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR; // Note: this is not a combination of flags, but complete assignment!
+		}
+
+		if (desc.format == Format::NV12 && has_flag(desc.bind_flags, BindFlag::SHADER_RESOURCE))
+		{
+			imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+		}
+
+		if (family_count > 1 && !has_flag(desc.bind_flags, BindFlag::DEPTH_STENCIL) && desc.sample_count <= 1)
+		{
+			imageInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+			imageInfo.queueFamilyIndexCount = family_count;
+			imageInfo.pQueueFamilyIndices = families;
+		}
+		else
+		{
+			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		}
+
+		switch (desc.type)
+		{
+		case TextureDesc::Type::TEXTURE_1D:
+			imageInfo.imageType = VK_IMAGE_TYPE_1D;
+			break;
+		case TextureDesc::Type::TEXTURE_2D:
+			imageInfo.imageType = VK_IMAGE_TYPE_2D;
+			break;
+		case TextureDesc::Type::TEXTURE_3D:
+			imageInfo.imageType = VK_IMAGE_TYPE_3D;
+			break;
+		default:
+			assert(0);
+			break;
+		}
+
+		if (has_flag(desc.misc_flags, ResourceMiscFlag::VIDEO_COMPATIBILITY_H264))
+		{
+			profile_list_info.pProfiles = &profile_h264;
+			profile_list_info.profileCount = 1;
+			imageInfo.pNext = &profile_list_info;
+		}
+		else if (has_flag(desc.misc_flags, ResourceMiscFlag::VIDEO_COMPATIBILITY_H265))
+		{
+			profile_list_info.pProfiles = &profile_h265;
+			profile_list_info.profileCount = 1;
+			imageInfo.pNext = &profile_list_info;
+		}
+
+		return imageInfo;
 	}
 
 
@@ -745,6 +877,7 @@ namespace vulkan_internal
 		wi::allocator::shared_ptr<GraphicsDevice_Vulkan::AllocationHandler> allocationhandler;
 		VmaAllocation allocation = nullptr;
 		VkImage resource = VK_NULL_HANDLE;
+		bool swapchain_image = false; // owned by the swapchain, only the views are destroyed
 		VkImageLayout defaultLayout = VK_IMAGE_LAYOUT_GENERAL;
 		VkBuffer staging_resource = VK_NULL_HANDLE;
 		struct TextureSubresource
@@ -831,7 +964,7 @@ namespace vulkan_internal
 				return;
 			allocationhandler->destroylocker.lock();
 			uint64_t framecount = allocationhandler->framecount;
-			if (resource)
+			if (resource && !swapchain_image)
 			{
 				allocationhandler->destroyer_images.push_back(std::make_pair(std::make_pair(resource, allocation), framecount));
 			}
@@ -996,7 +1129,7 @@ namespace vulkan_internal
 				allocationhandler->destroyer_semaphores.push_back(std::make_pair(swapchainReleaseSemaphores[i], framecount));
 			}
 
-#ifdef SDL2
+#if defined(SDL2) || defined(SDL3)
 			// Checks if the SDL VIDEO System was already destroyed.
 			// If so we would delete the swapchain twice, causing a crash on wayland.
 			if (SDL_WasInit(SDL_INIT_VIDEO))
@@ -1090,16 +1223,36 @@ namespace vulkan_internal
 		surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 		bool valid = false;
 
-		for (const auto& format : swapchain_formats)
+		VkColorSpaceKHR preferredColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+		if (internal_state->desc.allow_hdr)
 		{
-			if (!internal_state->desc.allow_hdr && format.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-				continue;
-			if (format.format == surfaceFormat.format)
+			switch (surfaceFormat.format)
 			{
-				surfaceFormat = format;
-				valid = true;
+			case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+			case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+				preferredColorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+				break;
+			case VK_FORMAT_R16G16B16A16_SFLOAT:
+				preferredColorSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+				break;
+			default:
 				break;
 			}
+		}
+		const VkColorSpaceKHR candidateColorSpaces[] = { preferredColorSpace, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+		for (VkColorSpaceKHR candidateColorSpace : candidateColorSpaces)
+		{
+			for (const auto& format : swapchain_formats)
+			{
+				if (format.format == surfaceFormat.format && format.colorSpace == candidateColorSpace)
+				{
+					surfaceFormat = format;
+					valid = true;
+					break;
+				}
+			}
+			if (valid)
+				break;
 		}
 		if (!valid)
 		{
@@ -1222,13 +1375,14 @@ namespace vulkan_internal
 			if (internal_state->textures[i].IsValid())
 			{
 				allocationhandler->destroylocker.lock();
-				internal_state->textures[i]->rtv = {};
-				internal_state->textures[i]->srv = {};
+				internal_state->textures[i]->destroy_subresources();
 				allocationhandler->destroylocker.unlock();
 			}
 			else
 			{
 				internal_state->textures[i] = wi::allocator::make_shared<Texture_Vulkan>();
+				internal_state->textures[i]->allocationhandler = allocationhandler;
+				internal_state->textures[i]->swapchain_image = true;
 			}
 			internal_state->textures[i]->resource = swapChainImages[i];
 			internal_state->textures[i]->defaultLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1436,6 +1590,15 @@ using namespace vulkan_internal;
 				}
 			}
 
+			// Waits for async copies that were submitted from any thread:
+			async_wait_locker.lock();
+			for (auto& x : async_waitSemaphoreInfos)
+			{
+				submit_waitSemaphoreInfos.push_back(x);
+			}
+			async_waitSemaphoreInfos.clear();
+			async_wait_locker.unlock();
+
 			VkSubmitInfo2 submitInfo = {};
 			submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
 			submitInfo.commandBufferInfoCount = (uint32_t)submit_cmds.size();
@@ -1501,6 +1664,30 @@ using namespace vulkan_internal;
 		{
 			vkDestroyCommandPool(device->device, x.transferCommandPool, nullptr);
 			vkDestroyFence(device->device, x.fence, nullptr);
+			for (auto& sema : x.semaphores)
+			{
+				vkDestroySemaphore(device->device, sema, nullptr);
+			}
+		}
+		for (auto& x : async_worklist)
+		{
+			vkDestroyCommandPool(device->device, x.transferCommandPool, nullptr);
+			vkDestroyFence(device->device, x.fence, nullptr);
+			for (auto& sema : x.semaphores)
+			{
+				vkDestroySemaphore(device->device, sema, nullptr);
+			}
+		}
+		for (auto& x : async_semaphore_recycle)
+		{
+			for (auto& sema : x)
+			{
+				vkDestroySemaphore(device->device, sema, nullptr);
+			}
+		}
+		for (auto& sema : semaphore_pool)
+		{
+			vkDestroySemaphore(device->device, sema, nullptr);
 		}
 	}
 	GraphicsDevice_Vulkan::CopyAllocator::CopyCMD GraphicsDevice_Vulkan::CopyAllocator::allocate(uint64_t staging_size)
@@ -1542,13 +1729,16 @@ using namespace vulkan_internal;
 			vulkan_check(vkCreateFence(device->device, &fenceInfo, nullptr, &cmd.fence));
 			device->set_fence_name(cmd.fence, "CopyAllocator::fence");
 
-			GPUBufferDesc uploaddesc;
-			uploaddesc.size = wi::math::GetNextPowerOfTwo(staging_size);
-			uploaddesc.size = std::max(uploaddesc.size, uint64_t(65536));
-			uploaddesc.usage = Usage::UPLOAD;
-			bool upload_success = device->CreateBuffer(&uploaddesc, nullptr, &cmd.uploadbuffer);
-			assert(upload_success);
-			device->SetName(&cmd.uploadbuffer, "CopyAllocator::uploadBuffer");
+			if (staging_size > 0)
+			{
+				GPUBufferDesc uploaddesc;
+				uploaddesc.size = wi::math::GetNextPowerOfTwo(staging_size);
+				uploaddesc.size = std::max(uploaddesc.size, uint64_t(65536));
+				uploaddesc.usage = Usage::UPLOAD;
+				bool upload_success = device->CreateBuffer(&uploaddesc, nullptr, &cmd.uploadbuffer);
+				assert(upload_success);
+				device->SetName(&cmd.uploadbuffer, "CopyAllocator::uploadBuffer");
+			}
 		}
 
 		VkCommandBufferBeginInfo beginInfo = {};
@@ -1563,7 +1753,7 @@ using namespace vulkan_internal;
 
 		return cmd;
 	}
-	void GraphicsDevice_Vulkan::CopyAllocator::submit(CopyCMD cmd)
+	void GraphicsDevice_Vulkan::CopyAllocator::submit(CopyCMD cmd, bool wait_cpu)
 	{
 		VkSubmitInfo2 submitInfo = {};
 		submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
@@ -1571,24 +1761,75 @@ using namespace vulkan_internal;
 		VkCommandBufferSubmitInfo cbSubmitInfo = {};
 		cbSubmitInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
 
+		StackVector<VkSemaphoreSubmitInfo, QUEUE_COUNT> signals;
+
 		{
 			vulkan_check(vkEndCommandBuffer(cmd.transferCommandBuffer));
 			cbSubmitInfo.commandBuffer = cmd.transferCommandBuffer;
 			submitInfo.commandBufferInfoCount = 1;
 			submitInfo.pCommandBufferInfos = &cbSubmitInfo;
 
+			if (!wait_cpu)
+			{
+				std::scoped_lock lock(locker);
+				for (int q = 0; q < QUEUE_COUNT; ++q)
+				{
+					CommandQueue& queue = device->queues[q];
+					if (queue.queue == nullptr)
+						continue;
+
+					auto& signal = signals.emplace_back();
+					signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+					if (semaphore_pool.empty())
+					{
+						VkSemaphoreCreateInfo info = {};
+						info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+						vulkan_check(vkCreateSemaphore(device->device, &info, nullptr, &signal.semaphore));
+						device->set_semaphore_name(signal.semaphore, "AsyncCopySemaphore");
+					}
+					else
+					{
+						signal.semaphore = semaphore_pool.back();
+						semaphore_pool.pop_back();
+					}
+					signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				}
+				submitInfo.pSignalSemaphoreInfos = signals.data();
+				submitInfo.signalSemaphoreInfoCount = signals.size();
+			}
+
 			std::scoped_lock lock(*device->queue_init.locker);
 			vulkan_check(vkQueueSubmit2(device->queue_init.queue, 1, &submitInfo, cmd.fence));
 		}
 
-		while (vulkan_check(vkWaitForFences(device->device, 1, &cmd.fence, VK_TRUE, timeout_value)) == VK_TIMEOUT)
+		if (wait_cpu)
 		{
-			wilog_error("[CopyAllocator::submit] vkWaitForFences resulted in VK_TIMEOUT");
-			std::this_thread::yield();
-		}
+			while (vulkan_check(vkWaitForFences(device->device, 1, &cmd.fence, VK_TRUE, timeout_value)) == VK_TIMEOUT)
+			{
+				wilog_error("[CopyAllocator::submit] vkWaitForFences resulted in VK_TIMEOUT");
+				std::this_thread::yield();
+			}
 
-		std::scoped_lock lock(locker);
-		freelist.push_back(cmd);
+			std::scoped_lock lock(locker);
+			freelist.push_back(cmd);
+		}
+		else
+		{
+			for (int q = 0; q < QUEUE_COUNT; ++q)
+			{
+				CommandQueue& queue = device->queues[q];
+				if (queue.queue == nullptr)
+					continue;
+				queue.async_wait_locker.lock();
+				queue.async_waitSemaphoreInfos.push_back(signals.back());
+				queue.async_wait_locker.unlock();
+				cmd.semaphores.push_back(signals.back().semaphore);
+				signals.pop_back();
+			}
+
+			std::scoped_lock lock(locker);
+			async_worklist.push_back(cmd);
+		}
 	}
 
 	void GraphicsDevice_Vulkan::DescriptorBinder::flush(bool graphics, CommandList cmd)
@@ -2057,6 +2298,19 @@ using namespace vulkan_internal;
 				instanceExtensions.push_back(x);
 			}
 		}
+#elif defined(SDL3)
+		if (window != nullptr) {
+			Uint32 extensionCount = 0;
+			char const* const* extensionNames_sdl = SDL_Vulkan_GetInstanceExtensions(&extensionCount);
+			if (extensionNames_sdl != nullptr)
+			{
+				instanceExtensions.reserve(instanceExtensions.size() + extensionCount);
+				for (Uint32 i = 0; i < extensionCount; ++i)
+				{
+					instanceExtensions.push_back(extensionNames_sdl[i]);
+				}
+			}
+		}
 #endif // _WIN32
 
 		if (validationMode != ValidationMode::Disabled)
@@ -2191,6 +2445,7 @@ using namespace vulkan_internal;
 				raytracing_query_features = {};
 				fragment_shading_rate_features = {};
 				mesh_shader_features = {};
+				compute_shader_derivatives_features = {};
 				conditional_rendering_features = {};
 				depth_clip_enable_features = {};
 
@@ -2295,6 +2550,16 @@ using namespace vulkan_internal;
 					mesh_shader_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
 					*properties_chain = &mesh_shader_properties;
 					properties_chain = &mesh_shader_properties.pNext;
+				}
+
+				// DXC compiles quad reads in compute shaders (QuadReadAcrossX/Y in visibility_resolveCS, visibility_surfaceCS, ...)
+				//	with the DerivativeGroupLinearKHR execution mode, which is only valid with this extension and feature enabled
+				if (checkExtensionSupport(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, available_deviceExtensions))
+				{
+					enabled_deviceExtensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+					compute_shader_derivatives_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+					*features_chain = &compute_shader_derivatives_features;
+					features_chain = &compute_shader_derivatives_features.pNext;
 				}
 
 				if (checkExtensionSupport(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME, available_deviceExtensions))
@@ -2450,8 +2715,7 @@ using namespace vulkan_internal;
 			}
 			if (mesh_shader_features.meshShader == VK_TRUE && mesh_shader_features.taskShader == VK_TRUE)
 			{
-				// Mesh shader still has issues on Vulkan: https://github.com/microsoft/DirectXShaderCompiler/issues/6862
-				//capabilities |= GraphicsDeviceCapability::MESH_SHADER;
+				capabilities |= GraphicsDeviceCapability::MESH_SHADER;
 			}
 			if (fragment_shading_rate_features.pipelineFragmentShadingRate == VK_TRUE)
 			{
@@ -2706,7 +2970,9 @@ using namespace vulkan_internal;
 					queueFamily.queueFamilyProperties.queueFlags & VK_QUEUE_TRANSFER_BIT &&
 					copyFamily != i &&
 					!(queueFamily.queueFamilyProperties.queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-					!(queueFamily.queueFamilyProperties.queueFlags & VK_QUEUE_COMPUTE_BIT)
+					!(queueFamily.queueFamilyProperties.queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+					// Video/optical flow families can also report TRANSFER (NVIDIA: one queue each), and the video family is also used for QUEUE_VIDEO_DECODE, so the init queue would share that VkQueue
+					!(queueFamily.queueFamilyProperties.queueFlags & (VK_QUEUE_VIDEO_DECODE_BIT_KHR | VK_QUEUE_VIDEO_ENCODE_BIT_KHR | VK_QUEUE_OPTICAL_FLOW_BIT_NV))
 					)
 				{
 					initFamily = i;
@@ -2815,15 +3081,11 @@ using namespace vulkan_internal;
 		allocatorInfo.physicalDevice = physicalDevice;
 		allocatorInfo.device = device;
 		allocatorInfo.instance = instance;
-
-		// Core in 1.1
-		allocatorInfo.flags =
-			VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT |
-			VMA_ALLOCATOR_CREATE_KHR_BIND_MEMORY2_BIT;
+		allocatorInfo.vulkanApiVersion = VK_API_VERSION_1_3; // must match appInfo.apiVersion; makes dedicated allocation and bind_memory2 core for VMA
 
 		if (features_1_2.bufferDeviceAddress)
 		{
-			allocatorInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+			allocatorInfo.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 		}
 
 #if VMA_DYNAMIC_VULKAN_FUNCTIONS
@@ -3059,7 +3321,7 @@ using namespace vulkan_internal;
 		{
 			VkBufferCreateInfo bufferInfo = {};
 			bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-			bufferInfo.size = 4;
+			bufferInfo.size = 16;
 			bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 			bufferInfo.flags = 0;
 
@@ -3450,6 +3712,12 @@ using namespace vulkan_internal;
 			vulkan_check(vkCreateWin32SurfaceKHR(instance, &createInfo, nullptr, &internal_state->surface));
 #elif defined(SDL2)
 			if (!SDL_Vulkan_CreateSurface(window, instance, &internal_state->surface))
+			{
+				wilog_messagebox("Error creating a vulkan surface with SDL_Vulkan_CreateSurface!");
+				wi::platform::Exit();
+			}
+#elif defined(SDL3)
+			if (!SDL_Vulkan_CreateSurface(window, instance, nullptr, &internal_state->surface))
 			{
 				wilog_messagebox("Error creating a vulkan surface with SDL_Vulkan_CreateSurface!");
 				wi::platform::Exit();
@@ -3847,147 +4115,10 @@ using namespace vulkan_internal;
 
 		texture->desc.mip_levels = GetMipCount(texture->desc);
 
-		VkImageCreateInfo imageInfo = {};
-		imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-		imageInfo.extent.width = texture->desc.width;
-		imageInfo.extent.height = texture->desc.height;
-		imageInfo.extent.depth = texture->desc.depth;
-		imageInfo.format = _ConvertFormat(texture->desc.format);
-		imageInfo.arrayLayers = texture->desc.array_size;
-		imageInfo.mipLevels = texture->desc.mip_levels;
-		imageInfo.samples = (VkSampleCountFlagBits)texture->desc.sample_count;
-		imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-		imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-		imageInfo.usage = 0;
-		if (has_flag(texture->desc.bind_flags, BindFlag::SHADER_RESOURCE))
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-		}
-		if (has_flag(texture->desc.bind_flags, BindFlag::UNORDERED_ACCESS))
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-
-			if (IsFormatSRGB(texture->desc.format))
-			{
-				imageInfo.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
-			}
-		}
-		if (has_flag(texture->desc.bind_flags, BindFlag::RENDER_TARGET))
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-		}
-		if (has_flag(texture->desc.bind_flags, BindFlag::DEPTH_STENCIL))
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-		}
-		if (has_flag(texture->desc.bind_flags, BindFlag::SHADING_RATE))
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
-		}
-		if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::TRANSIENT_ATTACHMENT))
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-		}
-		else
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-			imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-		}
-
-		imageInfo.flags = 0;
-		if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::TEXTURECUBE))
-		{
-			imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-		}
-		if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::TYPED_FORMAT_CASTING) || has_flag(texture->desc.misc_flags, ResourceMiscFlag::TYPELESS_FORMAT_CASTING))
-		{
-			imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-		}
-
-		if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE))
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
-			imageInfo.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR;
-			imageInfo.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
-		}
-		if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE_OUTPUT_ONLY))
-		{
-			imageInfo.usage |= VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
-		}
-		if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::VIDEO_DECODE_DPB_ONLY))
-		{
-			imageInfo.usage = VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR; // Note: this is not a combination of flags, but complete assignment!
-		}
-
-		if (desc->format == Format::NV12 && has_flag(texture->desc.bind_flags, BindFlag::SHADER_RESOURCE))
-		{
-			imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-		}
-
 		VkVideoProfileListInfoKHR profile_list_info = {};
 		profile_list_info.sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR;
-		if (has_flag(desc->misc_flags, ResourceMiscFlag::VIDEO_COMPATIBILITY_H264))
-		{
-			profile_list_info.pProfiles = &video_capability_h264.profile;
-			profile_list_info.profileCount = 1;
-			imageInfo.pNext = &profile_list_info;
-		}
-		else if (has_flag(desc->misc_flags, ResourceMiscFlag::VIDEO_COMPATIBILITY_H265))
-		{
-			profile_list_info.pProfiles = &video_capability_h265.profile;
-			profile_list_info.profileCount = 1;
-			imageInfo.pNext = &profile_list_info;
-		}
 
-#if 0
-		// Doesn't seem to be needed right now:
-		if (profile_list_info.profileCount > 0)
-		{
-			VkPhysicalDeviceVideoFormatInfoKHR video_format_info = {};
-			video_format_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR;
-			video_format_info.imageUsage = imageInfo.usage;
-			video_format_info.pNext = &profile_list_info;
-			uint32_t format_property_count = 0;
-			vulkan_check(vkGetPhysicalDeviceVideoFormatPropertiesKHR(physicalDevice, &video_format_info, &format_property_count, nullptr));
-
-			wi::vector<VkVideoFormatPropertiesKHR> video_format_properties(format_property_count);
-			for (auto& x : video_format_properties)
-			{
-				x.sType = VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR;
-			}
-			vulkan_check(vkGetPhysicalDeviceVideoFormatPropertiesKHR(physicalDevice, &video_format_info, &format_property_count, video_format_properties.data()));
-
-			assert(imageInfo.flags == 0 || (!video_format_properties.empty() && video_format_properties[0].imageCreateFlags & imageInfo.flags));
-			assert(!video_format_properties.empty() && video_format_properties[0].imageUsageFlags & imageInfo.usage);
-		}
-#endif
-
-		if (families.size() > 1)
-		{
-			imageInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-			imageInfo.queueFamilyIndexCount = (uint32_t)families.size();
-			imageInfo.pQueueFamilyIndices = families.data();
-		}
-		else
-		{
-			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-		}
-
-		switch (texture->desc.type)
-		{
-		case TextureDesc::Type::TEXTURE_1D:
-			imageInfo.imageType = VK_IMAGE_TYPE_1D;
-			break;
-		case TextureDesc::Type::TEXTURE_2D:
-			imageInfo.imageType = VK_IMAGE_TYPE_2D;
-			break;
-		case TextureDesc::Type::TEXTURE_3D:
-			imageInfo.imageType = VK_IMAGE_TYPE_3D;
-			break;
-		default:
-			assert(0);
-			break;
-		}
+		VkImageCreateInfo imageInfo = _ConvertTextureDesc(texture->desc, families.data(), (uint32_t)families.size(), profile_list_info, video_capability_h264.profile, video_capability_h265.profile);
 
 		VkResult res = VK_SUCCESS;
 
@@ -3995,9 +4126,6 @@ using namespace vulkan_internal;
 		{
 			assert(CheckCapability(GraphicsDeviceCapability::SPARSE_TEXTURE2D) || imageInfo.imageType != VK_IMAGE_TYPE_2D);
 			assert(CheckCapability(GraphicsDeviceCapability::SPARSE_TEXTURE3D) || imageInfo.imageType != VK_IMAGE_TYPE_3D);
-			imageInfo.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
-			imageInfo.flags |= VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
-			imageInfo.flags |= VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
 
 			vulkan_check(vkCreateImage(device, &imageInfo, nullptr, &internal_state->resource));
 
@@ -4152,6 +4280,20 @@ using namespace vulkan_internal;
 							&internal_state->resource
 						));
 					}
+					if (res != VK_SUCCESS)
+					{
+						// safety fallback if dedicated memory required
+						internal_state->allocation = VK_NULL_HANDLE;
+						internal_state->resource = VK_NULL_HANDLE;
+						res = vulkan_check(vmaCreateImage(
+							allocator,
+							&imageInfo,
+							&allocInfo,
+							&internal_state->resource,
+							&internal_state->allocation,
+							nullptr
+						));
+					}
 				}
 
 				if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::SHARED))
@@ -4164,7 +4306,7 @@ using namespace vulkan_internal;
 					getWin32HandleInfoKHR.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
 					getWin32HandleInfoKHR.pNext = nullptr;
 					getWin32HandleInfoKHR.memory = allocationInfo.deviceMemory;
-					getWin32HandleInfoKHR.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR;
+					getWin32HandleInfoKHR.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR;
 					res = vulkan_check(vkGetMemoryWin32HandleKHR(allocationhandler->device, &getWin32HandleInfoKHR, &texture->shared_handle));
 #elif defined(__linux__)
 					VkMemoryGetFdInfoKHR memoryGetFdInfoKHR = {};
@@ -4181,6 +4323,8 @@ using namespace vulkan_internal;
 		// Issue data copy on request:
 		if (initial_data != nullptr)
 		{
+			// shortcut: copy regions below only handle the color aspect, add per-aspect/per-plane regions if depth or planar init data is ever needed
+			assert(!IsFormatDepthSupport(desc->format) && desc->format != Format::NV12);
 			CopyAllocator::CopyCMD cmd;
 			void* mapped_data = nullptr;
 			if (desc->usage == Usage::UPLOAD)
@@ -4194,6 +4338,7 @@ using namespace vulkan_internal;
 			}
 
 			wi::vector<VkBufferImageCopy> copyRegions;
+			bool partial_init = false;
 
 			const uint32_t data_stride = GetFormatStride(desc->format);
 			const uint32_t block_size = GetFormatBlockSize(desc->format);
@@ -4214,7 +4359,9 @@ using namespace vulkan_internal;
 					const uint32_t dst_slicepitch = dst_rowpitch * num_blocks_y;
 					const uint32_t src_rowpitch = subresourceData.row_pitch;
 					const uint32_t src_slicepitch = subresourceData.slice_pitch;
-					for (uint32_t z = 0; z < depth; ++z)
+					const bool skip = subresourceData.data_ptr == nullptr; // skip initialization of this subresource
+					partial_init |= skip;
+					for (uint32_t z = 0; z < depth && !skip; ++z)
 					{
 						uint8_t* dst_slice = (uint8_t*)mapped_data + copyOffset + dst_slicepitch * z;
 						uint8_t* src_slice = (uint8_t*)subresourceData.data_ptr + src_slicepitch * z;
@@ -4228,7 +4375,7 @@ using namespace vulkan_internal;
 						}
 					}
 
-					if (cmd.IsValid())
+					if (cmd.IsValid() && !skip)
 					{
 						VkBufferImageCopy copyRegion = {};
 						copyRegion.bufferOffset = copyOffset;
@@ -4285,25 +4432,39 @@ using namespace vulkan_internal;
 
 				vkCmdPipelineBarrier2(cmd.transferCommandBuffer, &dependencyInfo);
 
-				vkCmdCopyBufferToImage(
-					cmd.transferCommandBuffer,
-					to_internal(&cmd.uploadbuffer)->resource,
-					internal_state->resource,
-					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-					(uint32_t)copyRegions.size(),
-					copyRegions.data()
-				);
+				if (!copyRegions.empty())
+				{
+					vkCmdCopyBufferToImage(
+						cmd.transferCommandBuffer,
+						to_internal(&cmd.uploadbuffer)->resource,
+						internal_state->resource,
+						VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+						(uint32_t)copyRegions.size(),
+						copyRegions.data()
+					);
+				}
 
-				copyAllocator.submit(cmd);
-
-				// Note: the copy allocator is done at this point on CPU and GPU, so transition will be safe:
 				std::swap(barrier.srcStageMask, barrier.dstStageMask);
 				barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 				barrier.newLayout = _ConvertImageLayout(texture->desc.layout);
 				barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
 				barrier.dstAccessMask = _ParseResourceState(texture->desc.layout);
-				std::scoped_lock lck(transitionLocker);
-				init_transitions.push_back(barrier);
+
+				if (partial_init)
+				{
+					barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+					barrier.dstAccessMask = 0;
+					vkCmdPipelineBarrier2(cmd.transferCommandBuffer, &dependencyInfo);
+					copyAllocator.submit(cmd);
+				}
+				else
+				{
+					copyAllocator.submit(cmd);
+
+					// Note: the copy allocator is done at this point on CPU and GPU, so transition will be safe:
+					std::scoped_lock lck(transitionLocker);
+					init_transitions.push_back(barrier);
+				}
 			}
 		}
 		else if(texture->desc.layout != ResourceState::UNDEFINED && internal_state->resource != VK_NULL_HANDLE)
@@ -4961,12 +5122,15 @@ using namespace vulkan_internal;
 		}
 		inputAssembly.primitiveRestartEnable = VK_FALSE;
 
-		pipelineInfo.pInputAssemblyState = &inputAssembly;
+		if (pso->desc.ms == nullptr)
+		{
+			pipelineInfo.pInputAssemblyState = &inputAssembly;
+		}
 
 
 		// Rasterizer:
 		rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-		rasterizer.depthClampEnable = VK_TRUE;
+		rasterizer.depthClampEnable = rs_desc.depth_clip_enable ? VK_FALSE : VK_TRUE;
 		rasterizer.rasterizerDiscardEnable = VK_FALSE;
 		rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
 		rasterizer.lineWidth = 1.0f;
@@ -5105,7 +5269,10 @@ using namespace vulkan_internal;
 		tessellationInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
 		tessellationInfo.patchControlPoints = desc->patch_control_points;
 
-		pipelineInfo.pTessellationState = &tessellationInfo;
+		if (pso->desc.hs != nullptr || pso->desc.ds != nullptr)
+		{
+			pipelineInfo.pTessellationState = &tessellationInfo;
+		}
 
 		if (pso->desc.ms == nullptr)
 		{
@@ -5244,7 +5411,10 @@ using namespace vulkan_internal;
 				vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32_t>(attributes.size());
 				vertexInputInfo.pVertexAttributeDescriptions = attributes.data();
 			}
-			pipelineInfo.pVertexInputState = &vertexInputInfo;
+			if (pso->desc.ms == nullptr)
+			{
+				pipelineInfo.pVertexInputState = &vertexInputInfo;
+			}
 
 			pipelineInfo.renderPass = VK_NULL_HANDLE; // instead we use VkPipelineRenderingCreateInfo
 
@@ -5375,10 +5545,14 @@ using namespace vulkan_internal;
 			&internal_state->sizeInfo
 		);
 
-		// Backing memory as buffer:
+		// Backing memory as buffer: [acceleration structure | scratch]
+		const VkDeviceSize scratch_alignment = std::max(
+			(VkDeviceSize)acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment,
+			(VkDeviceSize)256 // VkAccelerationStructureCreateInfoKHR::offset must be a multiple of 256
+		);
 		VkBufferCreateInfo bufferInfo = {};
 		bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bufferInfo.size = align(internal_state->sizeInfo.accelerationStructureSize, (VkDeviceSize)acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment) + std::max(internal_state->sizeInfo.buildScratchSize, internal_state->sizeInfo.updateScratchSize);
+		bufferInfo.size = align(internal_state->sizeInfo.accelerationStructureSize, scratch_alignment) + std::max(internal_state->sizeInfo.buildScratchSize, internal_state->sizeInfo.updateScratchSize);
 		bufferInfo.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
 		bufferInfo.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; // scratch
 		bufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -5388,10 +5562,11 @@ using namespace vulkan_internal;
 		VmaAllocationCreateInfo allocInfo = {};
 		allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
 
-		vulkan_check(vmaCreateBuffer(
+		vulkan_check(vmaCreateBufferWithAlignment(
 			allocationhandler->allocator,
 			&bufferInfo,
 			&allocInfo,
+			scratch_alignment,
 			&internal_state->buffer,
 			&internal_state->allocation,
 			nullptr
@@ -5420,8 +5595,9 @@ using namespace vulkan_internal;
 		VkBufferDeviceAddressInfo addressinfo = {};
 		addressinfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
 		addressinfo.buffer = internal_state->buffer;
-		internal_state->scratch_address = align(vkGetBufferDeviceAddress(device, &addressinfo) + internal_state->sizeInfo.accelerationStructureSize, (VkDeviceAddress)acceleration_structure_properties.minAccelerationStructureScratchOffsetAlignment);
-
+		const VkDeviceAddress buffer_address = vkGetBufferDeviceAddress(device, &addressinfo);
+		assert(buffer_address % scratch_alignment == 0);
+		internal_state->scratch_address = buffer_address + align(internal_state->sizeInfo.accelerationStructureSize, scratch_alignment);
 		if (desc->type == RaytracingAccelerationStructureDesc::Type::TOPLEVEL)
 		{
 			internal_state->index = allocationhandler->bindlessAccelerationStructures.allocate();
@@ -5554,6 +5730,19 @@ using namespace vulkan_internal;
 
 		if (video_decoder->desc.profile == VideoProfile::H264)
 		{
+			auto fill_vk_scaling = [](StdVideoH264ScalingLists& dst, const unsigned char lists4[6][16], const unsigned char lists8[2][64])
+			{
+				dst = {};
+				dst.scaling_list_present_mask = 0xFF;
+				dst.use_default_scaling_matrix_mask = 0;
+				for (int j = 0; j < 6; ++j)
+					for (int k = 0; k < 16; ++k)
+						dst.ScalingList4x4[j][k] = lists4[j][k];
+				for (int j = 0; j < 2; ++j)
+					for (int k = 0; k < 64; ++k)
+						dst.ScalingList8x8[j][k] = lists8[j][k];
+			};
+
 			wi::vector<StdVideoH264PictureParameterSet> pps_array_h264(desc->pps_count);
 			wi::vector<StdVideoH264ScalingLists> scalinglist_array_h264(desc->pps_count);
 			for (uint32_t i = 0; i < desc->pps_count; ++i)
@@ -5581,33 +5770,29 @@ using namespace vulkan_internal;
 				vk_pps.chroma_qp_index_offset = pps->chroma_qp_index_offset;
 				vk_pps.second_chroma_qp_index_offset = pps->second_chroma_qp_index_offset;
 
-				vk_pps.pScalingLists = &vk_scalinglist;
-				for (int j = 0; j < arraysize(pps->pic_scaling_list_present_flag); ++j)
+				vk_pps.pScalingLists = nullptr;
+				if (pps->pic_scaling_matrix_present_flag)
 				{
-					vk_scalinglist.scaling_list_present_mask |= pps->pic_scaling_list_present_flag[j] << j;
-				}
-				for (int j = 0; j < arraysize(pps->UseDefaultScalingMatrix4x4Flag); ++j)
-				{
-					vk_scalinglist.use_default_scaling_matrix_mask |= pps->UseDefaultScalingMatrix4x4Flag[j] << j;
-				}
-				for (int j = 0; j < arraysize(pps->ScalingList4x4); ++j)
-				{
-					for (int k = 0; k < arraysize(pps->ScalingList4x4[j]); ++k)
+					const h264::SPS* list_sps = nullptr;
+					for (uint32_t s = 0; s < desc->sps_count; ++s)
 					{
-						vk_scalinglist.ScalingList4x4[j][k] = (uint8_t)pps->ScalingList4x4[j][k];
+						const h264::SPS* candidate = (const h264::SPS*)desc->sps_datas + s;
+						if (candidate->seq_parameter_set_id == pps->seq_parameter_set_id)
+						{
+							list_sps = candidate;
+							break;
+						}
 					}
-				}
-				for (int j = 0; j < arraysize(pps->ScalingList8x8); ++j)
-				{
-					for (int k = 0; k < arraysize(pps->ScalingList8x8[j]); ++k)
-					{
-						vk_scalinglist.ScalingList8x8[j][k] = (uint8_t)pps->ScalingList8x8[j][k];
-					}
+					vk_scalinglist.scaling_list_present_mask = 0xFF;
+					vk_scalinglist.use_default_scaling_matrix_mask = 0;
+					h264::resolve_scaling_lists(list_sps, pps, vk_scalinglist.ScalingList4x4, vk_scalinglist.ScalingList8x8);
+					vk_pps.pScalingLists = &vk_scalinglist;
 				}
 			}
 
 			uint32_t num_reference_frames = 0;
 			wi::vector<StdVideoH264SequenceParameterSet> sps_array_h264(desc->sps_count);
+			wi::vector<StdVideoH264ScalingLists> sps_scaling_h264(desc->sps_count);
 			wi::vector<StdVideoH264SequenceParameterSetVui> vui_array_h264(desc->sps_count);
 			wi::vector<StdVideoH264HrdParameters> hrd_array_h264(desc->sps_count);
 			for (uint32_t i = 0; i < desc->sps_count; ++i)
@@ -5631,6 +5816,14 @@ using namespace vulkan_internal;
 				vk_sps.flags.frame_cropping_flag = sps->frame_cropping_flag;
 				vk_sps.flags.seq_scaling_matrix_present_flag = sps->seq_scaling_matrix_present_flag;
 				vk_sps.flags.vui_parameters_present_flag = sps->vui_parameters_present_flag;
+				if (sps->seq_scaling_matrix_present_flag)
+				{
+					StdVideoH264ScalingLists& vk_scalinglist = sps_scaling_h264[i];
+					vk_scalinglist.scaling_list_present_mask = 0xFF;
+					vk_scalinglist.use_default_scaling_matrix_mask = 0;
+					h264::resolve_scaling_lists(sps, nullptr, vk_scalinglist.ScalingList4x4, vk_scalinglist.ScalingList8x8);
+					vk_sps.pScalingLists = &sps_scaling_h264[i];
+				}
 
 				if (vk_sps.flags.vui_parameters_present_flag)
 				{
@@ -6455,6 +6648,26 @@ using namespace vulkan_internal;
 		vulkan_check(vkSetDebugUtilsObjectNameEXT(device, &info));
 	}
 
+	SizeAlignment GraphicsDevice_Vulkan::GetDeviceTextureMemoryRequirements(const TextureDesc* desc) const
+	{
+		VkVideoProfileListInfoKHR profile_list_info = {};
+		profile_list_info.sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR;
+
+		VkImageCreateInfo imageInfo = _ConvertTextureDesc(*desc, families.data(), (uint32_t)families.size(), profile_list_info, video_capability_h264.profile, video_capability_h265.profile);
+
+		VkDeviceImageMemoryRequirements device_image_memory_requirements = {};
+		device_image_memory_requirements.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS;
+		device_image_memory_requirements.pCreateInfo = &imageInfo;
+		VkMemoryRequirements2 memory_requirements2 = {};
+		memory_requirements2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+		vkGetDeviceImageMemoryRequirements(device, &device_image_memory_requirements, &memory_requirements2);
+
+		SizeAlignment ret;
+		ret.size = memory_requirements2.memoryRequirements.size;
+		ret.alignment = memory_requirements2.memoryRequirements.alignment;
+		return ret;
+	}
+
 	CommandList GraphicsDevice_Vulkan::BeginCommandList(QUEUE_TYPE queue)
 	{
 		cmd_locker.lock();
@@ -6658,7 +6871,6 @@ using namespace vulkan_internal;
 				cbSubmitInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
 				cbSubmitInfo.commandBuffer = commandlist.GetCommandBuffer();
 
-				queue.swapchain_updates = commandlist.prev_swapchains;
 				for (auto& swapchain : commandlist.prev_swapchains)
 				{
 					auto internal_state = to_internal(&swapchain);
@@ -6675,6 +6887,7 @@ using namespace vulkan_internal;
 					signalSemaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 					signalSemaphore.value = 0; // not a timeline semaphore
 
+					queue.swapchain_updates.push_back(swapchain);
 					queue.swapchains.push_back(internal_state->swapChain);
 					queue.swapchainImageIndices.push_back(internal_state->swapChainImageIndex);
 					queue.swapchainWaitSemaphores.push_back(signalSemaphore.semaphore);
@@ -6789,6 +7002,26 @@ using namespace vulkan_internal;
 		}
 
 		allocationhandler->Update(FRAMECOUNT, BUFFERCOUNT);
+
+		// Reusing completed async copies:
+		{
+			std::scoped_lock lck(copyAllocator.locker);
+			for (auto& sema : copyAllocator.async_semaphore_recycle[GetBufferIndex()]) // first free this buffer's recycleable semaphores, only after add to it!
+			{
+				copyAllocator.semaphore_pool.push_back(sema);
+			}
+			copyAllocator.async_semaphore_recycle[GetBufferIndex()].clear();
+			while (!copyAllocator.async_worklist.empty() && vkGetFenceStatus(device, copyAllocator.async_worklist.front().fence) == VK_SUCCESS)
+			{
+				for (auto& sema : copyAllocator.async_worklist.front().semaphores)
+				{
+					copyAllocator.async_semaphore_recycle[GetBufferIndex()].push_back(sema); // delayed recycling with frame buffering
+				}
+				copyAllocator.async_worklist.front().semaphores.clear();
+				copyAllocator.freelist.push_back(std::move(copyAllocator.async_worklist.front()));
+				copyAllocator.async_worklist.pop_front();
+			}
+		}
 	}
 
 	void GraphicsDevice_Vulkan::WaitForGPU() const
@@ -6797,10 +7030,6 @@ using namespace vulkan_internal;
 	}
 	void GraphicsDevice_Vulkan::ClearPipelineStateCache()
 	{
-		layout_locker.lock();
-		pso_layouts.clear();
-		layout_locker.unlock();
-
 		pipelines_global.clear();
 
 		for (auto& x : commandlists)
@@ -7070,6 +7299,180 @@ using namespace vulkan_internal;
 		}
 	}
 
+	void GraphicsDevice_Vulkan::CopyBufferAsync(const GPUBufferCopyCommand* commands, uint32_t command_count, const char* name) const
+	{
+		CopyAllocator::CopyCMD cmd = copyAllocator.allocate(0);
+
+		if (name != nullptr && debugUtils)
+		{
+			VkDebugUtilsLabelEXT label = { VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT };
+			label.pLabelName = name;
+			label.color[0] = 0.0f;
+			label.color[1] = 0.0f;
+			label.color[2] = 0.0f;
+			label.color[3] = 1.0f;
+			vkCmdBeginDebugUtilsLabelEXT(cmd.transferCommandBuffer, &label);
+		}
+
+		for (uint32_t i = 0; i < command_count; ++i)
+		{
+			const GPUBufferCopyCommand& command = commands[i];
+			auto dst_internal = to_internal(command.dst);
+			auto src_internal = to_internal(command.src);
+			VkBufferCopy copyRegion = {};
+			copyRegion.size = command.size;
+			copyRegion.srcOffset = command.src_offset;
+			copyRegion.dstOffset = command.dst_offset;
+			vkCmdCopyBuffer(
+				cmd.transferCommandBuffer,
+				src_internal->resource,
+				dst_internal->resource,
+				1,
+				&copyRegion
+			);
+		}
+
+		if (name != nullptr && debugUtils)
+		{
+			vkCmdEndDebugUtilsLabelEXT(cmd.transferCommandBuffer);
+		}
+
+		copyAllocator.submit(cmd, false);
+	}
+	void GraphicsDevice_Vulkan::CopyTextureAsync(const TextureCopyCommand* commands, uint32_t command_count, const char* name) const
+	{
+		if (command_count == 0)
+			return;
+		CopyAllocator::CopyCMD cmd = copyAllocator.allocate(0);
+
+		if (name != nullptr && debugUtils)
+		{
+			VkDebugUtilsLabelEXT label = { VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT };
+			label.pLabelName = name;
+			label.color[0] = 0.0f;
+			label.color[1] = 0.0f;
+			label.color[2] = 0.0f;
+			label.color[3] = 1.0f;
+			vkCmdBeginDebugUtilsLabelEXT(cmd.transferCommandBuffer, &label);
+		}
+
+		auto get_aspect = [](Format format) {
+			VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+			if (IsFormatDepthSupport(format))
+			{
+				aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+				if (IsFormatStencilSupport(format))
+				{
+					aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+				}
+			}
+			return aspect;
+		};
+
+		static constexpr uint32_t batch_size = 16;
+		VkImageMemoryBarrier2 barriers_before[batch_size * 2];
+		VkImageMemoryBarrier2 barriers_after[batch_size * 2];
+		VkDependencyInfo dependencyInfo = {};
+		dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+
+		for (uint32_t batch_start = 0; batch_start < command_count; batch_start += batch_size)
+		{
+			const uint32_t batch_end = std::min(command_count, batch_start + batch_size);
+			uint32_t barrier_count = 0;
+			for (uint32_t i = batch_start; i < batch_end; ++i)
+			{
+				const TextureCopyCommand& command = commands[i];
+
+				VkImageMemoryBarrier2 barrier = {};
+				barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.subresourceRange.levelCount = 1;
+				barrier.subresourceRange.layerCount = 1;
+
+				// src:
+				barrier.image = to_internal(command.src)->resource;
+				barrier.subresourceRange.aspectMask = get_aspect(command.src->desc.format);
+				barrier.subresourceRange.baseMipLevel = command.src_mip;
+				barrier.subresourceRange.baseArrayLayer = command.src_slice;
+				barrier.oldLayout = _ConvertImageLayout(command.src->desc.layout);
+				barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				barrier.srcAccessMask = 0;
+				barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+				barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+				barriers_before[barrier_count] = barrier;
+				std::swap(barrier.oldLayout, barrier.newLayout);
+				std::swap(barrier.srcStageMask, barrier.dstStageMask);
+				barrier.srcAccessMask = 0;
+				barrier.dstAccessMask = 0;
+				barriers_after[barrier_count] = barrier;
+				barrier_count++;
+
+				// dst:
+				barrier.image = to_internal(command.dst)->resource;
+				barrier.subresourceRange.aspectMask = get_aspect(command.dst->desc.format);
+				barrier.subresourceRange.baseMipLevel = command.dst_mip;
+				barrier.subresourceRange.baseArrayLayer = command.dst_slice;
+				barrier.oldLayout = _ConvertImageLayout(command.dst->desc.layout);
+				barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				barrier.srcAccessMask = 0;
+				barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+				barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+				barriers_before[barrier_count] = barrier;
+				std::swap(barrier.oldLayout, barrier.newLayout);
+				std::swap(barrier.srcStageMask, barrier.dstStageMask);
+				barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+				barrier.dstAccessMask = 0;
+				barriers_after[barrier_count] = barrier;
+				barrier_count++;
+			}
+
+			dependencyInfo.imageMemoryBarrierCount = barrier_count;
+			dependencyInfo.pImageMemoryBarriers = barriers_before;
+			vkCmdPipelineBarrier2(cmd.transferCommandBuffer, &dependencyInfo);
+
+			for (uint32_t i = batch_start; i < batch_end; ++i)
+			{
+				const TextureCopyCommand& command = commands[i];
+				const TextureDesc& src_desc = command.src->desc;
+				VkImageCopy copy = {};
+				copy.srcSubresource.aspectMask = get_aspect(src_desc.format);
+				copy.srcSubresource.mipLevel = command.src_mip;
+				copy.srcSubresource.baseArrayLayer = command.src_slice;
+				copy.srcSubresource.layerCount = 1;
+				copy.dstSubresource.aspectMask = get_aspect(command.dst->desc.format);
+				copy.dstSubresource.mipLevel = command.dst_mip;
+				copy.dstSubresource.baseArrayLayer = command.dst_slice;
+				copy.dstSubresource.layerCount = 1;
+				copy.extent.width = std::max(1u, src_desc.width >> command.src_mip);
+				copy.extent.height = std::max(1u, src_desc.height >> command.src_mip);
+				copy.extent.depth = std::max(1u, src_desc.depth >> command.src_mip);
+				vkCmdCopyImage(
+					cmd.transferCommandBuffer,
+					to_internal(command.src)->resource,
+					VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+					to_internal(command.dst)->resource,
+					VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+					1,
+					&copy
+				);
+			}
+
+			dependencyInfo.imageMemoryBarrierCount = barrier_count;
+			dependencyInfo.pImageMemoryBarriers = barriers_after;
+			vkCmdPipelineBarrier2(cmd.transferCommandBuffer, &dependencyInfo);
+		}
+
+		if (name != nullptr && debugUtils)
+		{
+			vkCmdEndDebugUtilsLabelEXT(cmd.transferCommandBuffer);
+		}
+
+		copyAllocator.submit(cmd, false);
+	}
+
 	void GraphicsDevice_Vulkan::WaitCommandList(CommandList cmd, CommandList wait_for)
 	{
 		CommandList_Vulkan& commandlist = GetCommandList(cmd);
@@ -7297,11 +7700,11 @@ using namespace vulkan_internal;
 				depth_attachment.imageView = descriptor.image_view;
 				if (image.layout == ResourceState::DEPTHSTENCIL_READONLY)
 				{
-					depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+					depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 				}
 				else
 				{
-					depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+					depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 				}
 				depth_attachment.loadOp = loadOp;
 				depth_attachment.storeOp = storeOp;
@@ -7309,18 +7712,7 @@ using namespace vulkan_internal;
 				depth = true;
 				if (IsFormatStencilSupport(desc.format))
 				{
-					stencil_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-					stencil_attachment.imageView = subresource < 0 ? internal_state->dsv.image_view : internal_state->subresources_dsv[subresource].image_view;
-					if (image.layout == ResourceState::DEPTHSTENCIL_READONLY)
-					{
-						stencil_attachment.imageLayout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
-					}
-					else
-					{
-						stencil_attachment.imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
-					}
-					stencil_attachment.loadOp = loadOp;
-					stencil_attachment.storeOp = storeOp;
+					stencil_attachment = depth_attachment;
 					stencil_attachment.clearValue.depthStencil.stencil = desc.clear.depth_stencil.stencil;
 					stencil = true;
 				}
@@ -7330,21 +7722,49 @@ using namespace vulkan_internal;
 			case RenderPassImage::Type::RESOLVE_DEPTH:
 			{
 				descriptor = subresource < 0 ? internal_state->dsv : internal_state->subresources_dsv[subresource];
-				depth_attachment.resolveImageView = descriptor.image_view;
-				stencil_attachment.resolveImageView = descriptor.image_view;
-				depth_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-				stencil_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
-				switch (image.depth_resolve_mode)
+				if (image.depth_resolve_mode != RenderPassImage::DepthResolveMode::None)
 				{
-				default:
-				case RenderPassImage::DepthResolveMode::Min:
-					depth_attachment.resolveMode = VK_RESOLVE_MODE_MIN_BIT;
-					stencil_attachment.resolveMode = VK_RESOLVE_MODE_MIN_BIT;
-					break;
-				case RenderPassImage::DepthResolveMode::Max:
-					depth_attachment.resolveMode = VK_RESOLVE_MODE_MAX_BIT;
-					stencil_attachment.resolveMode = VK_RESOLVE_MODE_MAX_BIT;
-					break;
+					depth_attachment.resolveImageView = descriptor.image_view;
+					depth_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+					if (CheckCapability(GraphicsDeviceCapability::DEPTH_RESOLVE_MIN_MAX))
+					{
+						switch (image.depth_resolve_mode)
+						{
+						default:
+						case RenderPassImage::DepthResolveMode::Min:
+							depth_attachment.resolveMode = VK_RESOLVE_MODE_MIN_BIT;
+							break;
+						case RenderPassImage::DepthResolveMode::Max:
+							depth_attachment.resolveMode = VK_RESOLVE_MODE_MAX_BIT;
+							break;
+						}
+					}
+					else
+					{
+						depth_attachment.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+					}
+				}
+				if (image.stencil_resolve_mode != RenderPassImage::StencilResolveMode::None && IsFormatStencilSupport(desc.format))
+				{
+					stencil_attachment.resolveImageView = descriptor.image_view;
+					stencil_attachment.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+					if (CheckCapability(GraphicsDeviceCapability::STENCIL_RESOLVE_MIN_MAX))
+					{
+						switch (image.stencil_resolve_mode)
+						{
+						default:
+						case RenderPassImage::StencilResolveMode::Min:
+							stencil_attachment.resolveMode = VK_RESOLVE_MODE_MIN_BIT;
+							break;
+						case RenderPassImage::StencilResolveMode::Max:
+							stencil_attachment.resolveMode = VK_RESOLVE_MODE_MAX_BIT;
+							break;
+						}
+					}
+					else
+					{
+						stencil_attachment.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+					}
 				}
 			}
 			break;
@@ -7490,8 +7910,8 @@ using namespace vulkan_internal;
 	{
 		assert(pViewports != nullptr);
 		VkViewport vp[16];
-		assert(NumViewports < arraysize(vp));
-		assert(NumViewports < properties2.properties.limits.maxViewports);
+		assert(NumViewports <= arraysize(vp));
+		assert(NumViewports <= properties2.properties.limits.maxViewports);
 		for (uint32_t i = 0; i < NumViewports; ++i)
 		{
 			vp[i].x = pViewports[i].top_left_x;
@@ -7919,7 +8339,7 @@ using namespace vulkan_internal;
 						for (uint32_t mip = 0; mip < dst_desc.mip_levels; ++mip)
 						{
 							const uint32_t src_subresource = ComputeSubresource(mip, slice, aspect, src_desc.mip_levels, src_desc.array_size);
-							const SubresourceData& src_subresourcedata = internal_state_dst->mapped_subresources[src_subresource];
+							const SubresourceData& src_subresourcedata = internal_state_src->mapped_subresources[src_subresource];
 							const uint32_t num_blocks_x = mip_width / block_size;
 							const uint32_t num_blocks_y = mip_height / block_size;
 							copy.imageExtent.width = mip_width;
@@ -8036,12 +8456,24 @@ using namespace vulkan_internal;
 				}
 				copy.dstSubresource.baseArrayLayer = 0;
 				copy.dstSubresource.layerCount = dst_desc.array_size;
-				copy.dstSubresource.mipLevel = 0;
+
+				// Copy all mips like DX12 CopyResource does (min() guards mismatched descs):
+				VkImageCopy copies[16];
+				const uint32_t mip_count = std::min(std::min(src_desc.mip_levels, dst_desc.mip_levels), (uint32_t)arraysize(copies));
+				for (uint32_t mip = 0; mip < mip_count; ++mip)
+				{
+					copies[mip] = copy;
+					copies[mip].srcSubresource.mipLevel = mip;
+					copies[mip].dstSubresource.mipLevel = mip;
+					copies[mip].extent.width = std::max(1u, copy.extent.width >> mip);
+					copies[mip].extent.height = std::max(1u, copy.extent.height >> mip);
+					copies[mip].extent.depth = std::max(1u, copy.extent.depth >> mip);
+				}
 
 				vkCmdCopyImage(commandlist.GetCommandBuffer(),
 					internal_state_src->resource, _ConvertImageLayout(ResourceState::COPY_SRC),
 					internal_state_dst->resource, _ConvertImageLayout(ResourceState::COPY_DST),
-					1, &copy
+					mip_count, copies
 				);
 			}
 			else
@@ -8050,7 +8482,7 @@ using namespace vulkan_internal;
 				VkBufferCopy copy = {};
 				copy.srcOffset = 0;
 				copy.dstOffset = 0;
-				copy.size = std::min(pSrc->mapped_size, pSrc->mapped_size);
+				copy.size = std::min(pSrc->mapped_size, pDst->mapped_size);
 
 				vkCmdCopyBuffer(commandlist.GetCommandBuffer(),
 					internal_state_src->staging_resource,
@@ -8344,7 +8776,7 @@ using namespace vulkan_internal;
 				barrierdesc.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 				barrierdesc.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 				barrierdesc.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-				barrierdesc.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+				barrierdesc.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
 
 				if (CheckCapability(GraphicsDeviceCapability::RAYTRACING))
 				{
@@ -8770,7 +9202,7 @@ using namespace vulkan_internal;
 			std_picture_info_h264.idr_pic_id = slice_header->idr_pic_id;
 			std_picture_info_h264.flags.is_intra = op->frame_type == VideoFrameType::Intra ? 1 : 0;
 			std_picture_info_h264.flags.is_reference = op->reference_priority > 0 ? 1 : 0;
-			std_picture_info_h264.flags.IdrPicFlag = (std_picture_info_h264.flags.is_intra && std_picture_info_h264.flags.is_reference) ? 1 : 0;
+			std_picture_info_h264.flags.IdrPicFlag = std_picture_info_h264.flags.is_intra ? 1 : 0;
 			std_picture_info_h264.flags.field_pic_flag = slice_header->field_pic_flag;
 			std_picture_info_h264.flags.bottom_field_flag = slice_header->bottom_field_flag;
 			std_picture_info_h264.flags.complementary_field_pair = 0;
@@ -8861,14 +9293,21 @@ using namespace vulkan_internal;
 			decode_info.pReferenceSlots = decode_info.referenceSlotCount == 0 ? nullptr : reference_slots;
 			decode_info.pSetupReferenceSlot = &reference_slot_infos[op->current_dpb];
 
-			uint32_t slice_offset = 0;
+			uint32_t fallback_offset = 0;
+			uint32_t slice_count = op->slice_count;
+			const uint32_t* slice_offsets = op->slice_offsets;
+			if (slice_count == 0 || slice_offsets == nullptr)
+			{
+				slice_count = 1;
+				slice_offsets = &fallback_offset;
+			}
 
 			// https://vulkan.lunarg.com/doc/view/1.3.239.0/windows/1.3-extensions/vkspec.html#_h_264_decoding_parameters
 			VkVideoDecodeH264PictureInfoKHR picture_info_h264 = {};
 			picture_info_h264.sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PICTURE_INFO_KHR;
 			picture_info_h264.pStdPictureInfo = &std_picture_info_h264;
-			picture_info_h264.sliceCount = 1;
-			picture_info_h264.pSliceOffsets = &slice_offset;
+			picture_info_h264.sliceCount = slice_count;
+			picture_info_h264.pSliceOffsets = slice_offsets;
 			decode_info.pNext = &picture_info_h264;
 
 			vkCmdDecodeVideoKHR(commandlist.GetCommandBuffer(), &decode_info);

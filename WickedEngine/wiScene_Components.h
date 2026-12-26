@@ -667,6 +667,7 @@ namespace wi::scene
 			DOUBLE_SIDED_SHADOW = 1 << 7,
 			BVH_ENABLED = 1 << 8,
 			QUANTIZED_POSITIONS_DISABLED = 1 << 9,
+			CLUSTER_LOD = 1 << 10,
 		};
 		// *uint32_t _flags is moved down for better struct padding...
 
@@ -724,6 +725,7 @@ namespace wi::scene
 		wi::vector<MorphTarget> morph_targets;
 
 		// Non-serialized attributes:
+		float impostorFadeDistance = FLT_MAX;
 		wi::primitive::AABB aabb;
 		wi::graphics::GPUBuffer generalBuffer; // index buffer + all static vertex buffers
 		wi::graphics::GPUBuffer streamoutBuffer; // all dynamic vertex buffers
@@ -756,6 +758,7 @@ namespace wi::scene
 		BufferView vb_mor;
 		BufferView vb_clu;
 		BufferView vb_bou;
+		BufferView vb_lod;
 		BufferView so_pos;
 		BufferView so_nor;
 		BufferView so_tan;
@@ -849,12 +852,18 @@ namespace wi::scene
 		//	This should be enabled for connecting meshes like terrain chunks if their AABB is not consistent with each other
 		constexpr void SetQuantizedPositionsDisabled(bool value) { set_flag(_flags, QUANTIZED_POSITIONS_DISABLED, value); }
 
+		// Enable continuous level of detail with a hierarchy of simplified clusters (requires mesh shaders, not used for skinned and morphed meshes)
+		//	The cluster detail is selected per frame based on screen space error, see wi::renderer::SetClusterLODErrorThreshold()
+		//	This increases cluster memory and CreateRenderData() time. CreateRenderData() must be called after changing this.
+		constexpr void SetClusterLODEnabled(bool value) { set_flag(_flags, CLUSTER_LOD, value); }
+
 		constexpr bool IsRenderable() const { return _flags & RENDERABLE; }
 		constexpr bool IsDoubleSided() const { return _flags & DOUBLE_SIDED; }
 		constexpr bool IsDoubleSidedShadow() const { return _flags & DOUBLE_SIDED_SHADOW; }
 		constexpr bool IsDynamic() const { return _flags & DYNAMIC; }
 		constexpr bool IsBVHEnabled() const { return _flags & BVH_ENABLED; }
 		constexpr bool IsQuantizedPositionsDisabled() const { return _flags & QUANTIZED_POSITIONS_DISABLED; }
+		constexpr bool IsClusterLODEnabled() const { return _flags & CLUSTER_LOD; }
 
 		constexpr float GetTessellationFactor() const { return tessellationFactor; }
 		constexpr bool IsSkinned() const { return armatureID != wi::ecs::INVALID_ENTITY; }
@@ -1165,6 +1174,10 @@ namespace wi::scene
 			static constexpr wi::graphics::Format FORMAT = wi::graphics::Format::R8G8B8A8_SNORM;
 		};
 
+		uint32_t sort_bits = 0;
+		uint32_t filterMaskDynamic = 0;
+		bool planar_refleection_request = false;
+		bool mesh_blend_request = false;
 	};
 
 	struct alignas(16) ImpostorComponent
@@ -1182,10 +1195,43 @@ namespace wi::scene
 		mutable bool render_dirty = false;
 		int textureIndex = -1;
 
+		// Light-weight impostors that are not created from ObjectComponent, only support uniform scale and vertical rotation:
+		struct StaticImpostor
+		{
+			XMFLOAT3 position = XMFLOAT3(0, 0, 0);
+			uint32_t rotationY_scale = 0; // packed half2
+
+			void Create(const XMFLOAT3& pos, float rotationY, float scale) { position = pos; rotationY_scale = wi::math::pack_half2(rotationY, scale); }
+			float GetRotationY() const { return wi::math::f16tof32(rotationY_scale); }
+			float GetScale() const { return wi::math::f16tof32(rotationY_scale >> 16u); }
+		};
+		static_assert(sizeof(StaticImpostor) == 16);
+		wi::graphics::GPUBuffer static_impostors;
+		uint32_t static_impostor_count = 0;
+
+		uint32_t GetStaticImpostorCount() const { return static_impostors.IsValid() ? std::min(static_impostor_count, uint32_t(static_impostors.desc.size / sizeof(StaticImpostor))) : 0; }
+
 		constexpr void SetDirty(bool value = true) { set_flag(_flags, DIRTY, value); }
 		constexpr bool IsDirty() const { return _flags & DIRTY; }
 
 		void Serialize(wi::Archive& archive, wi::ecs::EntitySerializer& seri);
+	};
+
+	// Occlusion query state:
+	struct OcclusionResult
+	{
+		int occlusionQueries[wi::graphics::GraphicsDevice::GetBufferCount()];
+		// occlusion result history bitfield (32 bit->32 frame history)
+		uint32_t occlusionHistory = ~0u;
+
+		constexpr bool IsOccluded() const
+		{
+			// Perform a conservative occlusion test:
+			// If it is visible in any frames in the history, it is determined visible in this frame
+			// But if all queries failed in the history, it is occluded.
+			// If it pops up for a frame after occluded, it is visible again for some frames
+			return occlusionHistory == 0;
+		}
 	};
 
 	struct alignas(32) ObjectComponent
@@ -1246,9 +1292,12 @@ namespace wi::scene
 		mutable bool wetmap_cleared = false;
 		bool mesh_blend_required = false;
 
+		mutable OcclusionResult occlusion;
+
 		// these will only be valid for a single frame:
 		uint32_t mesh_index = ~0u;
 		uint32_t sort_bits = 0;
+		uint32_t meshletCount = 0;
 
 		constexpr void SetRenderable(bool value) { set_flag(_flags, RENDERABLE, value); }
 		constexpr void SetCastShadow(bool value) { set_flag(_flags, CAST_SHADOW, value); }
@@ -1367,6 +1416,9 @@ namespace wi::scene
 		wi::primitive::AABB aabb;
 		wi::vector<ShaderTransform> boneData;
 
+		// ragdoll: bones falling far from armature original position exhibited precision issues after skinning
+		XMFLOAT3 skinningRebase = XMFLOAT3(0, 0, 0);
+
 		void Serialize(wi::Archive& archive, wi::ecs::EntitySerializer& seri);
 	};
 
@@ -1413,10 +1465,11 @@ namespace wi::scene
 		// Non-serialized attributes:
 		XMFLOAT3 position = XMFLOAT3(0, 0, 0);
 		XMFLOAT3 direction = XMFLOAT3(0, 1, 0);
-		mutable int occlusionquery = -1;
 		XMFLOAT4 rotation = XMFLOAT4(0, 0, 0, 1);
 		XMFLOAT3 scale = XMFLOAT3(1, 1, 1);
 		int maskTexDescriptor = -1;
+
+		mutable OcclusionResult occlusion;
 
 		wi::vector<wi::Resource> lensFlareRimTextures;
 
@@ -1458,6 +1511,42 @@ namespace wi::scene
 			default:
 				break;
 			}
+		}
+
+		wi::primitive::Sphere GetSphere() const
+		{
+			wi::primitive::Sphere ret;
+			switch (type)
+			{
+			case LightType::DIRECTIONAL:
+				ret.center = XMFLOAT3(0, 0, 0);
+				ret.radius = FLT_MAX;
+				break;
+			case LightType::POINT:
+			case LightType::RECTANGLE:
+				ret.center = position;
+				ret.radius = GetRange();
+				break;
+			case LightType::SPOT: {
+				// Construct a tight fitting sphere around the spotlight cone:
+				const float outerConeAngleCos = std::cos(outerConeAngle);
+				const float radius = GetRange() * 0.5f / (outerConeAngleCos * outerConeAngleCos);
+				const XMVECTOR P = XMLoadFloat3(&position) - XMVector3Normalize(XMLoadFloat3(&direction)) * radius;
+				XMStoreFloat3(&ret.center, P);
+				ret.radius = radius;
+				break;
+			}
+			default:
+				break;
+			}
+			return ret;
+		}
+		wi::primitive::AABB GetAABB() const
+		{
+			wi::primitive::Sphere sphere = GetSphere();
+			wi::primitive::AABB ret;
+			ret.createFromHalfWidth(sphere.center, XMFLOAT3(sphere.radius, sphere.radius, sphere.radius));
+			return ret;
 		}
 
 		void Serialize(wi::Archive& archive, wi::ecs::EntitySerializer& seri);
@@ -1588,6 +1677,7 @@ namespace wi::scene
 		float realtime_update_interval = 0.0f; // how often to render when realtime (in seconds, 0 = every frame)
 		std::string textureName; // if texture is coming from an asset
 		float view_distance = -1; // -1: use main camera's view distance, > 0: custom view distance
+		uint32_t filter_samplecount = 0; // filter sample count. 0 = use default
 
 		// Non-serialized attributes:
 		wi::graphics::Texture texture;
@@ -1600,16 +1690,20 @@ namespace wi::scene
 		mutable bool first_render = true; // true until first render completes
 		mutable float realtime_time_accumulator = 0.0f; // tracks time since last render for realtime probes
 
+		mutable OcclusionResult occlusion;
+
 		constexpr void SetDirty(bool value = true) { set_flag(_flags, DIRTY, value); if (value) { DeleteResource(); } }
 		constexpr void SetRealTime(bool value) { set_flag(_flags, REALTIME, value); }
 		constexpr void SetMSAA(bool value) { set_flag(_flags, MSAA, value); SetDirty(); }
 		constexpr void SetUpdateInterval(float value) { realtime_update_interval = std::max(0.0f, value); }
+		constexpr void SetFilterSampleCount(uint32_t value) { if (filter_samplecount != value) SetDirty(); filter_samplecount = value; }
 
 		constexpr bool IsDirty() const { return _flags & DIRTY; }
 		constexpr bool IsRealTime() const { return _flags & REALTIME; }
 		constexpr bool IsMSAA() const { return _flags & MSAA; }
 		constexpr uint32_t GetSampleCount() const { return IsMSAA() ? envmapMSAASampleCount : 1; }
 		bool ShouldRenderThisFrame() const { return !IsRealTime() || first_render || (realtime_update_interval <= 0.0f) || (realtime_time_accumulator >= realtime_update_interval); }
+		constexpr uint32_t GetFilterSampleCount() const { return filter_samplecount; }
 
 		size_t GetMemorySizeInBytes() const;
 		constexpr float GetRealtimeUpdateInterval() const { return realtime_update_interval; }
@@ -1672,6 +1766,8 @@ namespace wi::scene
 		float range;
 		XMFLOAT4X4 world;
 		XMFLOAT4 texMulAdd;
+
+		mutable OcclusionResult occlusion;
 
 		wi::Resource texture;
 		wi::Resource normal;
@@ -1947,7 +2043,6 @@ namespace wi::scene
 		wi::Resource volumetricCloudsWeatherMapFirst;
 		wi::Resource volumetricCloudsWeatherMapSecond;
 		XMFLOAT4 stars_rotation_quaternion = XMFLOAT4(0, 0, 0, 1);
-		uint32_t most_important_light_index = ~0u;
 
 		void Serialize(wi::Archive& archive, wi::ecs::EntitySerializer& seri);
 	};
@@ -1994,6 +2089,7 @@ namespace wi::scene
 		wi::Resource videoResource;
 		wi::video::VideoInstance videoinstance;
 		float currentTimer = 0; // The current playback timer is reflected in this
+		float volume = 1;
 
 		constexpr bool IsPlaying() const { return _flags & PLAYING; }
 		constexpr bool IsLooped() const { return _flags & LOOPED; }
@@ -2028,6 +2124,9 @@ namespace wi::scene
 		// Non-serialized attributes:
 		bool use_target_position = false;
 		XMFLOAT3 target_position = XMFLOAT3(0, 0, 0);
+		XMFLOAT3 target_normal = XMFLOAT3(0, 1, 0);
+		float normal_align_weight = 0.0f;
+		float target_y_offset = 0.0f;
 
 		constexpr void SetDisabled(bool value = true) { set_flag(_flags, DISABLED, value); }
 		constexpr bool IsDisabled() const { return _flags & DISABLED; }
@@ -2057,8 +2156,11 @@ namespace wi::scene
 		XMFLOAT3 prevTail = {};
 		float hitRadius = 0; // serialized but moved down here for better alignment
 		XMFLOAT3 currentTail = {};
-		float padding = 0;
+		float limitAngle = 0; // serialized: cone angle limit in radians (0 = unlimited)
 		XMFLOAT3 boneAxis = {};
+		float stretchiness = 0; // serialized: elastic stretch-squish factor (0 = rigid, >0 = soft)
+		XMFLOAT3 prevRoot = {};
+		float inertia = 1.0f; // serialized: world-space inertia factor (1 = full world space, 0 = local translation space)
 
 		// These are maintained for top-down chained update by spring dependency system:
 		wi::vector<SpringComponent*> children;
@@ -2102,7 +2204,7 @@ namespace wi::scene
 			Capsule,
 			Plane,
 		};
-		Shape shape;
+		Shape shape = Shape::Sphere;
 
 		float radius = 0;
 		float padding0 = 0;
@@ -2760,7 +2862,7 @@ namespace wi::scene
 		MeshComponent::COMPUTE_NORMALS prev_fill_normals_mode = MeshComponent::COMPUTE_NORMALS_SMOOTH;
 		int prev_mesh_generation_subdivision = 0;
 		int prev_mesh_generation_vertical_subdivision = 0;
-		int prev_mesh_generation_nodes = 0;
+		int prev_nodes = 0;
 		mutable float prev_terrain_modifier_amount = 0;
 		mutable float prev_terrain_pushdown = 0;
 		mutable float prev_terrain_texture_falloff = 0;

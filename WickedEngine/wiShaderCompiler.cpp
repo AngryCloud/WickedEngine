@@ -74,11 +74,19 @@ namespace wi::shadercompiler
 #endif // SHADERCOMPILER_XBOX_INCLUDED
 			const std::string library = "dxcompiler" + modifier + ".dll";
 			HMODULE dxcompiler = wiLoadLibrary(library.c_str());
-#elif defined(PLATFORM_LINUX)
-			const std::string library = "./libdxcompiler" + modifier + ".so";
-			HMODULE dxcompiler = wiLoadLibrary(library.c_str());
-#elif defined(PLATFORM_APPLE)
-			const std::string library = "./libdxcompiler" + modifier + ".dylib";
+#elif defined(PLATFORM_LINUX) || defined(PLATFORM_APPLE)
+			// Resolve relative to the running executable's own directory, matching how the
+			// Windows branch above already resolves dxcompiler.dll through the normal DLL
+			// search order (which includes the launching executable's directory). A bare
+			// "./" is relative to the process's current working directory, not the
+			// executable's location, so launching from any other directory failed to find
+			// the library.
+			const std::string library_dir = wi::helper::GetDirectoryFromPath(wi::helper::GetExecutablePath());
+#if defined(PLATFORM_LINUX)
+			const std::string library = library_dir + "libdxcompiler" + modifier + ".so";
+#else
+			const std::string library = library_dir + "libdxcompiler" + modifier + ".dylib";
+#endif
 			HMODULE dxcompiler = wiLoadLibrary(library.c_str());
 #endif
 			if (dxcompiler != nullptr)
@@ -165,7 +173,7 @@ namespace wi::shadercompiler
 			//L"-flegacy-macro-expansion",
 			//L"-no-legacy-cbuf-layout",
 			//L"-pack-optimized", // this has problem with tessellation shaders: https://github.com/microsoft/DirectXShaderCompiler/issues/3362
-			//L"-all-resources-bound",
+			L"-all-resources-bound",
 			//L"-Gis", // Force IEEE strictness
 			//L"-Gec", // Enable backward compatibility mode
 			//L"-Ges", // Enable strict mode
@@ -194,12 +202,15 @@ namespace wi::shadercompiler
 			{
 				args.push_back(L"-Qstrip_reflect"); // only valid in HLSL6 compiler
 			}
+			args.push_back(L"-Wno-ignored-attributes"); // silence vulkan attribute warnings
 			break;
 		case ShaderFormat::SPIRV:
 			args.push_back(L"-spirv");
 			args.push_back(L"-fspv-target-env=vulkan1.3");
 			args.push_back(L"-fvk-use-dx-layout");
 			args.push_back(L"-fvk-use-dx-position-w");
+			args.push_back(L"-fspv-use-unknown-image-format");
+			args.push_back(L"-fspv-reduce-load-size");
 			args.push_back(L"-fvk-b-shift"); args.push_back(std::to_wstring((int)wi::graphics::GraphicsDevice_Vulkan::VULKAN_BINDING_SHIFT_B)); args.push_back(L"0");
 			args.push_back(L"-fvk-t-shift"); args.push_back(std::to_wstring((int)wi::graphics::GraphicsDevice_Vulkan::VULKAN_BINDING_SHIFT_T)); args.push_back(L"0");
 			args.push_back(L"-fvk-u-shift"); args.push_back(std::to_wstring((int)wi::graphics::GraphicsDevice_Vulkan::VULKAN_BINDING_SHIFT_U)); args.push_back(L"0");
@@ -218,9 +229,13 @@ namespace wi::shadercompiler
 			args.push_back(L"-D"); args.push_back(L"DESCRIPTOR_SET_BINDLESS_STORAGE_TEXEL_BUFFER=" + std::to_wstring((int)wi::graphics::GraphicsDevice_Vulkan::DESCRIPTOR_SET_BINDLESS_STORAGE_TEXEL_BUFFER));
 			args.push_back(L"-D"); args.push_back(L"DESCRIPTOR_SET_BINDLESS_ACCELERATION_STRUCTURE=" + std::to_wstring((int)wi::graphics::GraphicsDevice_Vulkan::DESCRIPTOR_SET_BINDLESS_ACCELERATION_STRUCTURE));
 
+			args.push_back(L"-Vd"); // compiler issue
+
 			break;
 		case ShaderFormat::METAL:
 			args.push_back(L"-D"); args.push_back(L"__metal__");
+			args.push_back(L"-enable-16bit-types");
+			args.push_back(L"-Wno-ignored-attributes"); // silence vulkan attribute warnings
 			break;
 		default:
 			assert(0);
@@ -640,7 +655,6 @@ namespace wi::shadercompiler
 					LINK_IR(IRCompilerDestroy)
 					LINK_IR(IRRootSignatureCreateFromDescriptor)
 					LINK_IR(IRCompilerSetGlobalRootSignature)
-					LINK_IR(IRCompilerEnableGeometryAndTessellationEmulation)
 					//LINK_IR(IRRootSignatureDestroy)
 					
 					static IRDescriptorRange1 binding_resources[] =
@@ -804,13 +818,6 @@ namespace wi::shadercompiler
 							assert(success);
 							reflection_append.needs_draw_params = vs_info.info_1_0.needs_draw_params ? 1 : 0;
 							reflection_append.vertex_output_size_in_bytes = vs_info.info_1_0.vertex_output_size_in_bytes;
-						}
-						if (input.stage == ShaderStage::GS)
-						{
-							IRVersionedGSInfo gs_info = {};
-							success = IRShaderReflectionCopyGeometryInfo(reflection, IRReflectionVersion_1_0, &gs_info);
-							assert(success);
-							reflection_append.max_input_primitives_per_mesh_threadgroup = gs_info.info_1_0.max_input_primitives_per_mesh_threadgroup;
 						}
 						if (input.stage == ShaderStage::CS)
 						{

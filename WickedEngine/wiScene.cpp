@@ -105,9 +105,10 @@ namespace wi::scene
 	void Scene::Update(float dt)
 	{
 		GraphicsDevice* device = wi::graphics::GetDevice();
-		cpu_gpu_mapped_resource_index = GetDevice()->GetBufferIndex(); // this is now saved so that the renderer knows the last resource index that the scene was updated with
+		cpu_gpu_mapped_resource_index = device->GetBufferIndex(); // this is now saved so that the renderer knows the last resource index that the scene was updated with
 		this->dt = dt;
 		time += dt;
+		const bool UMA = device->CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA); // Using this to determine whether upload buffers will be bound directly for Unified Memory Architecture GPU or it's better to copy them to DEFAULT
 
 		wi::jobsystem::context ctx;
 
@@ -132,6 +133,43 @@ namespace wi::scene
 				terrain.scene = this;
 				terrain.Generation_Update(camera);
 			}
+		}
+
+		// voxel grid upload kick off (after script update):
+		wi::jobsystem::context voxel_gpu_ctx;
+		uint64_t voxel_gpu_size = 0;
+		if (voxel_grids.GetCount() > 0 && wi::renderer::GetDDGIEnabled()) // NOTE: right now only DDGI uses the voxel grid so I skip uploading it if not active
+		{
+			VoxelGrid& voxelgrid = voxel_grids[0];
+			voxel_gpu_size = voxelgrid.voxels.size() * sizeof(uint64_t);
+			if (!UMA && voxelgrid_gpu[cpu_gpu_mapped_resource_index].desc.size < voxel_gpu_size)
+			{
+				GPUBufferDesc desc;
+				desc.size = voxel_gpu_size;
+				desc.bind_flags = BindFlag::SHADER_RESOURCE;
+				desc.misc_flags = ResourceMiscFlag::BUFFER_RAW;
+				device->CreateBuffer(&desc, nullptr, &voxelgrid_gpu[cpu_gpu_mapped_resource_index]);
+				device->SetName(&voxelgrid_gpu[cpu_gpu_mapped_resource_index], "voxelgrid_gpu");
+			}
+			if (voxelgrid_gpu_upload[cpu_gpu_mapped_resource_index].desc.size < voxel_gpu_size)
+			{
+				GPUBufferDesc desc;
+				desc.usage = Usage::UPLOAD;
+				desc.size = voxel_gpu_size;
+				if (UMA)
+				{
+					desc.bind_flags = BindFlag::SHADER_RESOURCE;
+					desc.misc_flags = ResourceMiscFlag::BUFFER_RAW;
+				}
+				device->CreateBuffer(&desc, nullptr, &voxelgrid_gpu_upload[cpu_gpu_mapped_resource_index]);
+				device->SetName(&voxelgrid_gpu_upload[cpu_gpu_mapped_resource_index], "voxelgrid_gpu_upload");
+			}
+			wi::jobsystem::Execute(voxel_gpu_ctx, [this, voxel_gpu_size](wi::jobsystem::JobArgs args) {
+				ScopedCPUProfiling("Voxel copy to GPU buffer");
+				const uint64_t* voxel_cpu_src = voxel_grids[0].voxels.data();
+				uint64_t* voxel_gpu_dst = (uint64_t*)voxelgrid_gpu_upload[cpu_gpu_mapped_resource_index].mapped_data;
+				std::memcpy(voxel_gpu_dst, voxel_cpu_src, voxel_gpu_size);
+			});
 		}
 
 		// count colliders in background thread before procedural anim system
@@ -162,13 +200,16 @@ namespace wi::scene
 			desc.stride = sizeof(ShaderMeshInstance);
 			desc.alignment = alignof(ShaderMeshInstance);
 			desc.size = desc.stride * instanceArraySize * 2; // *2 to grow fast
-			desc.bind_flags = BindFlag::SHADER_RESOURCE;
+			desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
 			desc.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
-			if (!device->CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA))
+			if (!UMA)
 			{
 				// Non-UMA: separate Default usage buffer
-				device->CreateBuffer(&desc, nullptr, &instanceBuffer);
-				device->SetName(&instanceBuffer, "Scene::instanceBuffer");
+				for (int i = 0; i < arraysize(instanceBuffer); ++i)
+				{
+					device->CreateBuffer(&desc, nullptr, &instanceBuffer[i]);
+					device->SetName(&instanceBuffer[i], "Scene::instanceBuffer");
+				}
 
 				// Upload buffer shouldn't be used by shaders with Non-UMA:
 				desc.bind_flags = BindFlag::NONE;
@@ -203,11 +244,14 @@ namespace wi::scene
 			desc.size = desc.stride * materialArraySize * 2; // *2 to grow fast
 			desc.bind_flags = BindFlag::SHADER_RESOURCE;
 			desc.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
-			if (!device->CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA))
+			if (!UMA)
 			{
 				// Non-UMA: separate Default usage buffer
-				device->CreateBuffer(&desc, nullptr, &materialBuffer);
-				device->SetName(&materialBuffer, "Scene::materialBuffer");
+				for (int i = 0; i < arraysize(materialBuffer); ++i)
+				{
+					device->CreateBuffer(&desc, nullptr, &materialBuffer[i]);
+					device->SetName(&materialBuffer[i], "Scene::materialBuffer");
+				}
 
 				// Upload buffer shouldn't be used by shaders with Non-UMA:
 				desc.bind_flags = BindFlag::NONE;
@@ -249,7 +293,7 @@ namespace wi::scene
 		// Occlusion culling read:
 		if(wi::renderer::GetOcclusionCullingEnabled() && !wi::renderer::GetFreezeCullingCameraEnabled())
 		{
-			uint32_t minQueryCount = uint32_t(objects.GetCount() + lights.GetCount() + 1); // +1: ocean (don't know for sure if it exists yet before weather update)
+			uint32_t minQueryCount = uint32_t(objects.GetCount() + lights.GetCount() + decals.GetCount() + probes.GetCount()  + hairs.GetCount() + 1); // +1: ocean (don't know for sure if it exists yet before weather update)
 			if (queryHeap.desc.query_count < minQueryCount)
 			{
 				GPUQueryHeapDesc desc;
@@ -267,15 +311,6 @@ namespace wi::scene
 					success = device->CreateBuffer(&bd, nullptr, &queryResultBuffer[i]);
 					assert(success);
 					device->SetName(&queryResultBuffer[i], "Scene::queryResultBuffer");
-				}
-
-				if (device->CheckCapability(GraphicsDeviceCapability::PREDICATION))
-				{
-					bd.usage = Usage::DEFAULT;
-					bd.misc_flags |= ResourceMiscFlag::PREDICATION;
-					success = device->CreateBuffer(&bd, nullptr, &queryPredicationBuffer);
-					assert(success);
-					device->SetName(&queryPredicationBuffer, "Scene::queryPredicationBuffer");
 				}
 			}
 
@@ -315,11 +350,9 @@ namespace wi::scene
 
 			wi::jobsystem::Execute(ctx, [&](wi::jobsystem::JobArgs args) {
 				// Must not keep inactive instances, so init them for safety:
-				ShaderMeshInstance inst;
-				inst.init();
 				for (uint32_t i = 0; i < instanceArraySize; ++i)
 				{
-					std::memcpy(instanceArrayMapped + i, &inst, sizeof(inst));
+					std::memcpy(instanceArrayMapped + i, &shader_mesh_instance_null, sizeof(shader_mesh_instance_null));
 				}
 			});
 		}
@@ -394,11 +427,14 @@ namespace wi::scene
 			desc.size = desc.stride * geometryArraySize * 2; // *2 to grow fast
 			desc.bind_flags = BindFlag::SHADER_RESOURCE;
 			desc.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
-			if (!device->CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA))
+			if (!UMA)
 			{
 				// Non-UMA: separate Default usage buffer
-				device->CreateBuffer(&desc, nullptr, &geometryBuffer);
-				device->SetName(&geometryBuffer, "Scene::geometryBuffer");
+				for (int i = 0; i < arraysize(geometryBuffer); ++i)
+				{
+					device->CreateBuffer(&desc, nullptr, &geometryBuffer[i]);
+					device->SetName(&geometryBuffer[i], "Scene::geometryBuffer");
+				}
 
 				// Upload buffer shouldn't be used by shaders with Non-UMA:
 				desc.bind_flags = BindFlag::NONE;
@@ -423,11 +459,14 @@ namespace wi::scene
 			desc.size = skinningDataSize * 2; // *2 to grow fast
 			desc.bind_flags = BindFlag::SHADER_RESOURCE;
 			desc.misc_flags = ResourceMiscFlag::BUFFER_RAW;
-			if (!device->CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA))
+			if (!UMA)
 			{
 				// Non-UMA: separate Default usage buffer
-				device->CreateBuffer(&desc, nullptr, &skinningBuffer);
-				device->SetName(&skinningBuffer, "Scene::skinningBuffer");
+				for (int i = 0; i < arraysize(skinningBuffer); ++i)
+				{
+					device->CreateBuffer(&desc, nullptr, &skinningBuffer[i]);
+					device->SetName(&skinningBuffer[i], "Scene::skinningBuffer");
+				}
 
 				// Upload buffer shouldn't be used by shaders with Non-UMA:
 				desc.bind_flags = BindFlag::NONE;
@@ -498,20 +537,6 @@ namespace wi::scene
 		for (auto& group_bound : parallel_bounds)
 		{
 			bounds = AABB::Merge(bounds, group_bound);
-		}
-
-		// Meshlet buffer:
-		uint32_t meshletCount = meshletAllocator.load();
-		if(meshletBuffer.desc.size < meshletCount * sizeof(ShaderMeshlet))
-		{
-			GPUBufferDesc desc;
-			desc.stride = sizeof(ShaderMeshlet);
-			desc.size = desc.stride * meshletCount * 2; // *2 to grow fast
-			desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
-			desc.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
-			bool success = device->CreateBuffer(&desc, nullptr, &meshletBuffer);
-			assert(success);
-			device->SetName(&meshletBuffer, "meshletBuffer");
 		}
 
 		if (IsAccelerationStructureUpdateRequested())
@@ -811,91 +836,6 @@ namespace wi::scene
 			vxgi.clipmap_to_update = (vxgi.clipmap_to_update + 1) % VXGI_CLIPMAP_COUNT;
 		}
 
-		if (impostors.GetCount() > 0 && objects.GetCount() > 0)
-		{
-			impostor_ib_format = GetIndexBufferFormatRaw((uint32_t)objects.GetCount() * 4);
-
-			if (allocated_impostor_capacity < objects.GetCount())
-			{
-				allocated_impostor_capacity = uint32_t(objects.GetCount() * 2); // *2 to grow fast
-
-				GPUBufferDesc desc;
-				desc.usage = Usage::DEFAULT;
-				desc.bind_flags = BindFlag::INDEX_BUFFER | BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
-				desc.misc_flags = ResourceMiscFlag::BUFFER_RAW | ResourceMiscFlag::TYPED_FORMAT_CASTING | ResourceMiscFlag::INDIRECT_ARGS | ResourceMiscFlag::NO_DEFAULT_DESCRIPTORS;
-
-				const uint64_t alignment =
-					device->GetMinOffsetAlignment(&desc) *
-					sizeof(IndirectDrawArgsIndexedInstanced) // additional alignment
-					;
-
-				desc.size =
-					align((uint64_t)sizeof(IndirectDrawArgsIndexedInstanced), alignment) +	// indirect args
-					align(uint64_t(allocated_impostor_capacity * sizeof(uint) * 6), alignment) +	// indices (must overestimate here for 32-bit indices, because we create 16 bit and 32 bit descriptors)
-					align(uint64_t(allocated_impostor_capacity * sizeof(MeshComponent::Vertex_POS32W) * 4), alignment) +	// vertices
-					align(uint64_t(allocated_impostor_capacity * sizeof(MeshComponent::Vertex_NOR) * 4), alignment) +	// vertices
-					align(uint64_t(allocated_impostor_capacity * sizeof(uint2)), alignment)		// impostordata
-				;
-				device->CreateBufferZeroed(&desc, &impostorBuffer);
-				device->SetName(&impostorBuffer, "impostorBuffer");
-
-				uint64_t buffer_offset = 0ull;
-
-				const uint32_t indirect_stride = sizeof(IndirectDrawArgsIndexedInstanced);
-				buffer_offset = align(buffer_offset, alignment);
-				impostor_indirect.offset = buffer_offset;
-				impostor_indirect.size = sizeof(IndirectDrawArgsIndexedInstanced);
-				impostor_indirect.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_indirect.offset, impostor_indirect.size, nullptr, &indirect_stride);
-				buffer_offset += impostor_indirect.size;
-
-				buffer_offset = align(buffer_offset, alignment);
-				Format format32 = Format::R32_UINT;
-				Format format16 = Format::R16_UINT;
-				impostor_ib32.offset = buffer_offset;
-				impostor_ib32.size = allocated_impostor_capacity * sizeof(uint32_t) * 6;
-				impostor_ib16.offset = buffer_offset;
-				impostor_ib16.size = allocated_impostor_capacity * sizeof(uint16_t) * 6;
-				impostor_ib32.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_ib32.offset, impostor_ib32.size, &format32);
-				impostor_ib32.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_ib32.offset, impostor_ib32.size, &format32);
-				impostor_ib32.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_ib32.subresource_srv);
-				impostor_ib32.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_ib32.subresource_uav);
-				buffer_offset += impostor_ib32.size;
-
-				impostor_ib16.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_ib16.offset, impostor_ib16.size, &format16);
-				impostor_ib16.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_ib16.offset, impostor_ib16.size, &format16);
-				impostor_ib16.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_ib16.subresource_srv);
-				impostor_ib16.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_ib16.subresource_uav);
-
-				buffer_offset = align(buffer_offset, alignment);
-				impostor_vb_pos.offset = buffer_offset;
-				impostor_vb_pos.size = allocated_impostor_capacity * sizeof(MeshComponent::Vertex_POS32W) * 4;
-				impostor_vb_pos.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_vb_pos.offset, impostor_vb_pos.size, &MeshComponent::Vertex_POS32W::FORMAT);
-				impostor_vb_pos.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_vb_pos.offset, impostor_vb_pos.size, &MeshComponent::Vertex_POS32W::FORMAT); // can't have RGB32F format for UAV!
-				impostor_vb_pos.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_vb_pos.subresource_srv);
-				impostor_vb_pos.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_vb_pos.subresource_uav);
-				buffer_offset += impostor_vb_pos.size;
-
-				buffer_offset = align(buffer_offset, alignment);
-				impostor_vb_nor.offset = buffer_offset;
-				impostor_vb_nor.size = allocated_impostor_capacity * sizeof(MeshComponent::Vertex_NOR) * 4;
-				impostor_vb_nor.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_vb_nor.offset, impostor_vb_nor.size, &MeshComponent::Vertex_NOR::FORMAT);
-				impostor_vb_nor.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_vb_nor.offset, impostor_vb_nor.size, &MeshComponent::Vertex_NOR::FORMAT);
-				impostor_vb_nor.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_vb_nor.subresource_srv);
-				impostor_vb_nor.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_vb_nor.subresource_uav);
-				buffer_offset += impostor_vb_nor.size;
-
-				buffer_offset = align(buffer_offset, alignment);
-				impostor_data.offset = buffer_offset;
-				impostor_data.size = allocated_impostor_capacity * sizeof(uint2);
-				impostor_data.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_data.offset, impostor_data.size);
-				impostor_data.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_data.offset, impostor_data.size);
-				impostor_data.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_data.subresource_srv);
-				impostor_data.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_data.subresource_uav);
-				buffer_offset += impostor_data.size;
-
-			}
-		}
-
 		// VXGI volume update:
 		//	Note: this is using camera that the scene is associated with
 		{
@@ -963,7 +903,7 @@ namespace wi::scene
 		}
 
 		// Shader scene resources:
-		if (device->CheckCapability(GraphicsDeviceCapability::CACHE_COHERENT_UMA))
+		if (UMA)
 		{
 			shaderscene.instancebuffer = device->GetDescriptorIndex(&instanceUploadBuffer[cpu_gpu_mapped_resource_index], SubresourceType::SRV);
 			shaderscene.geometrybuffer = device->GetDescriptorIndex(&geometryUploadBuffer[cpu_gpu_mapped_resource_index], SubresourceType::SRV);
@@ -971,14 +911,13 @@ namespace wi::scene
 		}
 		else
 		{
-			shaderscene.instancebuffer = device->GetDescriptorIndex(&instanceBuffer, SubresourceType::SRV);
-			shaderscene.geometrybuffer = device->GetDescriptorIndex(&geometryBuffer, SubresourceType::SRV);
-			shaderscene.materialbuffer = device->GetDescriptorIndex(&materialBuffer, SubresourceType::SRV);
+			shaderscene.instancebuffer = device->GetDescriptorIndex(&instanceBuffer[cpu_gpu_mapped_resource_index], SubresourceType::SRV);
+			shaderscene.geometrybuffer = device->GetDescriptorIndex(&geometryBuffer[cpu_gpu_mapped_resource_index], SubresourceType::SRV);
+			shaderscene.materialbuffer = device->GetDescriptorIndex(&materialBuffer[cpu_gpu_mapped_resource_index], SubresourceType::SRV);
 		}
 		shaderscene.instanceCount = (uint)instanceArraySize;
 		shaderscene.geometryCount = (uint)geometryArraySize;
 		shaderscene.materialCount = (uint)materialArraySize;
-		shaderscene.meshletbuffer = device->GetDescriptorIndex(&meshletBuffer, SubresourceType::SRV);
 		shaderscene.texturestreamingbuffer = device->GetDescriptorIndex(&textureStreamingFeedbackBuffer, SubresourceType::UAV);
 		if (weather.skyMap.IsValid())
 		{
@@ -993,14 +932,17 @@ namespace wi::scene
 		if (probes.GetCount() > 0 && probes[0].texture.IsValid())
 		{
 			shaderscene.globalprobe = device->GetDescriptorIndex(&probes[0].texture, SubresourceType::SRV);
+			shaderscene.globalprobe_mipcount16f = wi::math::f32tof16(float(probes[0].texture.desc.mip_levels));
 		}
 		else if (global_dynamic_probe.texture.IsValid())
 		{
 			shaderscene.globalprobe = device->GetDescriptorIndex(&global_dynamic_probe.texture, SubresourceType::SRV);
+			shaderscene.globalprobe_mipcount16f = wi::math::f32tof16(float(global_dynamic_probe.texture.desc.mip_levels));
 		}
 		else
 		{
 			shaderscene.globalprobe = -1;
+			shaderscene.globalprobe_mipcount16f = 0;
 		}
 
 		shaderscene.impostorInstanceOffset = impostorInstanceOffset;
@@ -1020,7 +962,6 @@ namespace wi::scene
 
 		shaderscene.weather.sun_color = wi::math::pack_half3(weather.sunColor);
 		shaderscene.weather.sun_direction = wi::math::pack_half3(weather.sunDirection);
-		shaderscene.weather.most_important_light_index = weather.most_important_light_index;
 		shaderscene.weather.ambient = wi::math::pack_half3(weather.ambient);
 		shaderscene.weather.sky_rotation_sin = std::sin(weather.sky_rotation);
 		shaderscene.weather.sky_rotation_cos = std::cos(weather.sky_rotation);
@@ -1074,6 +1015,23 @@ namespace wi::scene
 		shaderscene.ddgi.cell_size_rcp.z = 1.0f / shaderscene.ddgi.cell_size.z;
 		shaderscene.ddgi.max_distance = std::max(shaderscene.ddgi.cell_size.x, std::max(shaderscene.ddgi.cell_size.y, shaderscene.ddgi.cell_size.z)) * 1.5f;
 
+		// Expose the surfel GI cache to shaders that gather it outside the
+		// surfel passes (the forward transparent/water path via
+		// SampleSurfelGI). Only the read side of the cache is needed here; -1
+		// when surfel GI is inactive so the sampler's guard skips it.
+		if (surfelgi.surfelBuffer.IsValid())
+		{
+			shaderscene.surfelgi.buffer = device->GetDescriptorIndex(&surfelgi.surfelBuffer, SubresourceType::SRV);
+			shaderscene.surfelgi.gridbuffer = device->GetDescriptorIndex(&surfelgi.gridBuffer, SubresourceType::SRV);
+			shaderscene.surfelgi.cellbuffer = device->GetDescriptorIndex(&surfelgi.cellBuffer, SubresourceType::SRV);
+		}
+		else
+		{
+			shaderscene.surfelgi.buffer = -1;
+			shaderscene.surfelgi.gridbuffer = -1;
+			shaderscene.surfelgi.cellbuffer = -1;
+		}
+
 		shaderscene.terrain.init();
 		if (terrains.GetCount() > 0)
 		{
@@ -1084,17 +1042,14 @@ namespace wi::scene
 		if (voxel_grids.GetCount() > 0)
 		{
 			VoxelGrid& voxelgrid = voxel_grids[0];
-			const uint64_t required_size = voxelgrid.voxels.size() * sizeof(uint64_t);
-			if (voxelgrid_gpu.desc.size < required_size)
+			if (UMA)
 			{
-				GPUBufferDesc desc;
-				desc.size = required_size;
-				desc.bind_flags = BindFlag::SHADER_RESOURCE;
-				desc.misc_flags = ResourceMiscFlag::BUFFER_RAW;
-				device->CreateBuffer(&desc, nullptr, &voxelgrid_gpu);
-				device->SetName(&voxelgrid_gpu, "voxelgrid_gpu");
+				shaderscene.voxelgrid.buffer = device->GetDescriptorIndex(&voxelgrid_gpu_upload[cpu_gpu_mapped_resource_index], SubresourceType::SRV);
 			}
-			shaderscene.voxelgrid.buffer = device->GetDescriptorIndex(&voxelgrid_gpu, SubresourceType::SRV);
+			else
+			{
+				shaderscene.voxelgrid.buffer = device->GetDescriptorIndex(&voxelgrid_gpu[cpu_gpu_mapped_resource_index], SubresourceType::SRV);
+			}
 			shaderscene.voxelgrid.resolution = voxelgrid.resolution;
 			shaderscene.voxelgrid.resolution_div4 = voxelgrid.resolution_div4;
 			shaderscene.voxelgrid.resolution_rcp = voxelgrid.resolution_rcp;
@@ -1102,6 +1057,64 @@ namespace wi::scene
 			shaderscene.voxelgrid.voxelSize = voxelgrid.voxelSize;
 			shaderscene.voxelgrid.voxelSize_rcp = voxelgrid.voxelSize_rcp;
 		}
+
+		// Note: with the CopyBufferAsync we also have to double buffer the dedicated GPU memory buffers as the async copy will be kicked with frame overlap
+		StackVector<GPUBufferCopyCommand, 8> async_buffer_uploads;
+		if (instanceArraySize > 0 && instanceBuffer[cpu_gpu_mapped_resource_index].IsValid())
+		{
+			GPUBufferCopyCommand& command = async_buffer_uploads.emplace_back();
+			command.dst = &instanceBuffer[cpu_gpu_mapped_resource_index];
+			command.src = &instanceUploadBuffer[cpu_gpu_mapped_resource_index];
+			command.size = instanceArraySize * sizeof(ShaderMeshInstance);
+		}
+		if (materialArraySize > 0 && materialBuffer[cpu_gpu_mapped_resource_index].IsValid())
+		{
+			GPUBufferCopyCommand& command = async_buffer_uploads.emplace_back();
+			command.dst = &materialBuffer[cpu_gpu_mapped_resource_index];
+			command.src = &materialUploadBuffer[cpu_gpu_mapped_resource_index];
+			command.size = materialArraySize * sizeof(ShaderMaterial);
+		}
+		if (geometryArraySize > 0 && geometryBuffer[cpu_gpu_mapped_resource_index].IsValid())
+		{
+			GPUBufferCopyCommand& command = async_buffer_uploads.emplace_back();
+			command.dst = &geometryBuffer[cpu_gpu_mapped_resource_index];
+			command.src = &geometryUploadBuffer[cpu_gpu_mapped_resource_index];
+			command.size = geometryArraySize * sizeof(ShaderGeometry);
+		}
+		if (skinningDataSize > 0 && skinningBuffer[cpu_gpu_mapped_resource_index].IsValid())
+		{
+			GPUBufferCopyCommand& command = async_buffer_uploads.emplace_back();
+			command.dst = &skinningBuffer[cpu_gpu_mapped_resource_index];
+			command.src = &skinningUploadBuffer[cpu_gpu_mapped_resource_index];
+			command.size = skinningDataSize;
+		}
+		if (voxel_gpu_size > 0)
+		{
+			wi::jobsystem::Wait(voxel_gpu_ctx);
+			if (!UMA)
+			{
+				GPUBufferCopyCommand& command = async_buffer_uploads.emplace_back();
+				command.dst = &voxelgrid_gpu[cpu_gpu_mapped_resource_index];
+				command.src = &voxelgrid_gpu_upload[cpu_gpu_mapped_resource_index];
+				command.size = voxel_gpu_size;
+			}
+		}
+		if (!async_buffer_uploads.empty())
+		{
+			device->CopyBufferAsync(async_buffer_uploads.data(), async_buffer_uploads.size(), "Scene async buffer updates");
+		}
+
+		wi::profiler::AddStat("materials", materials.GetCount());
+		wi::profiler::AddStat("objects", objects.GetCount());
+		wi::profiler::AddStat("meshes", meshes.GetCount());
+		wi::profiler::AddStat("static impostors", impostorStaticCount);
+		wi::profiler::AddStat("lights", lights.GetCount());
+		wi::profiler::AddStat("decals", decals.GetCount());
+		wi::profiler::AddStat("probes", probes.GetCount());
+		wi::profiler::AddStat("hairs", hairs.GetCount());
+		wi::profiler::AddStat("emitters", emitters.GetCount());
+		wi::profiler::AddStat("colliders", colliders.GetCount());
+		wi::profiler::AddStat("sounds", sounds.GetCount());
 	}
 	void Scene::Clear()
 	{
@@ -1129,18 +1142,24 @@ namespace wi::scene
 
 		collider_count_cpu = 0;
 		collider_count_gpu = 0;
+		collider_bvh = {};
+		collider_bvh_next = {};
 
 		topdown_hierarchy.clear();
 		gaussian_scene.Clear();
 	}
 	void Scene::MergeFastInternal(Scene& other)
 	{
+		wi::jobsystem::context ctx;
 		for (auto& entry : componentLibrary.entries)
 		{
 			if (other.componentLibrary.entries.count(entry.first) == 0)
 				continue;
-			entry.second.component_manager->Merge(*other.componentLibrary.entries[entry.first].component_manager);
+			wi::jobsystem::Execute(ctx, [&](wi::jobsystem::JobArgs args) {
+				entry.second.component_manager->Merge(*other.componentLibrary.entries[entry.first].component_manager);
+			});
 		}
+		wi::jobsystem::Wait(ctx);
 	}
 	void Scene::Merge(Scene& other)
 	{
@@ -1341,7 +1360,7 @@ namespace wi::scene
 			}
 			for (auto& child : entities_to_remove)
 			{
-				Entity_Remove(child);
+				Entity_Remove(child, recursive, keep_sorted);
 			}
 		}
 
@@ -1355,12 +1374,8 @@ namespace wi::scene
 			{
 				entry.second.component_manager->Remove(entity);
 			}
-
-			if (topdown_hierarchy.count(entity))
-			{
-				topdown_hierarchy.erase(entity);
-			}
 		}
+		topdown_hierarchy.erase(entity);
 	}
 	Entity Scene::Entity_FindByName(const std::string& name, Entity ancestor)
 	{
@@ -2065,6 +2080,23 @@ namespace wi::scene
 			}
 		}
 	}
+
+	union SortBits
+	{
+		struct
+		{
+			uint32_t shadertype : 6; // max 64 shader types
+			uint32_t blendmode : 3; // max 8 blendmodes
+			uint32_t doublesided : 1;	// bool
+			uint32_t tessellation : 1;	// bool
+			uint32_t alphatest : 1;		// bool
+			uint32_t customshader : 8;
+			uint32_t sort_priority : 4;
+			uint32_t unused : 8;
+		} bits;
+		uint32_t value = 0;
+	};
+	static_assert(sizeof(SortBits) == sizeof(uint32_t));
 
 	void Scene::RunAnimationUpdateSystem(wi::jobsystem::context& ctx)
 	{
@@ -3096,12 +3128,16 @@ namespace wi::scene
 					{
 						unused_phonemes[next++] = (ExpressionComponent::Preset)phoneme;
 						int mouth = expression_mastering.presets[(int)phoneme];
+						if (mouth < 0 || mouth >= (int)expression_mastering.expressions.size())
+							continue; // preset not bound on this model
 						ExpressionComponent::Expression& expression = expression_mastering.expressions[mouth];
 						expression.weight = wi::math::Lerp(expression.weight, 0, 0.4f); // fade out unused
 						expression.SetDirty();
 					}
 				}
 				int mouth = expression_mastering.presets[(int)expression_mastering.talking_phoneme];
+				if (mouth >= 0 && mouth < (int)expression_mastering.expressions.size()) // preset may not be bound on this model
+				{
 				ExpressionComponent::Expression& expression = expression_mastering.expressions[mouth];
 
 				if (voice_playing)
@@ -3156,6 +3192,7 @@ namespace wi::scene
 				}
 
 				expression.SetDirty();
+				}
 			}
 			else if (expression_mastering._flags & ExpressionComponent::TALKING_ENDED)
 			{
@@ -3324,27 +3361,38 @@ namespace wi::scene
 				continue;
 			}
 			if (character.left_foot != INVALID_ENTITY && character.right_foot != INVALID_ENTITY)
+			{
+				if (inverse_kinematics.Contains(character.left_foot))
+				{
+					inverse_kinematics.GetComponent(character.left_foot)->SetDisabled(false);
+				}
+				if (inverse_kinematics.Contains(character.right_foot))
+				{
+					inverse_kinematics.GetComponent(character.right_foot)->SetDisabled(false);
+				}
 				continue;
+			}
 			HumanoidComponent* humanoid = humanoids.GetComponent(character.humanoidEntity);
 			if (humanoid == nullptr)
 				continue;
 			character.left_foot = humanoid->bones[size_t(HumanoidComponent::HumanoidBone::LeftFoot)];
-			if (!inverse_kinematics.Contains(character.left_foot))
+			if (character.left_foot != INVALID_ENTITY && !inverse_kinematics.Contains(character.left_foot))
 			{
 				InverseKinematicsComponent& ik = inverse_kinematics.Create(character.left_foot);
 				ik.use_target_position = true;
 				ik.chain_length = 2;
-				ik.iteration_count = 10;
+				ik.iteration_count = 1;
 			}
 			character.right_foot = humanoid->bones[size_t(HumanoidComponent::HumanoidBone::RightFoot)];
-			if (!inverse_kinematics.Contains(character.right_foot))
+			if (character.right_foot != INVALID_ENTITY && !inverse_kinematics.Contains(character.right_foot))
 			{
 				InverseKinematicsComponent& ik = inverse_kinematics.Create(character.right_foot);
 				ik.use_target_position = true;
 				ik.chain_length = 2;
-				ik.iteration_count = 10;
+				ik.iteration_count = 1;
 			}
 		}
+		std::atomic_bool recompute_hierarchy{ false };
 		wi::jobsystem::Dispatch(ctx, (uint32_t)characters.GetCount(), 1, [&](wi::jobsystem::JobArgs args) {
 			CharacterComponent& character = characters[args.jobIndex];
 			if (!character.IsActive())
@@ -3365,9 +3413,8 @@ namespace wi::scene
 				layer = layercomponent->GetLayerMask();
 			}
 
-			float base_y = character.position.y;
-			Entity ik_foot = INVALID_ENTITY;
-			XMFLOAT3 ik_pos = XMFLOAT3(0, 0, 0);
+			const float base_y = character.position.y;
+			const float prev_foot_offset = character.foot_offset;
 			XMFLOAT3 left_pos = XMFLOAT3(0, 0, 0);
 			XMFLOAT3 right_pos = XMFLOAT3(0, 0, 0);
 			TransformComponent* left_transform = transforms.GetComponent(character.left_foot);
@@ -3378,90 +3425,105 @@ namespace wi::scene
 				right_pos = right_transform->GetPosition();
 			}
 
+			// Measure each foot's current animated height above the character's floor plane
+			const float anim_floor_y = base_y + prev_foot_offset;
+			const float left_anim_height = std::max(0.0f, left_pos.y - anim_floor_y);
+			const float right_anim_height = std::max(0.0f, right_pos.y - anim_floor_y);
+
+			const float root_blend = dt == 0.0f ? 1.0f : (1.0f - std::exp(-12.0f * dt));
+			const float foot_blend = dt == 0.0f ? 1.0f : (1.0f - std::exp(-20.0f * dt));
+
+			RayIntersectionResult left_result;
+			RayIntersectionResult right_result;
+			bool left_hit = false;
+			bool right_hit = false;
+
 			if (character.IsFootPlacementEnabled() && character.ground_intersect)
 			{
-				// Compute root offset :
-				// I determine which foot wants to step on lower ground, that will offset whole root downwards
-				// 	The other foot will be the upper foot which will be later attached an Inverse Kinematics(IK) effector
 				Capsule character_capsule = character.GetCapsule();
-				Ray left_ray(XMFLOAT3(left_pos.x, character_capsule.base.y + 0.5f, left_pos.z), XMFLOAT3(0, -1, 0), 0, 1);
-				Ray right_ray(XMFLOAT3(right_pos.x, character_capsule.base.y + 0.5f, right_pos.z), XMFLOAT3(0, -1, 0), 0, 1);
-				RayIntersectionResult left_result = Intersects(left_ray, FILTER_NAVIGATION_MESH | FILTER_COLLIDER, ~layer);
-				RayIntersectionResult right_result = Intersects(right_ray, FILTER_NAVIGATION_MESH | FILTER_COLLIDER, ~layer);
-				float left_diff = 0;
-				float right_diff = 0;
-				if (left_result.entity != INVALID_ENTITY)
+				const float ray_height = std::max(0.5f, character.height * 0.4f);
+				Ray left_ray(XMFLOAT3(left_pos.x, character_capsule.base.y + ray_height, left_pos.z), XMFLOAT3(0, -1, 0), 0, ray_height * 2.0f);
+				Ray right_ray(XMFLOAT3(right_pos.x, character_capsule.base.y + ray_height, right_pos.z), XMFLOAT3(0, -1, 0), 0, ray_height * 2.0f);
+				left_result = Intersects(left_ray, FILTER_NAVIGATION_MESH | FILTER_COLLIDER, ~layer);
+				right_result = Intersects(right_ray, FILTER_NAVIGATION_MESH | FILTER_COLLIDER, ~layer);
+				left_hit = left_result.entity != INVALID_ENTITY;
+				right_hit = right_result.entity != INVALID_ENTITY;
+
+				const float max_step = character.height * 0.4f;
+				const float left_diff = left_hit ? clamp(left_result.position.y - base_y, -max_step, max_step) : 0.0f;
+				const float right_diff = right_hit ? clamp(right_result.position.y - base_y, -max_step, max_step) : 0.0f;
+
+				float diff = 0.0f;
+				if (left_hit && right_hit)
 				{
-					left_diff = left_result.position.y - base_y;
+					diff = std::min(left_diff, right_diff);
 				}
-				if (right_result.entity != INVALID_ENTITY)
+				else if (left_hit)
 				{
-					right_diff = right_result.position.y - base_y;
+					diff = left_diff;
 				}
-				float diff = left_diff;
-				if (left_result.position.y > right_result.position.y + 0.01f)
+				else if (right_hit)
 				{
 					diff = right_diff;
-					if (left_result.entity != INVALID_ENTITY)
-					{
-						ik_foot = character.left_foot;
-						ik_pos = left_result.position;
-					}
 				}
-				else
-				{
-					if (right_result.entity != INVALID_ENTITY)
-					{
-						ik_foot = character.right_foot;
-						ik_pos = right_result.position;
-					}
-				}
-				character.foot_offset = wi::math::Lerp(character.foot_offset, diff, saturate(5 * dt));
+				character.foot_offset = wi::math::Lerp(character.foot_offset, diff, root_blend);
 			}
 			else
 			{
-				character.foot_offset = wi::math::Lerp(character.foot_offset, 0.0f, saturate(5 * dt));
+				character.foot_offset = wi::math::Lerp(character.foot_offset, 0.0f, root_blend);
 			}
 
 			TransformComponent* humanoid_transform = transforms.GetComponent(character.humanoidEntity);
 			if (humanoid_transform != nullptr)
 			{
-				// Offset root transform to lower foot pos:
-				humanoid_transform->translation_local.y = character.foot_offset;
-				humanoid_transform->SetDirty();
+				if (std::abs(humanoid_transform->translation_local.y - character.foot_offset) > 1e-5f)
+				{
+					humanoid_transform->translation_local.y = character.foot_offset;
+					humanoid_transform->SetDirty();
+					recompute_hierarchy.store(true);
+				}
 			}
 
-			const float foot_blend = dt == 0.0f ? 1.0f : saturate(0.5f * dt * 60.0f); // teleport immediately when dt is 0 (initial placement)
+			// Compute post-root-offset animated foot positions and raise either foot that is below terrain:
+			const float offset_delta = character.foot_offset - prev_foot_offset;
+			auto update_foot_ik = [&](Entity foot_entity, const XMFLOAT3& foot_pos, float anim_height, bool hit, const RayIntersectionResult& result) {
+				if (!inverse_kinematics.Contains(foot_entity))
+					return;
+				InverseKinematicsComponent& ik = *inverse_kinematics.GetComponent(foot_entity);
+				XMFLOAT3 anim_pos = foot_pos;
+				anim_pos.y += offset_delta;
 
-			// Ease out inverse kinematics by default:
-			if (inverse_kinematics.Contains(character.left_foot))
-			{
-				InverseKinematicsComponent& ik = *inverse_kinematics.GetComponent(character.left_foot);
-				ik.target_position = wi::math::Lerp(ik.target_position, left_pos, foot_blend);
-			}
-			if (inverse_kinematics.Contains(character.right_foot))
-			{
-				InverseKinematicsComponent& ik = *inverse_kinematics.GetComponent(character.right_foot);
-				ik.target_position = wi::math::Lerp(ik.target_position, right_pos, foot_blend);
-			}
+				float desired_y_offset = 0.0f;
+				XMFLOAT3 desired_normal = XMFLOAT3(0, 1, 0);
+				float desired_normal_weight = 0.0f;
 
-			// The upper foot will use IK:
-			if (ik_foot != INVALID_ENTITY && inverse_kinematics.Contains(ik_foot))
-			{
-				InverseKinematicsComponent& ik = *inverse_kinematics.GetComponent(ik_foot);
-				ik_pos.y += 0.16f;
-				ik.target_position = wi::math::Lerp(ik.target_position, ik_pos, foot_blend);
-#if 0
-				// Debug draw foot target:
-				locker.lock();
-				wi::renderer::RenderablePoint point;
-				point.position = ik.target_position;
-				point.color = XMFLOAT4(1, 1, 0, 1);
-				point.size = 0.1f;
-				wi::renderer::DrawPoint(point);
-				locker.unlock();
-#endif
-			}
+				if (hit)
+				{
+					const float ground_target_y = result.position.y + anim_height;
+					if (ground_target_y > anim_pos.y + 0.002f)
+					{
+						desired_y_offset = ground_target_y - anim_pos.y;
+					}
+					if (result.normal.y > 0.5f)
+					{
+						desired_normal = result.normal;
+						// Fade out slope alignment as the foot lifts off the ground during walk/run:
+						const float foot_lift = std::max(0.0f, anim_height - character.height * 0.1f);
+						desired_normal_weight = saturate(1.0f - foot_lift / std::max(0.05f, character.height * 0.1f));
+					}
+				}
+
+				ik.target_y_offset = wi::math::Lerp(ik.target_y_offset, desired_y_offset, foot_blend);
+				ik.target_position = anim_pos;
+				ik.target_position.y += ik.target_y_offset;
+
+				XMVECTOR N = XMVector3Normalize(XMVectorLerp(XMLoadFloat3(&ik.target_normal), XMLoadFloat3(&desired_normal), foot_blend));
+				XMStoreFloat3(&ik.target_normal, N);
+				ik.normal_align_weight = wi::math::Lerp(ik.normal_align_weight, desired_normal_weight, foot_blend);
+			};
+
+			update_foot_ik(character.left_foot, left_pos, left_anim_height, left_hit, left_result);
+			update_foot_ik(character.right_foot, right_pos, right_anim_height, right_hit, right_result);
 		});
 		wi::jobsystem::Wait(ctx);
 
@@ -3478,9 +3540,40 @@ namespace wi::scene
 		if (inverse_kinematics.GetCount() > 0 || humanoids.GetCount() > 0)
 		{
 			transforms_temp = transforms.GetComponentArray(); // make copy
-		}
 
-		std::atomic_bool recompute_hierarchy{ false };
+			// Refresh transforms_temp for characters whose foot_offset modified humanoidEntity so IK solves on current-frame root height:
+			auto refresh_world_recursive = [&](auto&& self, Entity e) -> void {
+				size_t idx = transforms.GetIndex(e);
+				if (idx == INVALID_INDEX)
+					return;
+				const HierarchyComponent* h = hierarchy.GetComponent(e);
+				if (h != nullptr && h->parentID != INVALID_ENTITY)
+				{
+					self(self, h->parentID);
+					size_t pidx = transforms.GetIndex(h->parentID);
+					if (pidx != INVALID_INDEX)
+					{
+						transforms_temp[idx].UpdateTransform_Parented(transforms_temp[pidx]);
+						return;
+					}
+				}
+				transforms_temp[idx].UpdateTransform();
+			};
+			for (size_t i = 0; i < characters.GetCount(); ++i)
+			{
+				const CharacterComponent& character = characters[i];
+				if (!character.IsActive() || character.humanoidEntity == INVALID_ENTITY)
+					continue;
+				if (character.left_foot != INVALID_ENTITY)
+				{
+					refresh_world_recursive(refresh_world_recursive, character.left_foot);
+				}
+				if (character.right_foot != INVALID_ENTITY)
+				{
+					refresh_world_recursive(refresh_world_recursive, character.right_foot);
+				}
+			}
+		}
 
 		wi::jobsystem::Dispatch(ctx,(uint32_t)inverse_kinematics.GetCount(),1,[this, &recompute_hierarchy](wi::jobsystem::JobArgs args){
 			const InverseKinematicsComponent& ik = inverse_kinematics[args.jobIndex];
@@ -3505,6 +3598,170 @@ namespace wi::scene
 					return;
 				TransformComponent& target = transforms_temp[target_index];
 				target_pos = target.GetPositionV();
+			}
+
+			auto apply_world_rotation = [&](TransformComponent& t, Entity e, XMVECTOR Q) {
+				t.ApplyTransform();
+				t.Rotate(Q);
+				t.UpdateTransform();
+				const HierarchyComponent* h = hierarchy.GetComponent(e);
+				if (h != nullptr)
+				{
+					size_t parent_index = transforms.GetIndex(h->parentID);
+					if (parent_index != INVALID_INDEX)
+					{
+						XMMATRIX pinv = XMMatrixInverse(nullptr, XMLoadFloat4x4(&transforms_temp[parent_index].world));
+						t.MatrixTransform(pinv);
+					}
+				}
+			};
+
+			// Analytical (non-iterative) 2-bone leg IK for humanoid feet:
+			if (ik.chain_length == 2)
+			{
+				const HumanoidComponent* matched_humanoid = nullptr;
+				for (size_t humanoid_idx = 0; humanoid_idx < humanoids.GetCount(); ++humanoid_idx)
+				{
+					const HumanoidComponent& humanoid = humanoids[humanoid_idx];
+					if (entity == humanoid.bones[(size_t)HumanoidComponent::HumanoidBone::LeftFoot] ||
+						entity == humanoid.bones[(size_t)HumanoidComponent::HumanoidBone::RightFoot])
+					{
+						matched_humanoid = &humanoid;
+						break;
+					}
+				}
+
+				if (matched_humanoid != nullptr)
+				{
+					Entity lower_entity = hier->parentID;
+					size_t lower_index = transforms.GetIndex(lower_entity);
+					const HierarchyComponent* hier_lower = hierarchy.GetComponent(lower_entity);
+					if (lower_index != INVALID_INDEX && hier_lower != nullptr)
+					{
+						Entity upper_entity = hier_lower->parentID;
+						size_t upper_index = transforms.GetIndex(upper_entity);
+						if (upper_index != INVALID_INDEX)
+						{
+							recompute_hierarchy.store(true);
+
+							TransformComponent& upper_transform = transforms_temp[upper_index];
+							TransformComponent& lower_transform = transforms_temp[lower_index];
+							TransformComponent& foot_transform = transform;
+
+							const XMVECTOR P_A = upper_transform.GetPositionV();
+							const XMVECTOR P_B = lower_transform.GetPositionV();
+							const XMVECTOR P_C = foot_transform.GetPositionV();
+
+							const XMVECTOR AB = P_B - P_A;
+							const XMVECTOR BC = P_C - P_B;
+							const float L1 = XMVectorGetX(XMVector3Length(AB));
+							const float L2 = XMVectorGetX(XMVector3Length(BC));
+							const XMVECTOR AT = target_pos - P_A;
+							const float D = XMVectorGetX(XMVector3Length(AT));
+							const bool needs_leg_ik = XMVectorGetX(XMVector3LengthSq(target_pos - P_C)) > 1e-6f;
+
+							if (needs_leg_ik && L1 > 1e-5f && L2 > 1e-5f && D > 1e-5f)
+							{
+								const XMVECTOR u = AT / D;
+								const float D_min = std::abs(L1 - L2) + 0.001f * (L1 + L2);
+								const float D_max = (L1 + L2) * 0.999f;
+								const float D_clamped = clamp(D, D_min, D_max);
+
+								// Law of cosines for hip bend angle:
+								const float cos_alpha = clamp((L1 * L1 + D_clamped * D_clamped - L2 * L2) / (2.0f * L1 * D_clamped), -1.0f, 1.0f);
+								const float sin_alpha = std::sqrt(std::max(0.0f, 1.0f - cos_alpha * cos_alpha));
+
+								// Compute rig-independent character forward vector from hip span (RightHip - LeftHip) x Up:
+								XMVECTOR pole_forward = XMVectorSet(0, 0, 1, 0);
+								size_t lhip_idx = transforms.GetIndex(matched_humanoid->bones[(size_t)HumanoidComponent::HumanoidBone::LeftUpperLeg]);
+								size_t rhip_idx = transforms.GetIndex(matched_humanoid->bones[(size_t)HumanoidComponent::HumanoidBone::RightUpperLeg]);
+								if (lhip_idx != INVALID_INDEX && rhip_idx != INVALID_INDEX)
+								{
+									XMVECTOR right_vec = transforms_temp[rhip_idx].GetPositionV() - transforms_temp[lhip_idx].GetPositionV();
+									XMVECTOR up_vec = XMVectorSet(0, 1, 0, 0);
+									XMVECTOR fwd = XMVector3Cross(right_vec, up_vec);
+									if (XMVectorGetX(XMVector3LengthSq(fwd)) > 1e-8f)
+									{
+										pole_forward = XMVector3Normalize(fwd);
+									}
+								}
+
+								// Blend with current animated knee bend if it bends forward, so natural side-step/turn knee orientation is preserved:
+								XMVECTOR pole = pole_forward;
+								const XMVECTOR AC = P_C - P_A;
+								const float AC_len_sq = XMVectorGetX(XMVector3LengthSq(AC));
+								if (AC_len_sq > 1e-8f)
+								{
+									const XMVECTOR ac_dir = AC / std::sqrt(AC_len_sq);
+									const XMVECTOR anim_bend = AB - ac_dir * XMVector3Dot(AB, ac_dir);
+									const float bend_len_sq = XMVectorGetX(XMVector3LengthSq(anim_bend));
+									if (bend_len_sq > (0.02f * L1) * (0.02f * L1))
+									{
+										const XMVECTOR anim_bend_dir = anim_bend / std::sqrt(bend_len_sq);
+										if (XMVectorGetX(XMVector3Dot(anim_bend_dir, pole_forward)) > 0.0f)
+										{
+											pole = XMVector3Normalize(pole_forward * 0.5f + anim_bend_dir * 0.5f);
+										}
+									}
+								}
+
+								// Project pole perpendicular to hip->target axis:
+								XMVECTOR pole_perp = pole - u * XMVector3Dot(pole, u);
+								float pole_len_sq = XMVectorGetX(XMVector3LengthSq(pole_perp));
+								if (pole_len_sq <= 1e-8f)
+								{
+									XMVECTOR fallback_up = XMVectorSet(0, 1, 0, 0);
+									pole_perp = fallback_up - u * XMVector3Dot(fallback_up, u);
+									pole_len_sq = XMVectorGetX(XMVector3LengthSq(pole_perp));
+								}
+								if (pole_len_sq > 1e-8f)
+								{
+									const XMVECTOR p = pole_perp / std::sqrt(pole_len_sq);
+									const XMVECTOR v1 = XMVector3Normalize(u * cos_alpha + p * sin_alpha);
+									const XMVECTOR P_B_new = P_A + v1 * L1;
+									const XMVECTOR P_C_new = P_A + u * D_clamped;
+									const XMVECTOR v2 = XMVector3Normalize(P_C_new - P_B_new);
+
+									// 1. Rotate UpperLeg to point toward new knee position:
+									const XMVECTOR Q_upper = wi::math::RotationFromTo(AB / L1, v1);
+									apply_world_rotation(upper_transform, upper_entity, Q_upper);
+									lower_transform.UpdateTransform_Parented(upper_transform);
+									foot_transform.UpdateTransform_Parented(lower_transform);
+
+									// 2. Rotate LowerLeg to point toward new foot position:
+									const XMVECTOR BC_after = foot_transform.GetPositionV() - lower_transform.GetPositionV();
+									const float BC_after_len = XMVectorGetX(XMVector3Length(BC_after));
+									if (BC_after_len > 1e-5f)
+									{
+										const XMVECTOR Q_lower = wi::math::RotationFromTo(BC_after / BC_after_len, v2);
+										apply_world_rotation(lower_transform, lower_entity, Q_lower);
+										foot_transform.UpdateTransform_Parented(lower_transform);
+									}
+								}
+							}
+
+							// 3. Align foot to ground slope normal when planted:
+							if (ik.normal_align_weight > 0.001f)
+							{
+								const XMVECTOR up = XMVectorSet(0, 1, 0, 0);
+								const XMVECTOR target_n = XMVector3Normalize(XMLoadFloat3(&ik.target_normal));
+								const float dot_n = clamp(XMVectorGetX(XMVector3Dot(up, target_n)), -1.0f, 1.0f);
+								if (dot_n < 0.9999f)
+								{
+									XMVECTOR cross_n = XMVector3Cross(up, target_n);
+									const float cross_len_sq = XMVectorGetX(XMVector3LengthSq(cross_n));
+									if (cross_len_sq > 1e-8f)
+									{
+										const float tilt_angle = std::min(XMScalarACos(dot_n), XM_PIDIV4) * clamp(ik.normal_align_weight, 0.0f, 1.0f);
+										const XMVECTOR Q_foot = XMQuaternionNormalize(XMQuaternionRotationNormal(cross_n / std::sqrt(cross_len_sq), tilt_angle));
+										apply_world_rotation(foot_transform, entity, Q_foot);
+									}
+								}
+							}
+							return;
+						}
+					}
+				}
 			}
 
 			struct ChainLink
@@ -3535,8 +3792,12 @@ namespace wi::scene
 						continue;
 					TransformComponent& parent_transform = transforms_temp[parent_index];
 					const XMVECTOR parent_pos = parent_transform.GetPositionV();
-					const XMVECTOR dir_parent_to_ik = XMVector3Normalize(transform.GetPositionV() - parent_pos);
-					const XMVECTOR dir_parent_to_target = XMVector3Normalize(target_pos - parent_pos);
+					const XMVECTOR to_ik = transform.GetPositionV() - parent_pos;
+					const XMVECTOR to_target = target_pos - parent_pos;
+					if (XMVectorGetX(XMVector3LengthSq(to_ik)) <= 1e-10f || XMVectorGetX(XMVector3LengthSq(to_target)) <= 1e-10f)
+						continue;
+					const XMVECTOR dir_parent_to_ik = XMVector3Normalize(to_ik);
+					const XMVECTOR dir_parent_to_target = XMVector3Normalize(to_target);
 
 					// Check if this transform is part of a humanoid and need some constraining:
 					if (iteration == 0)
@@ -3592,9 +3853,13 @@ namespace wi::scene
 							const float axis_min = ((float*)&link.constraint_min)[axis_idx] * iteration_count_rcp;
 							const float axis_max = ((float*)&link.constraint_max)[axis_idx] * iteration_count_rcp;
 							axis = XMVector3Normalize(XMVector3TransformNormal(axis, W));
-							const XMVECTOR projA = XMVector3Normalize(dir_parent_to_ik - axis * XMVector3Dot(axis, dir_parent_to_ik));
-							const XMVECTOR projB = XMVector3Normalize(dir_parent_to_target - axis * XMVector3Dot(axis, dir_parent_to_target));
-							float angle = XMVectorGetX(XMVector3AngleBetweenNormals(projA, projB));
+							const XMVECTOR projA_raw = dir_parent_to_ik - axis * XMVector3Dot(axis, dir_parent_to_ik);
+							const XMVECTOR projB_raw = dir_parent_to_target - axis * XMVector3Dot(axis, dir_parent_to_target);
+							if (XMVectorGetX(XMVector3LengthSq(projA_raw)) <= 1e-10f || XMVectorGetX(XMVector3LengthSq(projB_raw)) <= 1e-10f)
+								continue;
+							const XMVECTOR projA = XMVector3Normalize(projA_raw);
+							const XMVECTOR projB = XMVector3Normalize(projB_raw);
+							float angle = XMScalarACos(clamp(XMVectorGetX(XMVector3Dot(projA, projB)), -1.0f, 1.0f));
 							if (XMVectorGetX(XMVector3Dot(XMVector3Cross(projA, projB), axis)) < 0)
 							{
 								angle = XM_2PI - std::min(angle, axis_min);
@@ -3612,30 +3877,11 @@ namespace wi::scene
 					else
 					{
 						// Simple shortest rotation without constraint:
-						const XMVECTOR axis = XMVector3Normalize(XMVector3Cross(dir_parent_to_ik, dir_parent_to_target));
-						const float angle = XMScalarACos(XMVectorGetX(XMVector3Dot(dir_parent_to_ik, dir_parent_to_target)));
-						Q = XMQuaternionNormalize(XMQuaternionRotationNormal(axis, angle));
+						Q = wi::math::RotationFromTo(dir_parent_to_ik, dir_parent_to_target);
 					}
 
 					// parent to world space:
-					parent_transform.ApplyTransform();
-					// rotate parent:
-					parent_transform.Rotate(Q);
-					parent_transform.UpdateTransform();
-					// parent back to local space (if parent has parent):
-					const HierarchyComponent* hier_parent = hierarchy.GetComponent(parent_entity);
-					if (hier_parent != nullptr)
-					{
-						Entity parent_of_parent_entity = hier_parent->parentID;
-						size_t parent_of_parent_index = transforms.GetIndex(parent_of_parent_entity);
-						if (parent_of_parent_index != INVALID_INDEX)
-						{
-							const TransformComponent* transform_parent_of_parent = &transforms_temp[parent_of_parent_index];
-							XMMATRIX parent_of_parent_inverse = XMMatrixInverse(nullptr, XMLoadFloat4x4(&transform_parent_of_parent->world));
-							parent_transform.MatrixTransform(parent_of_parent_inverse);
-							// Do not call UpdateTransform() here, to keep parent world matrix in world space!
-						}
-					}
+					apply_world_rotation(parent_transform, parent_entity, Q);
 
 					// update chain from parent to children:
 					const TransformComponent* recurse_parent = &parent_transform;
@@ -3645,6 +3891,7 @@ namespace wi::scene
 						recurse_parent = stack[recurse_chain].transform;
 					}
 
+					const HierarchyComponent* hier_parent = hierarchy.GetComponent(parent_entity);
 					if (hier_parent == nullptr)
 					{
 						// chain root reached, exit
@@ -3960,12 +4207,55 @@ namespace wi::scene
 
 		// Springs:
 		wi::jobsystem::Wait(spring_dependency_scan_workload);
-		if (dt > 0)
+		if (dt > 0 && !spring_queues.empty())
 		{
-			wi::jobsystem::Dispatch(ctx, (uint32_t)spring_queues.size(), 1, [this](wi::jobsystem::JobArgs args) {
-				UpdateSpringsTopDownRecursive(nullptr, *spring_queues[args.jobIndex]);
+			const float clamped_dt = std::min(dt, 0.15f);
+			constexpr float max_step_dt = 1.0f / 60.0f;
+			const int substeps = std::min(10, std::max(1, (int)std::ceil(clamped_dt / max_step_dt)));
+			const float sub_dt = clamped_dt / float(substeps);
+			const float initial_prev_dt = std::max(spring_prev_dt, 1e-5f);
+
+			wi::jobsystem::Dispatch(ctx, (uint32_t)spring_queues.size(), 1, [this, substeps, sub_dt, initial_prev_dt](wi::jobsystem::JobArgs args) {
+				SpringComponent& root_spring = *spring_queues[args.jobIndex];
+				if (!root_spring.IsResetting())
+				{
+					// World/local translation inertia blend:
+					const float world_inertia = clamp(root_spring.inertia, 0.0f, 1.0f);
+					if (world_inertia < 1.0f && root_spring.transform != nullptr)
+					{
+						if (root_spring.parent_transform != nullptr)
+						{
+							root_spring.transform->UpdateTransform_Parented(*root_spring.parent_transform);
+						}
+						const XMVECTOR target_root = root_spring.transform->GetPositionV();
+						const XMVECTOR prev_root = XMLoadFloat3(&root_spring.prevRoot);
+						const XMVECTOR shift = (target_root - prev_root) * (1.0f - world_inertia);
+						auto apply_shift = [&](auto&& self, SpringComponent& s) -> void {
+							if (!s.IsResetting())
+							{
+								XMStoreFloat3(&s.currentTail, XMLoadFloat3(&s.currentTail) + shift);
+								XMStoreFloat3(&s.prevTail, XMLoadFloat3(&s.prevTail) + shift);
+								XMStoreFloat3(&s.prevRoot, XMLoadFloat3(&s.prevRoot) + shift);
+							}
+							for (SpringComponent* child : s.children)
+							{
+								self(self, *child);
+							}
+						};
+						apply_shift(apply_shift, root_spring);
+					}
+				}
+
+				for (int step = 0; step < substeps; ++step)
+				{
+					const float prev_dt = (step == 0) ? initial_prev_dt : sub_dt;
+					const float substep_alpha = float(step + 1) / float(substeps);
+					const bool is_last_substep = (step == substeps - 1);
+					UpdateSpringsTopDownRecursive(nullptr, root_spring, sub_dt, prev_dt, substep_alpha, is_last_substep);
+				}
 			});
 			wi::jobsystem::Wait(ctx);
+			spring_prev_dt = sub_dt;
 		}
 
 		if (collider_count_cpu > 0)
@@ -3986,6 +4276,12 @@ namespace wi::scene
 		wi::jobsystem::Dispatch(ctx, (uint32_t)armatures.GetCount(), 1, [&](wi::jobsystem::JobArgs args) NO_SANITIZE("pointer-overflow") {
 
 			ArmatureComponent& armature = armatures[args.jobIndex];
+			armature.skinningRebase = XMFLOAT3(0, 0, 0);
+
+			const size_t boneCount = armature.boneCollection.size();
+			if (boneCount == 0)
+				return;
+
 			Entity entity = armatures.GetEntity(args.jobIndex);
 			if (!transforms.Contains(entity))
 				return;
@@ -4003,38 +4299,42 @@ namespace wi::scene
 			//	But this will correct them too.
 			XMMATRIX R = XMMatrixInverse(nullptr, XMLoadFloat4x4(&transform.world));
 
-			armature.gpuBoneOffset = skinningAllocator.fetch_add(uint32_t(armature.boneCollection.size() * sizeof(ShaderTransform)));
+			armature.gpuBoneOffset = skinningAllocator.fetch_add(uint32_t(boneCount * sizeof(ShaderTransform)));
 			ShaderTransform* gpu_dst = (ShaderTransform*)((uint8_t*)skinningDataMapped + armature.gpuBoneOffset);
 
-			if (armature.boneData.size() != armature.boneCollection.size())
+			if (armature.boneData.size() != boneCount)
 			{
-				armature.boneData.resize(armature.boneCollection.size());
+				armature.boneData.resize(boneCount);
 			}
 
 			XMFLOAT3 _min = XMFLOAT3(FLT_MAX, FLT_MAX, FLT_MAX);
 			XMFLOAT3 _max = XMFLOAT3(-FLT_MAX, -FLT_MAX, -FLT_MAX);
 
-			uint32_t boneIndex = 0;
-			for (Entity boneEntity : armature.boneCollection)
+			XMVECTOR REBASE = XMVectorZero();
+
+			float rebase_count = 0;
+			for (uint32_t boneIndex = 0; boneIndex < boneCount; ++boneIndex)
 			{
+				Entity boneEntity = armature.boneCollection[boneIndex];
+				ShaderTransform& shadertransform = armature.boneData[boneIndex];
+
 				const TransformComponent* bone = transforms.GetComponent(boneEntity);
 				if (bone == nullptr)
+				{
+					shadertransform.init();
 					continue;
+				}
 
 				XMMATRIX B = XMLoadFloat4x4(&armature.inverseBindMatrices[boneIndex]);
 				XMMATRIX W = XMLoadFloat4x4(&bone->world);
 				XMMATRIX M = B * W * R;
 
+				REBASE += wi::math::GetPosition(M);
+				rebase_count += 1.0f;
+
 				XMFLOAT4X4 mat;
 				XMStoreFloat4x4(&mat, M);
-
-				ShaderTransform& shadertransform = armature.boneData[boneIndex];
 				shadertransform.Create(mat);
-				uint8_t* gpu_bone_dst = (uint8_t*)(gpu_dst + boneIndex);
-				if (skinningDataMapped != nullptr && ((size_t)gpu_bone_dst - size_t(skinningDataMapped) + sizeof(ShaderTransform)) <= skinningDataSize)
-				{
-					std::memcpy(gpu_bone_dst, &shadertransform, sizeof(shadertransform));
-				}
 
 				const float bone_radius = 1;
 				XMFLOAT3 bonepos = bone->GetPosition();
@@ -4042,8 +4342,23 @@ namespace wi::scene
 				boneAABB.createFromHalfWidth(bonepos, XMFLOAT3(bone_radius, bone_radius, bone_radius));
 				_min = wi::math::Min(_min, boneAABB._min);
 				_max = wi::math::Max(_max, boneAABB._max);
+			}
+			REBASE /= std::max(1.0f, rebase_count);
 
-				boneIndex++;
+			// Rebase offset is removed from bones, putting them into local space averaged for all bones
+			XMStoreFloat3(&armature.skinningRebase, REBASE);
+			for (uint32_t boneIndex = 0; boneIndex < boneCount; ++boneIndex)
+			{
+				ShaderTransform& shadertransform = armature.boneData[boneIndex];
+				shadertransform.mat0.w -= armature.skinningRebase.x;
+				shadertransform.mat1.w -= armature.skinningRebase.y;
+				shadertransform.mat2.w -= armature.skinningRebase.z;
+			}
+
+			const size_t cpy_size = boneCount * sizeof(ShaderTransform);
+			if (skinningDataMapped != nullptr && cpy_size > 0 && (((size_t)gpu_dst - (size_t)skinningDataMapped + (size_t)cpy_size) <= skinningDataSize))
+			{
+				std::memcpy(gpu_dst, armature.boneData.data(), cpy_size);
 			}
 
 			armature.aabb = AABB(_min, _max);
@@ -4072,6 +4387,53 @@ namespace wi::scene
 			}
 
 			mesh._flags &= ~MeshComponent::TLAS_FORCE_DOUBLE_SIDED;
+
+			mesh.impostorFadeDistance = FLT_MAX;
+
+			mesh.planar_refleection_request = false;
+			mesh.mesh_blend_request = false;
+
+			SortBits sort_bits;
+			sort_bits.bits.tessellation = mesh.GetTessellationFactor() > 0;
+			sort_bits.bits.doublesided = mesh.IsDoubleSided();
+
+			uint32_t first_subset = 0;
+			uint32_t last_subset = 0;
+			mesh.GetLODSubsetRange(0, first_subset, last_subset);
+			for (uint32_t subsetIndex = first_subset; subsetIndex < last_subset; ++subsetIndex)
+			{
+				const MeshComponent::MeshSubset& subset = mesh.subsets[subsetIndex];
+				const MaterialComponent* material = materials.GetComponent(subset.materialID);
+
+				if (material != nullptr)
+				{
+					mesh.filterMaskDynamic |= material->GetFilterMask();
+
+					if (material->HasPlanarReflection())
+					{
+						mesh.planar_refleection_request = true;
+					}
+
+					if (material->GetMeshBlend() > 0)
+					{
+						mesh.mesh_blend_request = true;
+					}
+
+					sort_bits.bits.shadertype |= 1 << material->shaderType;
+					sort_bits.bits.blendmode |= 1 << material->GetBlendMode();
+					sort_bits.bits.doublesided |= material->IsDoubleSided();
+					sort_bits.bits.alphatest |= material->IsAlphaTestEnabled();
+
+					int customshader = material->GetCustomShaderID();
+					if (customshader >= 0)
+					{
+						// Custom shader IDs are stable opaque handles and can be larger than the
+						// compact sorting hint. Fold them safely into the available bits.
+						sort_bits.bits.customshader |= 1u << (uint32_t(customshader) & 7u);
+					}
+				}
+			}
+			mesh.sort_bits = sort_bits.value;
 
 			mesh.active_morph_count = 0;
 			if (skinningDataMapped != nullptr && !mesh.morph_targets.empty())
@@ -4130,6 +4492,7 @@ namespace wi::scene
 				{
 					geometry.vb_clu = mesh.vb_clu.descriptor_srv;
 					geometry.vb_bou = mesh.vb_bou.descriptor_srv;
+					geometry.vb_lod = mesh.vb_lod.descriptor_srv;
 				}
 				geometry.aabb_min = mesh.aabb._min;
 				geometry.aabb_max = mesh.aabb._max;
@@ -4141,6 +4504,7 @@ namespace wi::scene
 				if (impostor != nullptr && impostor->textureIndex >= 0)
 				{
 					geometry.impostorSliceOffset = impostor->textureIndex * impostorCaptureAngles * 3;
+					mesh.impostorFadeDistance = impostor->swapInDistance;
 				}
 
 				if (mesh.IsDoubleSided())
@@ -4331,7 +4695,7 @@ namespace wi::scene
 
 			if (textureStreamingFeedbackMapped != nullptr)
 			{
-				if (material.IsTextureStreamingDisabled())
+				if (material.IsTextureStreamingDisabled() || ((material.GetFilterMask() & wi::enums::FILTER_TRANSPARENT) && !emitters.Contains(entity)))
 				{
 					// Request maximum resolution to keep textures fully loaded
 					for (auto& slot : material.textures)
@@ -4366,6 +4730,100 @@ namespace wi::scene
 	{
 		if (instanceArrayMapped == nullptr)
 			return;
+
+		// Static impostors are appended after the object impostors, they need to fit into the same buffers:
+		impostorStaticCount = 0;
+		for (size_t i = 0; i < impostors.GetCount(); ++i)
+		{
+			impostorStaticCount += impostors[i].GetStaticImpostorCount();
+		}
+		const uint32_t impostor_capacity_required = uint32_t(objects.GetCount()) + impostorStaticCount;
+
+		if (impostors.GetCount() > 0 && impostor_capacity_required > 0)
+		{
+			impostor_ib_format = GetIndexBufferFormatRaw(impostor_capacity_required * 4);
+
+			if (allocated_impostor_capacity < impostor_capacity_required)
+			{
+				allocated_impostor_capacity = impostor_capacity_required * 2; // *2 to grow fast
+
+				GPUBufferDesc desc;
+				desc.usage = Usage::DEFAULT;
+				desc.bind_flags = BindFlag::INDEX_BUFFER | BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+				desc.misc_flags = ResourceMiscFlag::BUFFER_RAW | ResourceMiscFlag::TYPED_FORMAT_CASTING | ResourceMiscFlag::INDIRECT_ARGS | ResourceMiscFlag::NO_DEFAULT_DESCRIPTORS;
+
+				GraphicsDevice* device = GetDevice();
+				const uint64_t alignment =
+					device->GetMinOffsetAlignment(&desc) *
+					sizeof(IndirectDrawArgsIndexedInstanced) // additional alignment
+					;
+
+				desc.size =
+					align((uint64_t)sizeof(IndirectDrawArgsIndexedInstanced), alignment) +	// indirect args
+					align(uint64_t(allocated_impostor_capacity * sizeof(uint) * 6), alignment) +	// indices (must overestimate here for 32-bit indices, because we create 16 bit and 32 bit descriptors)
+					align(uint64_t(allocated_impostor_capacity * sizeof(MeshComponent::Vertex_POS32W) * 4), alignment) +	// vertices
+					align(uint64_t(allocated_impostor_capacity * sizeof(MeshComponent::Vertex_NOR) * 4), alignment) +	// vertices
+					align(uint64_t(allocated_impostor_capacity * sizeof(uint2)), alignment)		// impostordata
+					;
+				device->CreateBufferZeroed(&desc, &impostorBuffer);
+				device->SetName(&impostorBuffer, "impostorBuffer");
+
+				uint64_t buffer_offset = 0ull;
+
+				const uint32_t indirect_stride = sizeof(IndirectDrawArgsIndexedInstanced);
+				buffer_offset = align(buffer_offset, alignment);
+				impostor_indirect.offset = buffer_offset;
+				impostor_indirect.size = sizeof(IndirectDrawArgsIndexedInstanced);
+				impostor_indirect.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_indirect.offset, impostor_indirect.size, nullptr, &indirect_stride);
+				buffer_offset += impostor_indirect.size;
+
+				buffer_offset = align(buffer_offset, alignment);
+				Format format32 = Format::R32_UINT;
+				Format format16 = Format::R16_UINT;
+				impostor_ib32.offset = buffer_offset;
+				impostor_ib32.size = allocated_impostor_capacity * sizeof(uint32_t) * 6;
+				impostor_ib16.offset = buffer_offset;
+				impostor_ib16.size = allocated_impostor_capacity * sizeof(uint16_t) * 6;
+				impostor_ib32.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_ib32.offset, impostor_ib32.size, &format32);
+				impostor_ib32.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_ib32.offset, impostor_ib32.size, &format32);
+				impostor_ib32.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_ib32.subresource_srv);
+				impostor_ib32.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_ib32.subresource_uav);
+				buffer_offset += impostor_ib32.size;
+
+				impostor_ib16.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_ib16.offset, impostor_ib16.size, &format16);
+				impostor_ib16.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_ib16.offset, impostor_ib16.size, &format16);
+				impostor_ib16.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_ib16.subresource_srv);
+				impostor_ib16.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_ib16.subresource_uav);
+
+				buffer_offset = align(buffer_offset, alignment);
+				impostor_vb_pos.offset = buffer_offset;
+				impostor_vb_pos.size = allocated_impostor_capacity * sizeof(MeshComponent::Vertex_POS32W) * 4;
+				impostor_vb_pos.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_vb_pos.offset, impostor_vb_pos.size, &MeshComponent::Vertex_POS32W::FORMAT);
+				impostor_vb_pos.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_vb_pos.offset, impostor_vb_pos.size, &MeshComponent::Vertex_POS32W::FORMAT); // can't have RGB32F format for UAV!
+				impostor_vb_pos.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_vb_pos.subresource_srv);
+				impostor_vb_pos.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_vb_pos.subresource_uav);
+				buffer_offset += impostor_vb_pos.size;
+
+				buffer_offset = align(buffer_offset, alignment);
+				impostor_vb_nor.offset = buffer_offset;
+				impostor_vb_nor.size = allocated_impostor_capacity * sizeof(MeshComponent::Vertex_NOR) * 4;
+				impostor_vb_nor.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_vb_nor.offset, impostor_vb_nor.size, &MeshComponent::Vertex_NOR::FORMAT);
+				impostor_vb_nor.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_vb_nor.offset, impostor_vb_nor.size, &MeshComponent::Vertex_NOR::FORMAT);
+				impostor_vb_nor.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_vb_nor.subresource_srv);
+				impostor_vb_nor.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_vb_nor.subresource_uav);
+				buffer_offset += impostor_vb_nor.size;
+
+				buffer_offset = align(buffer_offset, alignment);
+				impostor_data.offset = buffer_offset;
+				impostor_data.size = allocated_impostor_capacity * sizeof(uint2);
+				impostor_data.subresource_srv = device->CreateSubresource(&impostorBuffer, SubresourceType::SRV, impostor_data.offset, impostor_data.size);
+				impostor_data.subresource_uav = device->CreateSubresource(&impostorBuffer, SubresourceType::UAV, impostor_data.offset, impostor_data.size);
+				impostor_data.descriptor_srv = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::SRV, impostor_data.subresource_srv);
+				impostor_data.descriptor_uav = device->GetDescriptorIndex(&impostorBuffer, SubresourceType::UAV, impostor_data.subresource_uav);
+				buffer_offset += impostor_data.size;
+
+			}
+		}
 
 		if (impostors.GetCount() > 0 && !impostorArray.IsValid())
 		{
@@ -4489,13 +4947,14 @@ namespace wi::scene
 
 		if (impostors.GetCount() > 0)
 		{
-			ShaderMaterial material;
-			material.init();
+			impostorMeshletCount = triangle_count_to_meshlet_count(impostor_capacity_required * 2);
+
+			ShaderMaterial material = shader_material_null;
 			material.shaderType_meshblend = 0xFFFF;
 			std::memcpy(materialArrayMapped + impostorMaterialOffset, &material, sizeof(material));
 
 			ShaderGeometry geometry = shader_geometry_null;
-			geometry.meshletCount = triangle_count_to_meshlet_count(uint32_t(objects.GetCount()) * 2);
+			geometry.meshletCount = impostorMeshletCount;
 			geometry.meshletOffset = 0; // local meshlet offset
 			geometry.ib = impostor_ib_format == Format::R32_UINT ? impostor_ib32.descriptor_srv : impostor_ib16.descriptor_srv;
 			geometry.vb_pos_wind = impostor_vb_pos.descriptor_srv;
@@ -4508,7 +4967,11 @@ namespace wi::scene
 			inst.geometryCount = 1;
 			inst.baseGeometryOffset = inst.geometryOffset;
 			inst.baseGeometryCount = inst.geometryCount;
-			inst.meshletOffset = meshletAllocator.fetch_add(geometry.meshletCount, std::memory_order_relaxed); // global meshlet offset
+			inst.meshletOffset = ~0u; // shader atomic
+			inst.meshletCount = geometry.meshletCount;
+			inst.center = float3(0, 0, 0);
+			inst.radius = FLT_MAX;
+			inst.fadeDistance = FLT_MAX;
 			std::memcpy(instanceArrayMapped + impostorInstanceOffset, &inst, sizeof(inst));
 		}
 	}
@@ -4517,9 +4980,6 @@ namespace wi::scene
 		aabb_objects.resize(objects.GetCount());
 		matrix_objects.resize(objects.GetCount());
 		matrix_objects_prev.resize(objects.GetCount());
-		occlusion_results_objects.resize(objects.GetCount());
-
-		meshletAllocator.store(0u);
 
 		parallel_bounds.clear();
 		parallel_bounds.resize((size_t)wi::jobsystem::DispatchGroupCount((uint32_t)objects.GetCount(), small_subtask_groupsize));
@@ -4531,26 +4991,7 @@ namespace wi::scene
 			AABB& aabb = aabb_objects[args.jobIndex];
 			GraphicsDevice* device = wi::graphics::GetDevice();
 
-			// Update occlusion culling status:
-			OcclusionResult& occlusion_result = occlusion_results_objects[args.jobIndex];
-			if (!wi::renderer::GetFreezeCullingCameraEnabled())
-			{
-				occlusion_result.occlusionHistory <<= 1u; // advance history by 1 frame
-				int query_id = occlusion_result.occlusionQueries[queryheap_idx];
-				if (queryResultBuffer[queryheap_idx].mapped_data != nullptr && query_id >= 0)
-				{
-					uint64_t visible = ((uint64_t*)queryResultBuffer[queryheap_idx].mapped_data)[query_id];
-					if (visible)
-					{
-						occlusion_result.occlusionHistory |= 1; // visible
-					}
-				}
-				else
-				{
-					occlusion_result.occlusionHistory |= 1; // visible
-				}
-			}
-			occlusion_result.occlusionQueries[queryheap_idx] = -1; // invalidate query
+			UpdateOcclusionResult(object.occlusion);
 
 			const LayerComponent* layer = layers.GetComponent(entity);
 			uint32_t layerMask;
@@ -4570,6 +5011,7 @@ namespace wi::scene
 			object.SetRequestPlanarReflection(false);
 			object.fadeDistance = object.draw_distance;
 			object.mesh_blend_required = false;
+			object.meshletCount = 0;
 
 			if (object.meshID != INVALID_ENTITY && meshes.Contains(object.meshID) && transforms.Contains(entity))
 			{
@@ -4595,25 +5037,26 @@ namespace wi::scene
 				const TransformComponent& transform = *transforms.GetComponent(entity);
 
 				XMMATRIX W = XMLoadFloat4x4(&transform.world);
+				const ArmatureComponent* armature = (mesh.IsSkinned() || mesh.IsDynamic()) ? armatures.GetComponent(mesh.armatureID) : nullptr;
+				SoftBodyPhysicsComponent* softbody = softbodies.GetComponent(object.meshID);
+				// armature rebase is removed from bones to bring them to local, it is applied to object here:
+				if (armature != nullptr && (softbody == nullptr || softbody->physicsobject == nullptr))
+				{
+					W = XMMatrixTranslation(armature->skinningRebase.x, armature->skinningRebase.y, armature->skinningRebase.z) * W;
+				}
 				aabb = mesh.aabb.transform(W);
 
 				if (mesh.IsSkinned() || mesh.IsDynamic())
 				{
 					object.SetDynamic(true);
-					const ArmatureComponent* armature = armatures.GetComponent(mesh.armatureID);
 					if (armature != nullptr)
 					{
 						aabb = AABB::Merge(aabb, armature->aabb);
 					}
 				}
 
-				ImpostorComponent* impostor = impostors.GetComponent(object.meshID);
-				if (impostor != nullptr)
-				{
-					object.fadeDistance = std::min(object.fadeDistance, impostor->swapInDistance);
-				}
+				object.fadeDistance = std::min(object.fadeDistance, mesh.impostorFadeDistance);
 
-				SoftBodyPhysicsComponent* softbody = softbodies.GetComponent(object.meshID);
 				if (softbody != nullptr)
 				{
 					if (wi::physics::IsEnabled())
@@ -4644,68 +5087,20 @@ namespace wi::scene
 					object.lod = ComputeObjectLODForView(object, aabb, mesh, camera.GetViewProjection());
 				}
 
-				union SortBits
-				{
-					struct
-					{
-						uint32_t shadertype : 6; // max 64 shader types
-						uint32_t blendmode : 3; // max 8 blendmodes
-						uint32_t doublesided : 1;	// bool
-						uint32_t tessellation : 1;	// bool
-						uint32_t alphatest : 1;		// bool
-						uint32_t customshader : 8;
-						uint32_t sort_priority : 4;
-						uint32_t unused : 8;
-					} bits;
-					uint32_t value;
-				} sort_bits;
-				static_assert(sizeof(SortBits) == sizeof(uint32_t));
-
-				sort_bits.bits.tessellation = mesh.GetTessellationFactor() > 0;
-				sort_bits.bits.doublesided = mesh.IsDoubleSided();
+				SortBits sort_bits;
+				sort_bits.value = mesh.sort_bits;
 				sort_bits.bits.sort_priority = object.sort_priority;
+				object.sort_bits = sort_bits.value;
+
+				object.filterMaskDynamic = mesh.filterMaskDynamic;
+				object.SetRequestPlanarReflection(mesh.planar_refleection_request);
+				object.mesh_blend_required = mesh.mesh_blend_request;
+
+				object.meshletCount = mesh.meshletCount;
 
 				uint32_t first_subset = 0;
 				uint32_t last_subset = 0;
 				mesh.GetLODSubsetRange(object.lod, first_subset, last_subset);
-				for (uint32_t subsetIndex = first_subset; subsetIndex < last_subset; ++subsetIndex)
-				{
-					const MeshComponent::MeshSubset& subset = mesh.subsets[subsetIndex];
-					const MaterialComponent* material = materials.GetComponent(subset.materialID);
-
-					if (material != nullptr)
-					{
-						object.filterMaskDynamic |= material->GetFilterMask();
-
-						if (material->HasPlanarReflection())
-						{
-							object.SetRequestPlanarReflection(true);
-						}
-
-						if (material->GetMeshBlend() > 0)
-						{
-							object.mesh_blend_required = true;
-						}
-
-						sort_bits.bits.shadertype |= 1 << material->shaderType;
-						sort_bits.bits.blendmode |= 1 << material->GetBlendMode();
-						sort_bits.bits.doublesided |= material->IsDoubleSided();
-						sort_bits.bits.alphatest |= material->IsAlphaTestEnabled();
-
-						int customshader = material->GetCustomShaderID();
-						if (customshader >= 0)
-						{
-							sort_bits.bits.customshader |= 1 << customshader;
-						}
-					}
-				}
-
-				object.sort_bits = sort_bits.value;
-
-				//// Correction matrix for mesh normals with non-uniform object scaling:
-				//XMMATRIX worldMatrixInverseTranspose = XMMatrixTranspose(XMMatrixInverse(nullptr, W));
-				//XMFLOAT4X4 transformNormal;
-				//XMStoreFloat4x4(&transformNormal, worldMatrixInverseTranspose);
 
 				// Create GPU instance data:
 				ShaderMeshInstance inst = shader_mesh_instance_null;
@@ -4718,16 +5113,20 @@ namespace wi::scene
 				if (IsFormatUnorm(mesh.position_format) && !mesh.so_pos.IsValid())
 				{
 					// The UNORM correction is only done for the GPU data!
-					XMMATRIX R = mesh.aabb.getUnormRemapMatrix();
-					XMStoreFloat4x4(&worldMatrix, R * W);
-					XMStoreFloat4x4(&worldMatrixPrev, R * XMLoadFloat4x4(&worldMatrixPrev));
+					XMMATRIX Wdraw = W;
+					XMMATRIX Wprev = XMLoadFloat4x4(&worldMatrixPrev);
+					mesh.aabb.unormRemap(Wdraw);
+					mesh.aabb.unormRemap(Wprev);
+					XMStoreFloat4x4(&worldMatrix, Wdraw);
+					XMStoreFloat4x4(&worldMatrixPrev, Wprev);
 				}
 				inst.transform.Create(worldMatrix);
 				inst.transformPrev.Create(worldMatrixPrev);
 
-				XMVECTOR S, R, T;
-				XMMatrixDecompose(&S, &R, &T, W);
-				float size = std::max(XMVectorGetX(S), std::max(XMVectorGetY(S), XMVectorGetZ(S)));
+				const float axis_x = XMVectorGetX(XMVector3LengthSq(W.r[0]));
+				const float axis_y = XMVectorGetX(XMVector3LengthSq(W.r[1]));
+				const float axis_z = XMVectorGetX(XMVector3LengthSq(W.r[2]));
+				const float size = std::sqrt(std::max(axis_x, std::max(axis_y, axis_z)));
 
 				if (object.lightmap.IsValid())
 				{
@@ -4741,7 +5140,8 @@ namespace wi::scene
 				inst.baseGeometryCount = (uint)mesh.subsets.size();
 				inst.geometryOffset = inst.baseGeometryOffset + first_subset;
 				inst.geometryCount = last_subset - first_subset;
-				inst.meshletOffset = meshletAllocator.fetch_add(mesh.meshletCount, std::memory_order_relaxed);
+				inst.meshletOffset = ~0u; // shader atomic
+				inst.meshletCount = object.meshletCount;
 				inst.fadeDistance = object.fadeDistance;
 				inst.center = object.center;
 				inst.radius = object.radius;
@@ -4916,6 +5316,9 @@ namespace wi::scene
 			Entity entity = decals.GetEntity(i);
 			if (!transforms.Contains(entity))
 				continue;
+
+			UpdateOcclusionResult(decal.occlusion);
+
 			const TransformComponent& transform = *transforms.GetComponent(entity);
 			decal.world = transform.world;
 
@@ -4971,6 +5374,9 @@ namespace wi::scene
 			Entity entity = probes.GetEntity(probeIndex);
 			if (!transforms.Contains(entity))
 				continue;
+
+			UpdateOcclusionResult(probe.occlusion);
+
 			const TransformComponent& transform = *transforms.GetComponent(entity);
 
 			probe.position = transform.GetPosition();
@@ -5037,6 +5443,16 @@ namespace wi::scene
 	{
 		aabb_lights.resize(lights.GetCount());
 
+		sun_index = ~0u;
+		for (size_t i = 0; i < lights.GetCount(); ++i)
+		{
+			if (lights[i].GetType() == LightComponent::DIRECTIONAL)
+			{
+				sun_index = (uint32_t)i;
+				break;
+			}
+		}
+
 		wi::jobsystem::Dispatch(ctx, (uint32_t)lights.GetCount(), small_subtask_groupsize, [&](wi::jobsystem::JobArgs args) {
 
 			LightComponent& light = lights[args.jobIndex];
@@ -5044,19 +5460,8 @@ namespace wi::scene
 			if (!transforms.Contains(entity))
 				return;
 			const TransformComponent& transform = *transforms.GetComponent(entity);
-			AABB& aabb = aabb_lights[args.jobIndex];
 
-			light.occlusionquery = -1;
-
-			const LayerComponent* layer = layers.GetComponent(entity);
-			if (layer == nullptr)
-			{
-				aabb.layerMask = ~0;
-			}
-			else
-			{
-				aabb.layerMask = layer->GetLayerMask();
-			}
+			UpdateOcclusionResult(light.occlusion);
 
 			XMMATRIX W = XMLoadFloat4x4(&transform.world);
 			XMVECTOR S, R, T;
@@ -5072,11 +5477,8 @@ namespace wi::scene
 			default:
 			case LightComponent::DIRECTIONAL:
 				XMStoreFloat3(&light.direction, XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0, 1, 0, 0), W)));
-				aabb.createFromHalfWidth(XMFLOAT3(0, 0, 0), XMFLOAT3(FLT_MAX, FLT_MAX, FLT_MAX));
-				locker.lock();
-				if (args.jobIndex < weather.most_important_light_index)
+				if (args.jobIndex == sun_index)
 				{
-					weather.most_important_light_index = args.jobIndex;
 					weather.sunColor = light.color;
 					weather.sunColor.x *= light.intensity;
 					weather.sunColor.y *= light.intensity;
@@ -5084,20 +5486,28 @@ namespace wi::scene
 					weather.sunDirection = light.direction;
 					weather.stars_rotation_quaternion = light.rotation;
 				}
-				locker.unlock();
 				break;
 			case LightComponent::SPOT:
 				XMStoreFloat3(&light.direction, XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0, 1, 0, 0), W)));
-				aabb.createFromHalfWidth(light.position, XMFLOAT3(light.GetRange(), light.GetRange(), light.GetRange()));
 				break;
 			case LightComponent::POINT:
 				XMStoreFloat3(&light.direction, XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(1, 0, 0, 0), W)));
-				aabb.createFromHalfWidth(light.position, XMFLOAT3(light.GetRange(), light.GetRange(), light.GetRange()));
 				break;
 			case LightComponent::RECTANGLE:
 				XMStoreFloat3(&light.direction, XMVector3Normalize(XMVector3TransformNormal(XMVectorSet(0, 0, -1, 0), W)));
-				aabb.createFromHalfWidth(light.position, XMFLOAT3(light.GetRange(), light.GetRange(), light.GetRange()));
 				break;
+			}
+
+			AABB& aabb = aabb_lights[args.jobIndex];
+			aabb = light.GetAABB();
+			const LayerComponent* layer = layers.GetComponent(entity);
+			if (layer == nullptr)
+			{
+				aabb.layerMask = ~0;
+			}
+			else
+			{
+				aabb.layerMask = layer->GetLayerMask();
 			}
 
 			light.maskTexDescriptor = -1;
@@ -5155,6 +5565,8 @@ namespace wi::scene
 			if (!transforms.Contains(entity))
 				return;
 
+			UpdateOcclusionResult(hair.occlusion);
+
 			if (hair.IsDirty())
 			{
 				hair.SetDirty(false);
@@ -5182,8 +5594,7 @@ namespace wi::scene
 
 			uint32_t indexCount = hair.GetIndexCount();
 			uint32_t triangleCount = indexCount / 3u;
-			uint32_t meshletCount = triangle_count_to_meshlet_count(triangleCount);
-			uint32_t meshletOffset = meshletAllocator.fetch_add(meshletCount, std::memory_order_relaxed);
+			hair.meshletCount = triangle_count_to_meshlet_count(triangleCount);
 
 			ShaderGeometry geometry = shader_geometry_null;
 			geometry.indexOffset = 0;
@@ -5196,15 +5607,14 @@ namespace wi::scene
 			geometry.vb_uvs = hair.vb_uvs.descriptor_srv;
 			geometry.flags = SHADERMESH_FLAG_DOUBLE_SIDED | SHADERMESH_FLAG_HAIRPARTICLE;
 			geometry.meshletOffset = 0;
-			geometry.meshletCount = meshletCount;
+			geometry.meshletCount = hair.meshletCount;
 			geometry.aabb_min = hair.aabb._min;
 			geometry.aabb_max = hair.aabb._max;
 
 			size_t geometryAllocation = geometryAllocator.fetch_add(1);
 			std::memcpy(geometryArrayMapped + geometryAllocation, &geometry, sizeof(geometry));
 
-			ShaderMeshInstance inst;
-			inst.init();
+			ShaderMeshInstance inst = shader_mesh_instance_null;
 			inst.uid = entity;
 			inst.layerMask = hair.layerMask;
 			inst.emissive = wi::math::pack_half3(XMFLOAT3(1, 1, 1));
@@ -5215,7 +5625,9 @@ namespace wi::scene
 			inst.geometryCount = 1;
 			inst.baseGeometryOffset = inst.geometryOffset;
 			inst.baseGeometryCount = inst.geometryCount;
-			inst.meshletOffset = meshletOffset;
+			inst.meshletOffset = ~0u; // shader atomic
+			inst.meshletCount = hair.meshletCount;
+			inst.fadeDistance = FLT_MAX;
 			inst.vb_wetmap = hair.wetmap.descriptor_srv;
 
 			XMFLOAT4X4 remapMatrix = wi::math::IDENTITY_MATRIX;
@@ -5223,10 +5635,6 @@ namespace wi::scene
 			{
 				XMStoreFloat4x4(&remapMatrix, hair.aabb.getUnormRemapMatrix());
 				inst.transform.Create(remapMatrix);
-			}
-			else
-			{
-				inst.transform.init();
 			}
 			inst.transformPrev = inst.transform;
 
@@ -5323,8 +5731,7 @@ namespace wi::scene
 			size_t geometryAllocation = geometryAllocator.fetch_add(1);
 			std::memcpy(geometryArrayMapped + geometryAllocation, &geometry, sizeof(geometry));
 
-			ShaderMeshInstance inst;
-			inst.init();
+			ShaderMeshInstance inst = shader_mesh_instance_null;
 			inst.uid = entity;
 			inst.layerMask = emitter.layerMask;
 			inst.emissive = wi::math::pack_half3(XMFLOAT3(1, 1, 1));
@@ -5412,7 +5819,6 @@ namespace wi::scene
 		if (weathers.GetCount() > 0)
 		{
 			weather = weathers[0];
-			weather.most_important_light_index = ~0;
 
 			if (weather.IsOceanEnabled() && !ocean.IsValid())
 			{
@@ -5519,8 +5925,7 @@ namespace wi::scene
 			rainEmitter.UpdateCPU(transform, dt);
 			rain_blocker_dummy_light.cascade_distances[0] = transform.scale_local.x;
 
-			ShaderMaterial material;
-			material.init();
+			ShaderMaterial material = shader_material_null;
 			rainMaterial.WriteShaderMaterial(&material);
 			std::memcpy(materialArrayMapped + rainMaterialOffset, &material, sizeof(material));
 
@@ -5537,8 +5942,7 @@ namespace wi::scene
 
 			std::memcpy(geometryArrayMapped + rainGeometryOffset, &geometry, sizeof(geometry));
 
-			ShaderMeshInstance inst;
-			inst.init();
+			ShaderMeshInstance inst = shader_mesh_instance_null;
 			inst.uid = 0;
 			inst.layerMask = ~0u;
 			inst.emissive = wi::math::pack_half3(XMFLOAT3(1, 1, 1));
@@ -5631,6 +6035,11 @@ namespace wi::scene
 	}
 	void Scene::RunVideoUpdateSystem(wi::jobsystem::context& ctx)
 	{
+		wi::audio::SoundInstance3D instance3D;
+		instance3D.listenerPos = camera.Eye;
+		instance3D.listenerUp = camera.Up;
+		instance3D.listenerFront = camera.At;
+
 		for (size_t i = 0; i < videos.GetCount(); ++i)
 		{
 			VideoComponent& video = videos[i];
@@ -5671,6 +6080,21 @@ namespace wi::scene
 			video.videoinstance.flags |= wi::video::VideoInstance::Flags::Mipmapped;
 
 			wi::video::UpdateVideo(&video.videoinstance, dt);
+
+			if (video.videoinstance.audio.IsValid())
+			{
+				const Entity entity = videos.GetEntity(i);
+				const TransformComponent* transform = transforms.GetComponent(entity);
+				if (transform != nullptr)
+				{
+					instance3D.emitterPos = transform->GetPosition();
+					instance3D.emitterFront = transform->GetForward();
+					instance3D.emitterUp = transform->GetUp();
+					instance3D.emitterRadius = 0;
+					wi::audio::Update3D(&video.videoinstance.audio, instance3D);
+				}
+				wi::audio::SetVolume(video.volume, &video.videoinstance.audio);
+			}
 		}
 	}
 	void Scene::RunScriptUpdateSystem(wi::jobsystem::context& ctx)
@@ -5845,6 +6269,7 @@ namespace wi::scene
 				const bool any_movement = character.movement.x != 0 || character.movement.y != 0 || character.movement.z != 0;
 
 				// Swimming:
+				const bool was_swimming = character.swimming;
 				character.swimming = false;
 				float swim_offset = 0;
 				if (humanoid != nullptr && humanoid->bones[size_t(HumanoidComponent::HumanoidBone::Neck)] != INVALID_ENTITY)
@@ -5857,7 +6282,9 @@ namespace wi::scene
 						neck_pos.y += character.water_vertical_offset;
 						XMFLOAT3 ocean_pos = GetOceanPosAt(neck_pos);
 						float water_distance = ocean_pos.y - neck_pos.y;
-						if (water_distance > 0)
+						const bool jumping_out = water_distance < 0.0f && character.velocity.y > 1.0f;
+						const float water_slack = (was_swimming && !character.ground_intersect && !jumping_out) ? 0.45f : 0.0f;
+						if (ocean.IsValid() && water_distance > -water_slack)
 						{
 							// Ocean is above the neck:
 							character.swimming = true;
@@ -5871,6 +6298,16 @@ namespace wi::scene
 							{
 								character.swimming = true;
 								swim_offset = result.distance;
+							}
+							else if (water_slack > 0.0f)
+							{
+								ray = Ray(neck_pos, XMFLOAT3(0, -1, 0), 0, water_slack);
+								result = Intersects(ray, FILTER_WATER);
+								if (result.entity != INVALID_ENTITY)
+								{
+									character.swimming = true;
+									swim_offset = -result.distance;
+								}
 							}
 						}
 					}
@@ -5998,7 +6435,13 @@ namespace wi::scene
 				character.accumulator = clamp(character.accumulator, 0.0f, timestep);
 				character.alpha = character.accumulator / timestep;
 
-				position += XMVectorSet(0, swim_offset, 0, 0);
+				if (character.swimming && swim_offset != 0.0f)
+				{
+					const XMVECTOR correction = XMVectorSet(0, swim_offset * saturate(8 * dt), 0, 0);
+					position += correction;
+					XMVECTOR position_prev_v = XMLoadFloat3(&character.position_prev);
+					XMStoreFloat3(&character.position_prev, position_prev_v + correction);
+				}
 
 				const float horizontal_velocity_length = XMVectorGetX(XMVector3Length(XMVectorSetY(velocity, 0)));
 
@@ -6019,8 +6462,9 @@ namespace wi::scene
 
 				// Smooth leaning:
 				const float turn_leaning = clamp(faceangle / XM_PI * horizontal_velocity_length * facing_correctness, -leaning_limit, leaning_limit);
-				character.leaning_next = lerp(character.leaning_next, turn_leaning, dt * 5);
-				character.leaning = lerp(character.leaning, character.leaning_next, dt * 5);
+				const float leaning_t = saturate(dt * 5);
+				character.leaning_next = lerp(character.leaning_next, turn_leaning, leaning_t);
+				character.leaning = lerp(character.leaning, character.leaning_next, leaning_t);
 
 				character.anim_timer = 0; // default 0 but overridden if there is valid anim
 
@@ -6181,9 +6625,14 @@ namespace wi::scene
 			SplineComponent& spline = splines[args.jobIndex];
 			Entity entity = splines.GetEntity(args.jobIndex);
 
-			bool dirty = spline.prev_mesh_generation_subdivision != spline.mesh_generation_subdivision;
+			const bool meshgen = spline.mesh_generation_subdivision > 0;
+			bool dirty = false;
+			if (meshgen)
+			{
+				dirty |= spline.prev_mesh_generation_subdivision != spline.mesh_generation_subdivision;
 			dirty |= spline.prev_mesh_generation_vertical_subdivision != spline.mesh_generation_vertical_subdivision;
-			dirty |= spline.prev_mesh_generation_nodes != (int)spline.spline_node_entities.size();
+			}
+			dirty |= spline.prev_nodes != (int)spline.spline_node_entities.size();
 			dirty |= spline.prev_looped != spline.IsLooped();
 			dirty |= spline.prev_filled != spline.IsFilled();
 			dirty |= spline.prev_width != spline.width;
@@ -6198,6 +6647,7 @@ namespace wi::scene
 			dirty_terrain |= spline.prev_width != spline.width;
 			dirty_terrain |= spline.prev_rotation != spline.rotation;
 
+			spline.prev_nodes = (int)spline.spline_node_entities.size();
 			spline.prev_width = spline.width;
 			spline.prev_rotation = spline.rotation;
 			spline.prev_fill_normals_mode = spline.fill_normals_mode;
@@ -6216,7 +6666,6 @@ namespace wi::scene
 			}
 
 			// BEFORE mesh update: LOCAL space transform (because mesh will be also transformed by ObjectComponent instance)
-			spline.precomputed_total_distance = 0;
 			for (size_t i = 0; i < spline.spline_node_entities.size(); ++i)
 			{
 				Entity node_entity = spline.spline_node_entities[i];
@@ -6233,6 +6682,10 @@ namespace wi::scene
 					spline.spline_node_transforms[i].ApplyTransform();
 				}
 			}
+			if (dirty)
+			{
+				spline.precomputed_total_distance = 0;
+			}
 
 			spline.SetDirty(dirty);
 			spline.dirty_terrain |= dirty_terrain; // flag removal only by terrain gen
@@ -6240,7 +6693,7 @@ namespace wi::scene
 			// Mesh generation:
 			if (dirty && spline.spline_node_transforms.size() > 1)
 			{
-				if (spline.mesh_generation_subdivision > 0)
+				if (meshgen)
 				{
 					MeshComponent* mesh = meshes.GetComponent(entity);
 					if (mesh != nullptr)
@@ -6248,7 +6701,6 @@ namespace wi::scene
 						spline.PrecomputeSplineNodeDistances(); // local space
 						spline.prev_mesh_generation_subdivision = spline.mesh_generation_subdivision;
 						spline.prev_mesh_generation_vertical_subdivision = spline.mesh_generation_vertical_subdivision;
-						spline.prev_mesh_generation_nodes = (int)spline.spline_node_entities.size();
 
 						const size_t segmentCount = (spline.spline_node_transforms.size() - 1) * (size_t)spline.mesh_generation_subdivision;
 						const int verticalSegments = std::max(0, spline.mesh_generation_vertical_subdivision + 3);
@@ -6530,7 +6982,6 @@ namespace wi::scene
 			}
 
 			// AFTER mesh generation, parented update:
-			spline.precomputed_total_distance = 0;
 			for (size_t i = 0; i < spline.spline_node_entities.size(); ++i)
 			{
 				Entity node_entity = spline.spline_node_entities[i];
@@ -6541,12 +6992,15 @@ namespace wi::scene
 					spline.spline_node_transforms[i].ApplyTransform();
 				}
 			}
-
-			spline.PrecomputeSplineNodeDistances(); // world space
+			if (dirty)
+			{
+				spline.precomputed_total_distance = 0;
+			}
 
 			// Compute AABB:
 			if (dirty || (spline.dirty_terrain && spline.terrain_modifier_amount > 0))
 			{
+				spline.PrecomputeSplineNodeDistances(); // world space
 				spline.PrecomputeSplineBounds(4);
 			}
 
@@ -7677,21 +8131,21 @@ namespace wi::scene
 					// Find the nearest point on each edge.
 
 					// Edge 0,1
-					XMVECTOR Point1 = DirectX::Internal::PointOnLineSegmentNearestPoint(p0, p1, Center);
+					XMVECTOR Point1 = wi::math::PointOnLineSegmentNearestPoint(p0, p1, Center);
 
 					// If the distance to the center of the sphere to the point is less than 
 					// the radius of the sphere then it must intersect.
 					Intersection = XMVectorOrInt(Intersection, XMVectorLessOrEqual(XMVector3LengthSq(XMVectorSubtract(Center, Point1)), RadiusSq));
 
 					// Edge 1,2
-					XMVECTOR Point2 = DirectX::Internal::PointOnLineSegmentNearestPoint(p1, p2, Center);
+					XMVECTOR Point2 = wi::math::PointOnLineSegmentNearestPoint(p1, p2, Center);
 
 					// If the distance to the center of the sphere to the point is less than 
 					// the radius of the sphere then it must intersect.
 					Intersection = XMVectorOrInt(Intersection, XMVectorLessOrEqual(XMVector3LengthSq(XMVectorSubtract(Center, Point2)), RadiusSq));
 
 					// Edge 2,0
-					XMVECTOR Point3 = DirectX::Internal::PointOnLineSegmentNearestPoint(p2, p0, Center);
+					XMVECTOR Point3 = wi::math::PointOnLineSegmentNearestPoint(p2, p0, Center);
 
 					// If the distance to the center of the sphere to the point is less than 
 					// the radius of the sphere then it must intersect.
@@ -7984,21 +8438,21 @@ namespace wi::scene
 					// Find the nearest point on each edge.
 
 					// Edge 0,1
-					XMVECTOR Point1 = DirectX::Internal::PointOnLineSegmentNearestPoint(p0, p1, Center);
+					XMVECTOR Point1 = wi::math::PointOnLineSegmentNearestPoint(p0, p1, Center);
 
 					// If the distance to the center of the sphere to the point is less than 
 					// the radius of the sphere then it must intersect.
 					Intersection = XMVectorOrInt(Intersection, XMVectorLessOrEqual(XMVector3LengthSq(XMVectorSubtract(Center, Point1)), RadiusSq));
 
 					// Edge 1,2
-					XMVECTOR Point2 = DirectX::Internal::PointOnLineSegmentNearestPoint(p1, p2, Center);
+					XMVECTOR Point2 = wi::math::PointOnLineSegmentNearestPoint(p1, p2, Center);
 
 					// If the distance to the center of the sphere to the point is less than 
 					// the radius of the sphere then it must intersect.
 					Intersection = XMVectorOrInt(Intersection, XMVectorLessOrEqual(XMVector3LengthSq(XMVectorSubtract(Center, Point2)), RadiusSq));
 
 					// Edge 2,0
-					XMVECTOR Point3 = DirectX::Internal::PointOnLineSegmentNearestPoint(p2, p0, Center);
+					XMVECTOR Point3 = wi::math::PointOnLineSegmentNearestPoint(p2, p0, Center);
 
 					// If the distance to the center of the sphere to the point is less than 
 					// the radius of the sphere then it must intersect.
@@ -9235,6 +9689,8 @@ namespace wi::scene
 
 	uint32_t Scene::ComputeObjectLODForView(const ObjectComponent& object, const AABB& aabb, const MeshComponent& mesh, const XMMATRIX& ViewProjection) const
 	{
+		if (mesh.GetLODCount() < 2)
+			return 0;
 		const float lod_max = float(mesh.GetLODCount() - 1);
 
 		// Estimate the object's projected screen-space size to pick a LOD by
@@ -9654,19 +10110,50 @@ namespace wi::scene
 	{
 		if (entity != INVALID_ENTITY)
 		{
-			for (size_t i = 0; i < armatures.GetCount(); ++i)
-			{
-				const ArmatureComponent& armature = armatures[i];
-				int boneIndex = -1;
-				for (auto& x : armature.boneCollection)
+			auto findInArmatures = [&](wi::ecs::Entity e, XMMATRIX& outBindMatrix) -> bool {
+				for (size_t i = 0; i < armatures.GetCount(); ++i)
 				{
-					boneIndex++;
-					if (x == entity)
+					const ArmatureComponent& armature = armatures[i];
+					int boneIndex = -1;
+					for (auto& x : armature.boneCollection)
 					{
-						XMMATRIX inverseBindMatrix = XMLoadFloat4x4(armature.inverseBindMatrices.data() + boneIndex);
-						XMMATRIX bindMatrix = XMMatrixInverse(nullptr, inverseBindMatrix);
-						return bindMatrix;
+						boneIndex++;
+						if (x == e)
+						{
+							XMMATRIX inverseBindMatrix = XMLoadFloat4x4(armature.inverseBindMatrices.data() + boneIndex);
+							outBindMatrix = XMMatrixInverse(nullptr, inverseBindMatrix);
+							return true;
+						}
 					}
+				}
+				return false;
+			};
+
+			XMMATRIX bindMatrix;
+			if (findInArmatures(entity, bindMatrix))
+			{
+				return bindMatrix;
+			}
+
+			// If entity is not directly in an armature (e.g. an unskinned tip/end bone),
+			// walk up the hierarchy so the rest pose stays in the same armature-local space
+			// as its skinned ancestor rather than mixing armature space with world space:
+			XMMATRIX localAccum = XMMatrixIdentity();
+			Entity curr = entity;
+			while (curr != INVALID_ENTITY)
+			{
+				const TransformComponent* currTransform = transforms.GetComponent(curr);
+				if (currTransform != nullptr)
+				{
+					localAccum = localAccum * currTransform->GetLocalMatrix();
+				}
+				const HierarchyComponent* hier = hierarchy.GetComponent(curr);
+				if (hier == nullptr)
+					break;
+				curr = hier->parentID;
+				if (findInArmatures(curr, bindMatrix))
+				{
+					return localAccum * bindMatrix;
 				}
 			}
 
@@ -9854,7 +10341,7 @@ namespace wi::scene
 
 		// We don't wait for this job here, it will be waited just before spring update
 	}
-	void Scene::UpdateSpringsTopDownRecursive(SpringComponent* parent_spring, SpringComponent& spring)
+	void Scene::UpdateSpringsTopDownRecursive(SpringComponent* parent_spring, SpringComponent& spring, float step_dt, float prev_dt, float substep_alpha, bool is_last_substep)
 	{
 		Entity entity = spring.entity;
 		TransformComponent& transform = *spring.transform;
@@ -9886,16 +10373,30 @@ namespace wi::scene
 
 			// Search for child to find the rest pose tail position:
 			bool child_found = false;
-			for (size_t j = 0; j < hierarchy.GetCount(); ++j)
+			if (!spring.children.empty())
 			{
-				const HierarchyComponent& hier = hierarchy[j];
-				Entity child = hierarchy.GetEntity(j);
-				if (hier.parentID == entity && transforms.Contains(child))
+				// Prefer a child spring in the same chain (avoids picking attached colliders or unrelated children):
+				Entity child = spring.children[0]->entity;
+				if (transforms.Contains(child))
 				{
 					tail = GetRestPose(child).r[3];
 					tail_currentpose = ComputeEntityMatrixRecursive(child).r[3];
 					child_found = true;
-					break;
+				}
+			}
+			if (!child_found)
+			{
+				for (size_t j = 0; j < hierarchy.GetCount(); ++j)
+				{
+					const HierarchyComponent& hier = hierarchy[j];
+					Entity child = hierarchy.GetEntity(j);
+					if (hier.parentID == entity && transforms.Contains(child) && !colliders.Contains(child))
+					{
+						tail = GetRestPose(child).r[3];
+						tail_currentpose = ComputeEntityMatrixRecursive(child).r[3];
+						child_found = true;
+						break;
+					}
 				}
 			}
 			if (!child_found)
@@ -9915,6 +10416,7 @@ namespace wi::scene
 			XMStoreFloat3(&spring.boneAxis, axis);
 			XMStoreFloat3(&spring.currentTail, tail_currentpose);
 			spring.prevTail = spring.currentTail;
+			XMStoreFloat3(&spring.prevRoot, position_root_currentpose);
 		}
 
 		XMMATRIX parentWorldMatrix = XMMatrixIdentity();
@@ -9932,13 +10434,33 @@ namespace wi::scene
 		{
 			position_root = XMLoadFloat3(&parent_spring->currentTail);
 		}
+		else
+		{
+			// Interpolate root position across substeps so large low-FPS jumps don't inject false velocity spikes:
+			const XMVECTOR target_root = position_root;
+			const XMVECTOR start_root = XMLoadFloat3(&spring.prevRoot);
+			position_root = XMVectorLerp(start_root, target_root, substep_alpha);
+			if (is_last_substep)
+			{
+				XMStoreFloat3(&spring.prevRoot, target_root);
+			}
+		}
 
 		XMVECTOR boneAxis = XMLoadFloat3(&spring.boneAxis);
 		boneAxis = XMVector3TransformNormal(boneAxis, parentWorldMatrix);
 
 		const float boneLength = XMVectorGetX(XMVector3Length(boneAxis));
+		if (boneLength <= 1e-5f)
+		{
+			for (SpringComponent* child : spring.children)
+			{
+				UpdateSpringsTopDownRecursive(&spring, *child, step_dt, prev_dt, substep_alpha, is_last_substep);
+			}
+			return;
+		}
 		boneAxis /= boneLength;
-		const float dragForce = spring.dragForce;
+
+		const float dragForce = clamp(spring.dragForce, 0.0f, 1.0f);
 		const float stiffnessForce = spring.stiffnessForce;
 		const XMVECTOR gravityDir = XMLoadFloat3(&spring.gravityDir);
 		const float gravityPower = spring.gravityPower;
@@ -9946,8 +10468,10 @@ namespace wi::scene
 		const XMVECTOR tail_current = XMLoadFloat3(&spring.currentTail);
 		const XMVECTOR tail_prev = XMLoadFloat3(&spring.prevTail);
 
-		XMVECTOR inertia = (tail_current - tail_prev) * (1 - dragForce);
-		XMVECTOR stiffness = boneAxis * stiffnessForce;
+		const float damping = std::pow(std::max(0.0f, 1.0f - dragForce), step_dt * 60.0f);
+		const XMVECTOR velocity = (tail_current - tail_prev) / prev_dt;
+		const XMVECTOR inertia = velocity * (damping * step_dt);
+		const XMVECTOR stiffness = boneAxis * stiffnessForce;
 		XMVECTOR external = XMVectorZero();
 
 		if (spring.windForce > 0)
@@ -9960,11 +10484,73 @@ namespace wi::scene
 			external += gravityDir * gravityPower;
 		}
 
-		XMVECTOR tail_next = tail_current + inertia + dt * (stiffness + external);
-		XMVECTOR to_tail = XMVector3Normalize(tail_next - position_root);
+		const float accel_scale = 60.0f * step_dt * step_dt;
+		XMVECTOR tail_next = tail_current + inertia + (stiffness + external) * accel_scale;
 
-		// Limit offset to keep distance from parent:
-		tail_next = position_root + to_tail * boneLength;
+		const float stretch = clamp(spring.stretchiness, 0.0f, 1.0f);
+		const float max_stretch = stretch * 0.5f;
+		const float min_len = boneLength * (1.0f - max_stretch);
+		const float max_len = boneLength * (1.0f + max_stretch);
+
+		float elastic_len_target = boneLength;
+		if (stretch > 0.0f)
+		{
+			const float curr_len = XMVectorGetX(XMVector3Length(tail_current - position_root));
+			const XMVECTOR tail_no_stiffness = tail_current + inertia + external * accel_scale;
+			const float raw_len = XMVectorGetX(XMVector3Length(tail_no_stiffness - position_root));
+			const float radial_restore = ((boneLength - curr_len) / boneLength) * stiffnessForce * accel_scale;
+			const float retain = std::pow(stretch, step_dt * 60.0f);
+			elastic_len_target = clamp(wi::math::Lerp(boneLength, raw_len + radial_restore, retain), min_len, max_len);
+		}
+
+		auto apply_cone_limit = [&](XMVECTOR& dir) {
+			if (spring.limitAngle > 0.0f)
+			{
+				const float max_angle = clamp(spring.limitAngle, 0.0f, XM_PI);
+				const float cos_limit = std::cos(max_angle);
+				const float cos_angle = clamp(XMVectorGetX(XMVector3Dot(boneAxis, dir)), -1.0f, 1.0f);
+				if (cos_angle < cos_limit)
+				{
+					XMVECTOR perp = dir - boneAxis * cos_angle;
+					const float perp_len_sq = XMVectorGetX(XMVector3LengthSq(perp));
+					if (perp_len_sq > 1e-10f)
+					{
+						perp = perp / std::sqrt(perp_len_sq);
+					}
+					else
+					{
+						const XMVECTOR fallback = std::abs(XMVectorGetY(boneAxis)) < 0.99f ? XMVectorSet(0, 1, 0, 0) : XMVectorSet(1, 0, 0, 0);
+						perp = XMVector3Normalize(XMVector3Cross(boneAxis, fallback));
+					}
+					dir = XMVector3Normalize(boneAxis * cos_limit + perp * std::sin(max_angle));
+				}
+			}
+		};
+
+		auto constrain_tail = [&](XMVECTOR& pos_tail, XMVECTOR& out_dir, float target_len) {
+			const XMVECTOR delta = pos_tail - position_root;
+			const float raw_len_sq = XMVectorGetX(XMVector3LengthSq(delta));
+			float raw_len = boneLength;
+			if (raw_len_sq > 1e-10f)
+			{
+				raw_len = std::sqrt(raw_len_sq);
+				out_dir = delta / raw_len;
+			}
+			else
+			{
+				out_dir = boneAxis;
+			}
+
+			apply_cone_limit(out_dir);
+			if (target_len < 0.0f)
+			{
+				target_len = stretch > 0.0f ? clamp(raw_len, min_len, max_len) : boneLength;
+			}
+			pos_tail = position_root + out_dir * target_len;
+		};
+
+		XMVECTOR to_tail = boneAxis;
+		constrain_tail(tail_next, to_tail, elastic_len_target);
 
 #if 1
 		// Collider checks:
@@ -9977,8 +10563,8 @@ namespace wi::scene
 
 		if (colliders_cpu != nullptr && collider_bvh.IsValid())
 		{
-			collider_bvh.Intersects(tail_sphere, 0, [&](uint32_t collider_index) {
-				if (colliders.GetCount() <= collider_index)
+			collider_bvh.Intersects(tail_sphere, 0, [this, &tail_sphere, &tail_next, &to_tail, &constrain_tail, hitRadius](uint32_t collider_index) {
+				if (collider_count_cpu <= collider_index)
 					return;
 				const ColliderComponent& collider = colliders_cpu[collider_index];
 
@@ -10001,10 +10587,7 @@ namespace wi::scene
 				if (dist < 0)
 				{
 					tail_next = tail_next - XMLoadFloat3(&direction) * dist;
-					to_tail = XMVector3Normalize(tail_next - position_root);
-
-					// Limit offset to keep distance from parent:
-					tail_next = position_root + to_tail * boneLength;
+					constrain_tail(tail_next, to_tail, -1.0f);
 
 					XMStoreFloat3(&tail_sphere.center, tail_next);
 					tail_sphere.radius = hitRadius;
@@ -10017,9 +10600,28 @@ namespace wi::scene
 		XMStoreFloat3(&spring.currentTail, tail_next);
 
 		// Rotate to face tail position:
-		const XMVECTOR axis = XMVector3Normalize(XMVector3Cross(boneAxis, to_tail));
-		const float angle = XMScalarACos(XMVectorGetX(XMVector3Dot(boneAxis, to_tail)));
-		const XMVECTOR Q = XMQuaternionNormalize(XMQuaternionRotationNormal(axis, angle));
+		const float dot = clamp(XMVectorGetX(XMVector3Dot(boneAxis, to_tail)), -1.0f, 1.0f);
+		XMVECTOR Q = XMQuaternionIdentity();
+		if (dot < 0.99999f)
+		{
+			if (dot > -0.99999f)
+			{
+				const XMVECTOR cross = XMVector3Cross(boneAxis, to_tail);
+				const float cross_len_sq = XMVectorGetX(XMVector3LengthSq(cross));
+				if (cross_len_sq > 1e-10f)
+				{
+					const XMVECTOR axis = cross / std::sqrt(cross_len_sq);
+					const float angle = XMScalarACos(dot);
+					Q = XMQuaternionNormalize(XMQuaternionRotationNormal(axis, angle));
+				}
+			}
+			else
+			{
+				const XMVECTOR fallback = std::abs(XMVectorGetY(boneAxis)) < 0.99f ? XMVectorSet(0, 1, 0, 0) : XMVectorSet(1, 0, 0, 0);
+				const XMVECTOR axis = XMVector3Normalize(XMVector3Cross(boneAxis, fallback));
+				Q = XMQuaternionNormalize(XMQuaternionRotationNormal(axis, XM_PI));
+			}
+		}
 
 		// Modify world matrix:
 		XMMATRIX M = XMLoadFloat4x4(&transform.world);
@@ -10027,6 +10629,13 @@ namespace wi::scene
 		XMMatrixDecompose(&S, &R, &T, M);
 
 		T = position_root;
+		if (parent_spring == nullptr && stretch > 0.0f)
+		{
+			const XMVECTOR tail_rigid = position_root + to_tail * boneLength;
+			const XMVECTOR radial_offset = tail_next - tail_rigid;
+			const XMVECTOR sway_offset = (to_tail - boneAxis) * (boneLength * 0.25f * stretch);
+			T += radial_offset + sway_offset;
+		}
 		R = XMQuaternionMultiply(R, Q);
 		R = XMQuaternionNormalize(R);
 
@@ -10048,7 +10657,7 @@ namespace wi::scene
 
 		for (SpringComponent* child : spring.children)
 		{
-			UpdateSpringsTopDownRecursive(&spring, *child);
+			UpdateSpringsTopDownRecursive(&spring, *child, step_dt, prev_dt, substep_alpha, is_last_substep);
 		}
 	}
 
@@ -10084,14 +10693,55 @@ namespace wi::scene
 		int cnt = 0;
 		for (uint32_t i = 0; i < colliders.GetCount(); ++i)
 		{
+			const Entity entityA = colliders.GetEntity(i);
 			const ColliderComponent& colliderA = colliders[i];
+			const HierarchyComponent* hierA = hierarchy.GetComponent(entityA);
+			const Entity parentA = hierA != nullptr ? hierA->parentID : INVALID_ENTITY;
+			const TransformComponent* transformA = transforms.GetComponent(entityA);
 			for (uint32_t j = i + 1; j < colliders.GetCount();)
 			{
+				const Entity entityB = colliders.GetEntity(j);
 				const ColliderComponent& colliderB = colliders[j];
-				if (std::memcmp(&colliderA, &colliderB, sizeof(ColliderComponent)) == 0)
+				const HierarchyComponent* hierB = hierarchy.GetComponent(entityB);
+				const Entity parentB = hierB != nullptr ? hierB->parentID : INVALID_ENTITY;
+				const TransformComponent* transformB = transforms.GetComponent(entityB);
+
+				const bool same_parent = (parentA == parentB);
+				const bool same_params =
+					colliderA._flags == colliderB._flags &&
+					colliderA.shape == colliderB.shape &&
+					colliderA.radius == colliderB.radius &&
+					colliderA.offset.x == colliderB.offset.x &&
+					colliderA.offset.y == colliderB.offset.y &&
+					colliderA.offset.z == colliderB.offset.z &&
+					colliderA.tail.x == colliderB.tail.x &&
+					colliderA.tail.y == colliderB.tail.y &&
+					colliderA.tail.z == colliderB.tail.z;
+
+				bool same_transform = true;
+				if (transformA != nullptr && transformB != nullptr)
+				{
+					same_transform =
+						transformA->translation_local.x == transformB->translation_local.x &&
+						transformA->translation_local.y == transformB->translation_local.y &&
+						transformA->translation_local.z == transformB->translation_local.z &&
+						transformA->rotation_local.x == transformB->rotation_local.x &&
+						transformA->rotation_local.y == transformB->rotation_local.y &&
+						transformA->rotation_local.z == transformB->rotation_local.z &&
+						transformA->rotation_local.w == transformB->rotation_local.w &&
+						transformA->scale_local.x == transformB->scale_local.x &&
+						transformA->scale_local.y == transformB->scale_local.y &&
+						transformA->scale_local.z == transformB->scale_local.z;
+				}
+				else if (transformA != transformB)
+				{
+					same_transform = false;
+				}
+
+				if (same_parent && same_params && same_transform)
 				{
 					cnt++;
-					colliders.Remove(colliders.GetEntity(j));
+					colliders.Remove(entityB);
 				}
 				else
 				{
@@ -10145,4 +10795,27 @@ namespace wi::scene
 			}
 		}
 	}
+
+	void Scene::UpdateOcclusionResult(OcclusionResult& occlusion)
+	{
+		if (!wi::renderer::GetFreezeCullingCameraEnabled())
+		{
+			occlusion.occlusionHistory <<= 1u; // advance history by 1 frame
+			const int query_id = occlusion.occlusionQueries[queryheap_idx];
+			if (queryResultBuffer[queryheap_idx].mapped_data != nullptr && query_id >= 0 && query_id < (int)queryHeap.desc.query_count)
+			{
+				uint64_t visible = ((uint64_t*)queryResultBuffer[queryheap_idx].mapped_data)[query_id];
+				if (visible)
+				{
+					occlusion.occlusionHistory |= 1; // visible
+				}
+			}
+			else
+			{
+				occlusion.occlusionHistory |= 1; // visible
+			}
+		}
+		occlusion.occlusionQueries[queryheap_idx] = -1; // invalidate query
+	}
+
 }

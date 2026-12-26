@@ -35,11 +35,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <mutex>
-
-#ifdef _WIN32
-#include <malloc.h> // alloca
-#endif // _WIN32
 
 using namespace wi::primitive;
 using namespace wi::graphics;
@@ -148,6 +145,7 @@ float DDGI_BLEND_SPEED = 0.1f;
 float GI_BOOST = 1.0f;
 bool MESH_SHADER_ALLOWED = false;
 bool MESHLET_OCCLUSION_CULLING = false;
+float CLUSTER_LOD_ERROR_THRESHOLD = 1.0f;
 std::atomic<size_t> SHADER_ERRORS{ 0 };
 std::atomic<size_t> SHADER_MISSING{ 0 };
 bool VXGI_ENABLED = false;
@@ -159,6 +157,7 @@ float CAPSULE_SHADOW_ANGLE = XM_PIDIV4;
 float CAPSULE_SHADOW_FADE = 0.2f;
 bool SHADOW_LOD_OVERRIDE = true;
 bool DEBUG_DRAW_ENABLED = true;
+bool DEBUG_MESHLETS = false;
 
 Texture shadowMapAtlas;
 Texture shadowMapAtlas_Transparent;
@@ -211,12 +210,12 @@ struct alignas(16) RenderBatch
 {
 	uint32_t meshIndex;
 	uint32_t instanceIndex;
-	uint16_t distance;
-	uint8_t camera_mask;
-	uint8_t lod_override; // if overriding the base object LOD is needed, specify less than 0xFF in this
-	uint32_t sort_bits; // an additional bitmask for sorting only, it should be used to reduce pipeline changes
+	uint32_t distance : 16;
+	uint32_t camera_mask : 16;
+	uint32_t lod_override : 8; // if overriding the base object LOD is needed, specify less than 0xFF in this
+	uint32_t sort_bits : 24; // an additional bitmask for sorting only, it should be used to reduce pipeline changes
 
-	inline void Create(uint32_t meshIndex, uint32_t instanceIndex, float distance, uint32_t sort_bits, uint8_t camera_mask = 0xFF, uint8_t lod_override = 0xFF)
+	inline void Create(uint32_t meshIndex, uint32_t instanceIndex, float distance, uint32_t sort_bits, uint16_t camera_mask = 0xFFFF, uint8_t lod_override = 0xFF)
 	{
 		this->meshIndex = meshIndex;
 		this->instanceIndex = instanceIndex;
@@ -313,7 +312,7 @@ struct RenderQueue
 	{
 		batches.clear();
 	}
-	inline void add(uint32_t meshIndex, uint32_t instanceIndex, float distance, uint32_t sort_bits, uint8_t camera_mask = 0xFF, uint8_t lod_override = 0xFF)
+	inline void add(uint32_t meshIndex, uint32_t instanceIndex, float distance, uint32_t sort_bits, uint16_t camera_mask = 1, uint8_t lod_override = 0xFF)
 	{
 		batches.emplace_back().Create(meshIndex, instanceIndex, distance, sort_bits, camera_mask, lod_override);
 	}
@@ -364,10 +363,22 @@ union ObjectRenderingVariant
 	uint32_t value;
 };
 static_assert(sizeof(ObjectRenderingVariant) == sizeof(uint32_t));
-inline PipelineState* GetObjectPSO(ObjectRenderingVariant variant)
+inline wi::unordered_map<uint32_t, PipelineState>& GetObjectPSOMap(ObjectRenderingVariant variant)
 {
 	static wi::unordered_map<uint32_t, PipelineState> PSO_object[RENDERPASS_COUNT][MaterialComponent::SHADERTYPE_COUNT][OBJECT_MESH_SHADER_PSO_COUNT];
-	return &PSO_object[variant.bits.renderpass][variant.bits.shadertype][variant.bits.mesh_shader][variant.value];
+	return PSO_object[variant.bits.renderpass][variant.bits.shadertype][variant.bits.mesh_shader];
+}
+// Lookup only, returns nullptr if not compiled yet: render threads call this in parallel, so it must never insert
+inline const PipelineState* GetObjectPSO(ObjectRenderingVariant variant)
+{
+	const auto& map = GetObjectPSOMap(variant);
+	const auto it = map.find(variant.value);
+	return it == map.end() ? nullptr : &it->second;
+}
+// Main thread only, while nothing is rendering (EVENT_THREAD_SAFE_POINT)
+inline void SetObjectPSO(ObjectRenderingVariant variant, const PipelineState& pso)
+{
+	GetObjectPSOMap(variant)[variant.value] = pso;
 }
 wi::jobsystem::context mesh_shader_ctx;
 wi::jobsystem::context object_pso_job_ctx;
@@ -382,13 +393,57 @@ wi::jobsystem::context raytracing_ctx;
 wi::jobsystem::context objectps_ctx;
 
 wi::vector<CustomShader> customShaders;
+wi::unordered_map<int, size_t> customShaderSlots;
+int nextCustomShaderID = 0;
+// Registry mutations are main-thread safe-point operations. RenderMeshes may
+// retain a pointer into customShaders for the duration of a draw, so no caller
+// may register, update or unregister shaders while rendering reads it.
+const CustomShader* FindCustomShader(int customShaderID)
+{
+	const auto it = customShaderSlots.find(customShaderID);
+	return it == customShaderSlots.end() ? nullptr : &customShaders[it->second];
+}
 int RegisterCustomShader(const CustomShader& customShader)
 {
-	static std::mutex locker;
-	std::scoped_lock lck(locker);
-	int result = (int)customShaders.size();
+	const int id = nextCustomShaderID++;
+	customShaderSlots[id] = customShaders.size();
 	customShaders.push_back(customShader);
-	return result;
+	customShaders.back().id = id;
+	return id;
+}
+bool UpdateCustomShader(int customShaderID, const CustomShader& customShader)
+{
+	const auto it = customShaderSlots.find(customShaderID);
+	if (it == customShaderSlots.end())
+		return false;
+	customShaders[it->second] = customShader;
+	customShaders[it->second].id = customShaderID;
+	return true;
+}
+bool UnregisterCustomShader(int customShaderID)
+{
+	const auto it = customShaderSlots.find(customShaderID);
+	if (it == customShaderSlots.end())
+		return false;
+
+	const size_t slot = it->second;
+	const size_t last = customShaders.size() - 1;
+	if (slot != last)
+	{
+		customShaders[slot] = std::move(customShaders[last]);
+		customShaderSlots[customShaders[slot].id] = slot;
+	}
+	customShaders.pop_back();
+	customShaderSlots.erase(it);
+	return true;
+}
+bool GetCustomShader(int customShaderID, CustomShader& result)
+{
+	const CustomShader* shader = FindCustomShader(customShaderID);
+	if (shader == nullptr)
+		return false;
+	result = *shader;
+	return true;
 }
 const wi::vector<CustomShader>& GetCustomShaders()
 {
@@ -572,7 +627,7 @@ SHADERTYPE GetDSTYPE(RENDERPASS renderPass, bool tessellation, bool alphatest)
 
 	return SHADERTYPE_COUNT;
 }
-SHADERTYPE GetPSTYPE(RENDERPASS renderPass, bool tessellation, bool alphatest, bool transparent, MaterialComponent::SHADERTYPE shaderType)
+SHADERTYPE GetPSTYPE(RENDERPASS renderPass, bool tessellation, bool alphatest, bool transparent, MaterialComponent::SHADERTYPE shaderType, bool mesh_shader = false)
 {
 	SHADERTYPE realPS = SHADERTYPE_COUNT;
 
@@ -584,17 +639,17 @@ SHADERTYPE GetPSTYPE(RENDERPASS renderPass, bool tessellation, bool alphatest, b
 	case RENDERPASS_PREPASS:
 		if (alphatest)
 		{
-			realPS = PSTYPE_OBJECT_PREPASS_ALPHATEST;
+			realPS = mesh_shader ? PSTYPE_OBJECT_PREPASS_ALPHATEST_MS : PSTYPE_OBJECT_PREPASS_ALPHATEST;
 		}
 		else
 		{
-			realPS = PSTYPE_OBJECT_PREPASS;
+			realPS = mesh_shader ? PSTYPE_OBJECT_PREPASS_MS : PSTYPE_OBJECT_PREPASS;
 		}
 		break;
 	case RENDERPASS_PREPASS_DEPTHONLY:
 		if (alphatest)
 		{
-			realPS = PSTYPE_OBJECT_PREPASS_DEPTHONLY_ALPHATEST;
+			realPS = mesh_shader ? PSTYPE_OBJECT_PREPASS_DEPTHONLY_ALPHATEST_MS : PSTYPE_OBJECT_PREPASS_DEPTHONLY_ALPHATEST;
 		}
 		break;
 	case RENDERPASS_ENVMAPCAPTURE:
@@ -642,7 +697,10 @@ PipelineState PSO_lensflare;
 
 PipelineState PSO_downsampledepthbuffer;
 PipelineState PSO_upsample_bilateral;
+PipelineState PSO_upsample_bilateral_msaa;
 PipelineState PSO_volumetricclouds_upsample;
+PipelineState PSO_volumetricclouds_upsample_msaa;
+PipelineState PSO_aerialperspective_blend_msaa;
 PipelineState PSO_outline;
 PipelineState PSO_copyDepth;
 PipelineState PSO_copyStencilBit[8];
@@ -709,8 +767,31 @@ const Shader* GetShader(SHADERTYPE id)
 	{
 		wi::jobsystem::Wait(objectps_ctx);
 	}
-	wi::jobsystem::Wait(raytracing_ctx);
-	wi::jobsystem::Wait(mesh_shader_ctx);
+	if (id == ASTYPE_OBJECT ||
+		(id >= MSTYPE_OBJECT && id <= MSTYPE_SHADOW_TRANSPARENT) ||
+		id == PSTYPE_OBJECT_PREPASS_MS ||
+		id == PSTYPE_OBJECT_PREPASS_ALPHATEST_MS ||
+		id == PSTYPE_OBJECT_PREPASS_DEPTHONLY_ALPHATEST_MS)
+	{
+		wi::jobsystem::Wait(mesh_shader_ctx);
+	}
+	if (id == CSTYPE_POSTPROCESS_RTSHADOW ||
+		id == CSTYPE_POSTPROCESS_RTSHADOW_DENOISE_TILECLASSIFICATION ||
+		id == CSTYPE_POSTPROCESS_RTSHADOW_DENOISE_FILTER ||
+		id == CSTYPE_POSTPROCESS_RTSHADOW_DENOISE_TEMPORAL ||
+		id == CSTYPE_POSTPROCESS_RTAO ||
+		id == CSTYPE_POSTPROCESS_RTAO_DENOISE_TILECLASSIFICATION ||
+		id == CSTYPE_POSTPROCESS_RTAO_DENOISE_FILTER ||
+		id == CSTYPE_POSTPROCESS_RTREFLECTION ||
+		id == CSTYPE_POSTPROCESS_RTDIFFUSE ||
+		id == CSTYPE_SURFEL_RAYTRACE ||
+		id == CSTYPE_RAYTRACE ||
+		id == CSTYPE_DDGI_RAYTRACE ||
+		id == PSTYPE_RENDERLIGHTMAP ||
+		id == RTTYPE_RTREFLECTION)
+	{
+		wi::jobsystem::Wait(raytracing_ctx);
+	}
 
 	return &shaders[id];
 }
@@ -949,6 +1030,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_IMPOSTOR_PREPASS], "impostorPS_prepass.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_IMPOSTOR_PREPASS_DEPTHONLY], "impostorPS_prepass_depthonly.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_IMPOSTOR_SIMPLE], "impostorPS_simple.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_IMPOSTOR_SHADOW], "impostorPS_shadow.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_LIGHTVISUALIZER_RECTLIGHT], "vRectLightPS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_VOLUMETRICLIGHT_DIRECTIONAL], "volumetricLight_DirectionalPS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_VOLUMETRICLIGHT_POINT], "volumetricLight_PointPS.cso"); });
@@ -971,9 +1053,12 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_RAYTRACE_DEBUGBVH], "raytrace_debugbvhPS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_DOWNSAMPLEDEPTHBUFFER], "downsampleDepthBuffer4xPS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_POSTPROCESS_UPSAMPLE_BILATERAL], "upsample_bilateralPS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_POSTPROCESS_UPSAMPLE_BILATERAL_MSAA], "upsample_bilateralPS.cso", ShaderModel::SM_6_0, { "MSAA" }); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_POSTPROCESS_OUTLINE], "outlinePS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_LENSFLARE], "lensFlarePS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_UPSAMPLE], "volumetricCloud_upsamplePS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_UPSAMPLE_MSAA], "volumetricCloud_upsamplePS.cso", ShaderModel::SM_6_0, { "MSAA" }); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_POSTPROCESS_AERIALPERSPECTIVE_BLEND_MSAA], "aerialPerspective_blendPS_MSAA.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_COPY_DEPTH], "copyDepthPS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_COPY_STENCIL_BIT], "copyStencilBitPS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_COPY_STENCIL_BIT_MSAA], "copyStencilBitPS.cso", ShaderModel::SM_6_0, {"MSAA"}); });
@@ -1098,6 +1183,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_UPSAMPLE_BILATERAL_FLOAT1], "upsample_bilateral_float1CS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_UPSAMPLE_BILATERAL_FLOAT4], "upsample_bilateral_float4CS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_DOWNSAMPLE4X], "downsample4xCS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_DOWNSAMPLE4X_MSAA], "downsample4xCS.cso", ShaderModel::SM_6_0, { "MSAA" }); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_LINEARDEPTH], "lineardepthCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_NORMALSFROMDEPTH], "normalsfromdepthCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_SCREENSPACESHADOW], "screenspaceshadowCS.cso"); });
@@ -1191,6 +1277,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_DEPTH_REPROJECT], "depth_reprojectCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_DEPTH_PYRAMID], "depth_pyramidCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_LIGHTMAP_EXPAND], "lightmap_expandCS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_MESHLET_DEBUG], "meshlet_debugCS.cso"); });
 
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::HS, shaders[HSTYPE_OBJECT], "objectHS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::HS, shaders[HSTYPE_OBJECT_PREPASS], "objectHS_prepass.cso"); });
@@ -1245,7 +1332,7 @@ void LoadShaders()
 			desc.ps = &shaders[PSTYPE_VERTEXCOLOR]; // this is created in a different thread, so wait for the ctx before getting here
 			desc.rs = &rasterizers[RSTYPE_WIRE];
 			desc.bs = &blendStates[BSTYPE_OPAQUE];
-			desc.dss = &depthStencils[DSSTYPE_DEFAULT];
+			desc.dss = &depthStencils[DSSTYPE_SHADOW];
 			desc.pt = PrimitiveTopology::TRIANGLELIST;
 			device->CreatePipelineState(&desc, &PSO_object_wire_mesh_shader);
 
@@ -1256,6 +1343,10 @@ void LoadShaders()
 		wi::jobsystem::Execute(mesh_shader_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::MS, shaders[MSTYPE_OBJECT], "objectMS.cso"); });
 		wi::jobsystem::Execute(mesh_shader_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::MS, shaders[MSTYPE_OBJECT_PREPASS], "objectMS_prepass.cso"); });
 		wi::jobsystem::Execute(mesh_shader_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::MS, shaders[MSTYPE_OBJECT_PREPASS_ALPHATEST], "objectMS_prepass_alphatest.cso"); });
+
+		wi::jobsystem::Execute(mesh_shader_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_OBJECT_PREPASS_MS], "objectPS_prepass.cso", ShaderModel::SM_6_0, { "MESH_SHADER" }); });
+		wi::jobsystem::Execute(mesh_shader_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_OBJECT_PREPASS_ALPHATEST_MS], "objectPS_prepass_alphatest.cso", ShaderModel::SM_6_0, { "MESH_SHADER" }); });
+		wi::jobsystem::Execute(mesh_shader_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::PS, shaders[PSTYPE_OBJECT_PREPASS_DEPTHONLY_ALPHATEST_MS], "objectPS_prepass_depthonly_alphatest.cso", ShaderModel::SM_6_0, { "MESH_SHADER" }); });
 
 		wi::jobsystem::Execute(mesh_shader_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::MS, shaders[MSTYPE_SHADOW], "shadowMS.cso"); });
 		wi::jobsystem::Execute(mesh_shader_ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::MS, shaders[MSTYPE_SHADOW_ALPHATEST], "shadowMS_alphatest.cso"); });
@@ -1318,7 +1409,7 @@ void LoadShaders()
 		desc.ps = &shaders[PSTYPE_VERTEXCOLOR];
 		desc.rs = &rasterizers[RSTYPE_WIRE];
 		desc.bs = &blendStates[BSTYPE_OPAQUE];
-		desc.dss = &depthStencils[DSSTYPE_DEFAULT];
+		desc.dss = &depthStencils[DSSTYPE_SHADOW];
 
 		device->CreatePipelineState(&desc, &PSO_object_wire);
 
@@ -1348,7 +1439,6 @@ void LoadShaders()
 	wi::jobsystem::Dispatch(ctx, RENDERPASS_COUNT, 1, [](wi::jobsystem::JobArgs args) {
 		const bool impostorRequest =
 			args.jobIndex != RENDERPASS_VOXELIZE &&
-			args.jobIndex != RENDERPASS_SHADOW &&
 			args.jobIndex != RENDERPASS_ENVMAPCAPTURE;
 		if (!impostorRequest)
 		{
@@ -1375,6 +1465,22 @@ void LoadShaders()
 		case RENDERPASS_PREPASS_DEPTHONLY:
 			desc.vs = &shaders[VSTYPE_IMPOSTOR];
 			desc.ps = &shaders[PSTYPE_IMPOSTOR_PREPASS_DEPTHONLY];
+			desc.bs = &blendStates[BSTYPE_COLORWRITEDISABLE];
+			desc.dss = &depthStencils[DSSTYPE_SHADOW];
+			break;
+		case RENDERPASS_SHADOW:
+			desc.vs = &shaders[VSTYPE_IMPOSTOR];
+			desc.ps = &shaders[PSTYPE_IMPOSTOR_SHADOW];
+			desc.rs = &rasterizers[RSTYPE_SHADOW_DOUBLESIDED];
+			desc.bs = &blendStates[BSTYPE_COLORWRITEDISABLE];
+			desc.dss = &depthStencils[DSSTYPE_SHADOW];
+			break;
+		case RENDERPASS_RAINBLOCKER:
+			desc.vs = &shaders[VSTYPE_IMPOSTOR];
+			desc.ps = &shaders[PSTYPE_IMPOSTOR_PREPASS_DEPTHONLY];
+			desc.rs = &rasterizers[RSTYPE_SHADOW_DOUBLESIDED];
+			desc.bs = &blendStates[BSTYPE_COLORWRITEDISABLE];
+			desc.dss = &depthStencils[DSSTYPE_SHADOW];
 			break;
 		default:
 			desc.vs = &shaders[VSTYPE_IMPOSTOR];
@@ -1382,7 +1488,18 @@ void LoadShaders()
 			break;
 		}
 
-		device->CreatePipelineState(&desc, &PSO_impostor[args.jobIndex]);
+		if (args.jobIndex == RENDERPASS_SHADOW || args.jobIndex == RENDERPASS_RAINBLOCKER)
+		{
+			RenderPassInfo renderpass_info;
+			renderpass_info.rt_count = 1;
+			renderpass_info.rt_formats[0] = format_rendertarget_shadowmap;
+			renderpass_info.ds_format = format_depthbuffer_shadowmap;
+			device->CreatePipelineState(&desc, &PSO_impostor[args.jobIndex], &renderpass_info);
+		}
+		else
+		{
+			device->CreatePipelineState(&desc, &PSO_impostor[args.jobIndex]);
+		}
 		});
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) {
 		PipelineStateDesc desc;
@@ -1390,7 +1507,7 @@ void LoadShaders()
 		desc.ps = &shaders[PSTYPE_IMPOSTOR_SIMPLE];
 		desc.rs = &rasterizers[RSTYPE_WIRE_DOUBLESIDED];
 		desc.bs = &blendStates[BSTYPE_OPAQUE];
-		desc.dss = &depthStencils[DSSTYPE_DEFAULT];
+		desc.dss = &depthStencils[DSSTYPE_SHADOW];
 		desc.il = nullptr;
 
 		device->CreatePipelineState(&desc, &PSO_impostor_wire);
@@ -1442,7 +1559,7 @@ void LoadShaders()
 				desc.ps = &shaders[PSTYPE_LIGHTVISUALIZER_RECTLIGHT];
 				desc.rs = &rasterizers[RSTYPE_FRONT];
 				desc.pt = PrimitiveTopology::TRIANGLESTRIP;
-				desc.dss = &depthStencils[DSSTYPE_DEFAULT];
+				desc.dss = &depthStencils[DSSTYPE_DEPTHREAD];
 				break;
 			}
 
@@ -1500,7 +1617,7 @@ void LoadShaders()
 		desc.ps = &shaders[PSTYPE_RENDERLIGHTMAP];
 		desc.rs = &rasterizers[RSTYPE_LIGHTMAP];
 		desc.bs = &blendStates[BSTYPE_TRANSPARENT];
-		desc.dss = &depthStencils[DSSTYPE_DEFAULT]; // Note: depth is used to disallow overlapped pixel/primitive writes with conservative rasterization!
+		desc.dss = &depthStencils[DSSTYPE_SHADOW]; // Note: depth is used to disallow overlapped pixel/primitive writes with conservative rasterization!
 
 		device->CreatePipelineState(&desc, &PSO_renderlightmap);
 		});
@@ -1523,7 +1640,7 @@ void LoadShaders()
 		desc.vs = &shaders[VSTYPE_POSTPROCESS];
 		desc.ps = &shaders[PSTYPE_DOWNSAMPLEDEPTHBUFFER];
 		desc.rs = &rasterizers[RSTYPE_DOUBLESIDED];
-		desc.bs = &blendStates[BSTYPE_OPAQUE];
+		desc.bs = &blendStates[BSTYPE_COLORWRITEDISABLE];
 		desc.dss = &depthStencils[DSSTYPE_WRITEONLY];
 
 		device->CreatePipelineState(&desc, &PSO_downsampledepthbuffer);
@@ -1537,6 +1654,9 @@ void LoadShaders()
 		desc.dss = &depthStencils[DSSTYPE_DEPTHDISABLED];
 
 		device->CreatePipelineState(&desc, &PSO_upsample_bilateral);
+
+		desc.ps = &shaders[PSTYPE_POSTPROCESS_UPSAMPLE_BILATERAL_MSAA];
+		device->CreatePipelineState(&desc, &PSO_upsample_bilateral_msaa);
 		});
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) {
 		PipelineStateDesc desc;
@@ -1547,6 +1667,12 @@ void LoadShaders()
 		desc.dss = &depthStencils[DSSTYPE_DEPTHDISABLED];
 
 		device->CreatePipelineState(&desc, &PSO_volumetricclouds_upsample);
+
+		desc.ps = &shaders[PSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_UPSAMPLE_MSAA];
+		device->CreatePipelineState(&desc, &PSO_volumetricclouds_upsample_msaa);
+
+		desc.ps = &shaders[PSTYPE_POSTPROCESS_AERIALPERSPECTIVE_BLEND_MSAA];
+		device->CreatePipelineState(&desc, &PSO_aerialperspective_blend_msaa);
 		});
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) {
 		PipelineStateDesc desc;
@@ -1563,7 +1689,7 @@ void LoadShaders()
 
 		desc.vs = &shaders[VSTYPE_SCREEN];
 		desc.ps = &shaders[PSTYPE_COPY_DEPTH];
-		desc.bs = &blendStates[BSTYPE_OPAQUE];
+		desc.bs = &blendStates[BSTYPE_COLORWRITEDISABLE];
 		desc.rs = &rasterizers[RSTYPE_DOUBLESIDED];
 		desc.dss = &depthStencils[DSSTYPE_WRITEONLY];
 		device->CreatePipelineState(&desc, &PSO_copyDepth);
@@ -1582,6 +1708,7 @@ void LoadShaders()
 			device->CreatePipelineState(&desc, &PSO_copyStencilBit_MSAA[i]);
 		}
 
+		desc.bs = &blendStates[BSTYPE_OPAQUE];
 		desc.ps = &shaders[PSTYPE_EXTRACT_STENCIL_BIT];
 		for (int i = 0; i < 8; ++i)
 		{
@@ -1664,7 +1791,7 @@ void LoadShaders()
 		case DEBUGRENDERING_ENVPROBE:
 			desc.vs = &shaders[VSTYPE_SPHERE];
 			desc.ps = &shaders[PSTYPE_CUBEMAP];
-			desc.dss = &depthStencils[DSSTYPE_DEFAULT];
+			desc.dss = &depthStencils[DSSTYPE_SHADOW];
 			desc.rs = &rasterizers[RSTYPE_FRONT];
 			desc.bs = &blendStates[BSTYPE_OPAQUE];
 			desc.pt = PrimitiveTopology::TRIANGLELIST;
@@ -1672,7 +1799,7 @@ void LoadShaders()
 		case DEBUGRENDERING_DDGI:
 			desc.vs = &shaders[VSTYPE_DDGI_DEBUG];
 			desc.ps = &shaders[PSTYPE_VERTEXCOLOR];
-			desc.dss = &depthStencils[DSSTYPE_DEFAULT];
+			desc.dss = &depthStencils[DSSTYPE_SHADOW];
 			desc.rs = &rasterizers[RSTYPE_FRONT];
 			desc.bs = &blendStates[BSTYPE_OPAQUE];
 			desc.pt = PrimitiveTopology::TRIANGLELIST;
@@ -1778,7 +1905,7 @@ void LoadShaders()
 			desc.vs = &shaders[VSTYPE_VOXEL];
 			desc.ps = &shaders[PSTYPE_VERTEXCOLOR];
 			desc.gs = &shaders[GSTYPE_VOXEL];
-			desc.dss = &depthStencils[DSSTYPE_DEFAULT];
+			desc.dss = &depthStencils[DSSTYPE_SHADOW];
 			desc.rs = &rasterizers[RSTYPE_BACK];
 			desc.bs = &blendStates[BSTYPE_OPAQUE];
 			desc.pt = PrimitiveTopology::POINTLIST;
@@ -1867,36 +1994,6 @@ void LoadShaders()
 	};
 #endif // RTREFLECTION_WITH_RAYTRACING_PIPELINE
 
-	// Clear custom shaders (Custom shaders coming from user will need to be handled by the user in case of shader reload):
-	customShaders.clear();
-
-	// Hologram sample shader will be registered as custom shader:
-	//	It's best to register all custom shaders from the same thread, so under here
-	//	or after engine has been completely initialized
-	//	This is because RegisterCustomShader() will give out IDs in increasing order
-	//	and you can keep the order stable by ensuring they are registered in order.
-	{
-		SHADERTYPE realVS = GetVSTYPE(RENDERPASS_MAIN, false, false, true);
-
-		PipelineStateDesc desc;
-		desc.vs = &shaders[realVS];
-		desc.ps = &shaders[PSTYPE_OBJECT_HOLOGRAM];
-
-		desc.bs = &blendStates[BSTYPE_ADDITIVE];
-		desc.rs = &rasterizers[RSTYPE_FRONT];
-		desc.dss = &depthStencils[DSSTYPE_HOLOGRAM];
-		desc.pt = PrimitiveTopology::TRIANGLELIST;
-
-		PipelineState pso;
-		device->CreatePipelineState(&desc, &pso);
-
-		CustomShader customShader;
-		customShader.name = "Hologram";
-		customShader.filterMask = FILTER_TRANSPARENT;
-		customShader.pso[RENDERPASS_MAIN] = pso;
-		RegisterCustomShader(customShader);
-	}
-
 	wi::jobsystem::Wait(ctx);
 
 
@@ -1916,7 +2013,7 @@ void LoadShaders()
 				wi::jobsystem::Execute(object_pso_job_ctx, [=](wi::jobsystem::JobArgs args) {
 					for (uint32_t blendMode = 0; blendMode < BLENDMODE_COUNT; ++blendMode)
 					{
-						for (uint32_t cullMode = 0; cullMode <= 3; ++cullMode)
+						for (uint32_t cullMode = 0; cullMode < 3; ++cullMode)
 						{
 							for (uint32_t tessellation = 0; tessellation <= 1; ++tessellation)
 							{
@@ -1925,7 +2022,11 @@ void LoadShaders()
 								for (uint32_t alphatest = 0; alphatest <= 1; ++alphatest)
 								{
 									const bool transparency = blendMode != BLENDMODE_OPAQUE;
-									if ((renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY) && transparency)
+									if ((renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY || renderPass == RENDERPASS_RAINBLOCKER || renderPass == RENDERPASS_VOXELIZE) && transparency)
+										continue;
+									if (cullMode == (uint32_t)CullMode::FRONT && !transparency)
+										continue;
+									if (alphatest && renderPass != RENDERPASS_PREPASS && renderPass != RENDERPASS_PREPASS_DEPTHONLY && renderPass != RENDERPASS_SHADOW)
 										continue;
 
 									PipelineStateDesc desc;
@@ -1957,7 +2058,7 @@ void LoadShaders()
 										desc.gs = realGS < SHADERTYPE_COUNT ? &shaders[realGS] : nullptr;
 									}
 
-									SHADERTYPE realPS = GetPSTYPE((RENDERPASS)renderPass, tessellation, alphatest, transparency, (MaterialComponent::SHADERTYPE)shaderType);
+									SHADERTYPE realPS = GetPSTYPE((RENDERPASS)renderPass, tessellation, alphatest, transparency, (MaterialComponent::SHADERTYPE)shaderType, mesh_shader);
 #ifdef __APPLE__
 									if (mesh_shader && realPS == SHADERTYPE_COUNT)
 									{
@@ -1997,6 +2098,7 @@ void LoadShaders()
 									case RENDERPASS_SHADOW:
 										desc.bs = &blendStates[transparency ? BSTYPE_TRANSPARENTSHADOW : BSTYPE_COLORWRITEDISABLE];
 										break;
+									case RENDERPASS_PREPASS_DEPTHONLY:
 									case RENDERPASS_RAINBLOCKER:
 										desc.bs = &blendStates[BSTYPE_COLORWRITEDISABLE];
 										break;
@@ -2025,8 +2127,9 @@ void LoadShaders()
 									case RENDERPASS_VOXELIZE:
 										desc.dss = &depthStencils[DSSTYPE_DEPTHDISABLED];
 										break;
+									case RENDERPASS_PREPASS_DEPTHONLY:
 									case RENDERPASS_RAINBLOCKER:
-										desc.dss = &depthStencils[DSSTYPE_DEFAULT];
+										desc.dss = &depthStencils[DSSTYPE_SHADOW];
 										break;
 									default:
 										if (blendMode == BLENDMODE_ADDITIVE)
@@ -2119,7 +2222,7 @@ void LoadShaders()
 											PipelineState pso;
 											device->CreatePipelineState(&desc, &pso, &renderpass_info);
 											wi::eventhandler::Subscribe_Once(wi::eventhandler::EVENT_THREAD_SAFE_POINT, [=](uint64_t userdata) {
-												*GetObjectPSO(variant) = pso;
+												SetObjectPSO(variant, pso);
 												});
 										}
 									}
@@ -2144,7 +2247,7 @@ void LoadShaders()
 											PipelineState pso;
 											device->CreatePipelineState(&desc, &pso, &renderpass_info);
 											wi::eventhandler::Subscribe_Once(wi::eventhandler::EVENT_THREAD_SAFE_POINT, [=](uint64_t userdata) {
-												*GetObjectPSO(variant) = pso;
+												SetObjectPSO(variant, pso);
 												});
 										}
 									}
@@ -2159,7 +2262,7 @@ void LoadShaders()
 										PipelineState pso;
 										device->CreatePipelineState(&desc, &pso, &renderpass_info);
 										wi::eventhandler::Subscribe_Once(wi::eventhandler::EVENT_THREAD_SAFE_POINT, [=](uint64_t userdata) {
-											*GetObjectPSO(variant) = pso;
+											SetObjectPSO(variant, pso);
 											});
 									}
 									break;
@@ -2173,7 +2276,7 @@ void LoadShaders()
 										PipelineState pso;
 										device->CreatePipelineState(&desc, &pso, &renderpass_info);
 										wi::eventhandler::Subscribe_Once(wi::eventhandler::EVENT_THREAD_SAFE_POINT, [=](uint64_t userdata) {
-											*GetObjectPSO(variant) = pso;
+											SetObjectPSO(variant, pso);
 											});
 									}
 									break;
@@ -2182,7 +2285,7 @@ void LoadShaders()
 										PipelineState pso;
 										device->CreatePipelineState(&desc, &pso);
 										wi::eventhandler::Subscribe_Once(wi::eventhandler::EVENT_THREAD_SAFE_POINT, [=](uint64_t userdata) {
-											*GetObjectPSO(variant) = pso;
+											SetObjectPSO(variant, pso);
 											});
 										break;
 									}
@@ -2248,15 +2351,13 @@ void LoadBuffers()
 	{
 		TextureDesc desc;
 		desc.type = TextureDesc::Type::TEXTURE_3D;
-		desc.format = Format::R16_FLOAT;
+		desc.format = Format::R16G16_FLOAT;
 		desc.width = 32;
 		desc.height = 32;
 		desc.depth = 32;
 		desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
 		device->CreateTexture(&desc, nullptr, &textures[TEXTYPE_3D_WIND]);
 		device->SetName(&textures[TEXTYPE_3D_WIND], "textures[TEXTYPE_3D_WIND]");
-		device->CreateTexture(&desc, nullptr, &textures[TEXTYPE_3D_WIND_PREV]);
-		device->SetName(&textures[TEXTYPE_3D_WIND_PREV], "textures[TEXTYPE_3D_WIND_PREV]");
 	}
 }
 void SetUpStates()
@@ -2303,9 +2404,9 @@ void SetUpStates()
 	rs.fill_mode = FillMode::WIREFRAME;
 	rs.cull_mode = CullMode::BACK;
 	rs.front_counter_clockwise = true;
-	rs.depth_bias = 0;
-	rs.depth_bias_clamp = 0;
-	rs.slope_scaled_depth_bias = 0;
+	rs.depth_bias = 1000;
+	rs.depth_bias_clamp = 0.001f;
+	rs.slope_scaled_depth_bias = 1;
 	rs.depth_clip_enable = true;
 	rs.multisample_enable = false;
 	rs.antialiased_line_enable = false;
@@ -2313,6 +2414,12 @@ void SetUpStates()
 	rasterizers[RSTYPE_WIRE] = rs;
 	rs.antialiased_line_enable = true;
 	rasterizers[RSTYPE_WIRE_SMOOTH] = rs;
+
+	rs = rasterizers[RSTYPE_WIRE];
+	rs.cull_mode = CullMode::NONE;
+	rasterizers[RSTYPE_WIRE_DOUBLESIDED] = rs;
+	rs.antialiased_line_enable = true;
+	rasterizers[RSTYPE_WIRE_DOUBLESIDED_SMOOTH] = rs;
 
 	rs.fill_mode = FillMode::SOLID;
 	rs.cull_mode = CullMode::NONE;
@@ -2325,20 +2432,6 @@ void SetUpStates()
 	rs.antialiased_line_enable = false;
 	rs.conservative_rasterization_enable = false;
 	rasterizers[RSTYPE_DOUBLESIDED] = rs;
-
-	rs.fill_mode = FillMode::WIREFRAME;
-	rs.cull_mode = CullMode::NONE;
-	rs.front_counter_clockwise = true;
-	rs.depth_bias = 0;
-	rs.depth_bias_clamp = 0;
-	rs.slope_scaled_depth_bias = 0;
-	rs.depth_clip_enable = true;
-	rs.multisample_enable = false;
-	rs.antialiased_line_enable = false;
-	rs.conservative_rasterization_enable = false;
-	rasterizers[RSTYPE_WIRE_DOUBLESIDED] = rs;
-	rs.antialiased_line_enable = true;
-	rasterizers[RSTYPE_WIRE_DOUBLESIDED_SMOOTH] = rs;
 
 	rs.fill_mode = FillMode::SOLID;
 	rs.cull_mode = CullMode::FRONT;
@@ -2798,7 +2891,7 @@ BufferSuballocation SuballocateGPUBuffer(uint64_t size)
 	{
 		desc.usage = Usage::DEFAULT;
 	}
-	desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::VERTEX_BUFFER | BindFlag::INDEX_BUFFER | BindFlag::UNORDERED_ACCESS;
+	desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::VERTEX_BUFFER | BindFlag::INDEX_BUFFER;
 	desc.misc_flags = ResourceMiscFlag::ALIASING_BUFFER | ResourceMiscFlag::NO_DEFAULT_DESCRIPTORS;
 	if (device->CheckCapability(GraphicsDeviceCapability::RAYTRACING))
 	{
@@ -2877,6 +2970,31 @@ void ReloadShaders()
 	wi::eventhandler::FireEvent(wi::eventhandler::EVENT_RELOAD_SHADERS, 0);
 }
 
+// Hologram sample custom shader, built and reloaded the same way an application would do it
+static CustomShader CreateHologramShader()
+{
+	PipelineStateDesc desc;
+	desc.vs = &shaders[GetVSTYPE(RENDERPASS_MAIN, false, false, true)];
+	desc.ps = &shaders[PSTYPE_OBJECT_HOLOGRAM];
+	desc.bs = GetBlendState(BSTYPE_ADDITIVE);
+	desc.rs = GetRasterizerState(RSTYPE_FRONT);
+	desc.dss = GetDepthStencilState(DSSTYPE_HOLOGRAM);
+	desc.pt = PrimitiveTopology::TRIANGLELIST;
+
+	CustomShader customShader;
+	customShader.name = "Hologram";
+	customShader.filterMask = FILTER_TRANSPARENT;
+	device->CreatePipelineState(&desc, &customShader.pso[RENDERPASS_MAIN]);
+	return customShader;
+}
+static void RegisterHologramShader()
+{
+	// function-local statics: RegisterCustomShader and Subscribe only run once, at the first call
+	static const int id = RegisterCustomShader(CreateHologramShader());
+	// Subscribed after the renderer's own LoadShaders() handler, so the engine shaders are already reloaded when this runs
+	static wi::eventhandler::Handle handle = wi::eventhandler::Subscribe(wi::eventhandler::EVENT_RELOAD_SHADERS, [](uint64_t userdata) { UpdateCustomShader(id, CreateHologramShader()); });
+}
+
 void Initialize()
 {
 	wi::Timer timer;
@@ -2886,6 +3004,7 @@ void Initialize()
 
 	static wi::eventhandler::Handle handle2 = wi::eventhandler::Subscribe(wi::eventhandler::EVENT_RELOAD_SHADERS, [](uint64_t userdata) { LoadShaders(); });
 	LoadShaders();
+	RegisterHologramShader();
 
 	wilog("wi::renderer Initialized (%d ms)", (int)std::round(timer.elapsed()));
 	initialized.store(true);
@@ -3095,6 +3214,8 @@ void Workaround(const int bug , CommandList cmd)
 		variant.bits.blendmode = BLENDMODE_OPAQUE;
 		variant.bits.sample_count = 1;
 		const PipelineState* pso = GetObjectPSO(variant);
+		if (pso == nullptr)
+			return;
 
 		device->EventBegin("Workaround 1", cmd);
 		device->RenderPassBegin(nullptr, 0, cmd);
@@ -3123,24 +3244,14 @@ void RenderMeshes(
 
 	RenderPassInfo renderpass_info = device->GetRenderPassInfo(cmd);
 
-	const bool tessellation =
-		(flags & DRAWSCENE_TESSELLATION) &&
-		GetTessellationEnabled() &&
-		device->CheckCapability(GraphicsDeviceCapability::TESSELLATION)
-		;
+	const bool tessellation = (flags & DRAWSCENE_TESSELLATION) && GetTessellationEnabled() && device->CheckCapability(GraphicsDeviceCapability::TESSELLATION);
 	const bool skip_planareflection_objects = flags & DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS;
 	const bool wireframe_overlay = flags & DRAWSCENE_WIREFRAME_OVERLAY;
 	const bool wireframe = wireframe_overlay || (IsWireRender() && GetWireframeMode() != WIREFRAME_OVERLAY);
-
-	// Do we need to compute a light mask for this pass on the CPU?
-	const bool forwardLightmaskRequest =
-		renderPass == RENDERPASS_ENVMAPCAPTURE ||
-		renderPass == RENDERPASS_VOXELIZE;
-
 	const bool shadowRendering = renderPass == RENDERPASS_SHADOW;
-
-	const bool mesh_shader = IsMeshShaderAllowed() &&
-		(renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY || renderPass == RENDERPASS_MAIN || renderPass == RENDERPASS_SHADOW || renderPass == RENDERPASS_RAINBLOCKER);
+	const bool stencil_usage = renderPass == RENDERPASS_PREPASS || (renderPass == RENDERPASS_MAIN && (flags & DRAWSCENE_TRANSPARENT));
+	const bool mesh_shader = IsMeshShaderAllowed() && (renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY || renderPass == RENDERPASS_MAIN || renderPass == RENDERPASS_SHADOW || renderPass == RENDERPASS_RAINBLOCKER);
+	const bool shading_rate_usage = (renderPass == RENDERPASS_MAIN || renderPass == RENDERPASS_ENVMAPCAPTURE) && device->CheckCapability(GraphicsDeviceCapability::VARIABLE_RATE_SHADING);
 
 	// Pre-allocate space for all the instances in GPU-buffer:
 	const size_t alloc_size = renderQueue.size() * camera_count * sizeof(ShaderMeshInstancePointer);
@@ -3157,11 +3268,14 @@ void RenderMeshes(
 		uint8_t userStencilRefOverride = 0;
 		bool forceAlphatestForDithering = false;
 		uint8_t lod = 0;
-		AABB aabb;
 	} instancedBatch = {};
 
 	uint32_t prev_stencilref = STENCILREF_DEFAULT;
-	device->BindStencilRef(prev_stencilref, cmd);
+
+	if (stencil_usage)
+	{
+		device->BindStencilRef(prev_stencilref, cmd);
+	}
 
 	IndexBufferFormat prev_ibformat = IndexBufferFormat::UINT16;
 	const void* prev_ib_internal = nullptr;
@@ -3240,8 +3354,11 @@ void RenderMeshes(
 				continue;
 			}
 
+			const bool alphatestRequested = material.IsAlphaTestEnabled() || forceAlphaTestForDithering;
+
 			const PipelineState* pso = nullptr;
 			const PipelineState* pso_backside = nullptr; // only when separate backside rendering is required (transparent doublesided)
+			const CustomShader* customShader = nullptr;
 			{
 				if (wireframe && renderPass != RENDERPASS_ENVMAPCAPTURE)
 				{
@@ -3271,12 +3388,11 @@ void RenderMeshes(
 						break;
 					}
 				}
-				else if (material.customShaderID >= 0 && material.customShaderID < (int)customShaders.size())
+				else if (material.customShaderID >= 0 && (customShader = FindCustomShader(material.customShaderID)) != nullptr)
 				{
-					const CustomShader& customShader = customShaders[material.customShaderID];
-					if (filterMask & customShader.filterMask)
+					if (filterMask & customShader->filterMask)
 					{
-						pso = &customShader.pso[renderPass];
+						pso = &customShader->pso[renderPass];
 					}
 				}
 				else
@@ -3287,10 +3403,10 @@ void RenderMeshes(
 					{
 						variant.bits.shadertype = material.shaderType;
 					}
-					variant.bits.blendmode = material.GetBlendMode();
+					variant.bits.blendmode = (renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY || renderPass == RENDERPASS_RAINBLOCKER || renderPass == RENDERPASS_VOXELIZE) ? BLENDMODE_OPAQUE : material.GetBlendMode();
 					variant.bits.cullmode = (mesh.IsDoubleSided() || material.IsDoubleSided() || (shadowRendering && mesh.IsDoubleSidedShadow())) ? (uint32_t)CullMode::NONE : (uint32_t)CullMode::BACK;
 					variant.bits.tessellation = tessellatorRequested;
-					variant.bits.alphatest = material.IsAlphaTestEnabled() || forceAlphaTestForDithering;
+					variant.bits.alphatest = (renderPass == RENDERPASS_PREPASS || renderPass == RENDERPASS_PREPASS_DEPTHONLY || renderPass == RENDERPASS_SHADOW) ? alphatestRequested : 0;
 					variant.bits.sample_count = renderpass_info.sample_count;
 					variant.bits.mesh_shader = meshShaderRequested;
 
@@ -3308,13 +3424,17 @@ void RenderMeshes(
 				continue; // This can happen if the pipeline compilation was not completed for this draw yet
 
 			const bool meshShaderPSO = pso->desc.ms != nullptr;
-			STENCILREF engineStencilRef = material.engineStencilRef;
-			uint8_t userStencilRef = userStencilRefOverride > 0 ? userStencilRefOverride : material.userStencilRef;
-			uint32_t stencilRef = CombineStencilrefs(engineStencilRef, userStencilRef);
-			if (stencilRef != prev_stencilref)
+
+			if (stencil_usage)
 			{
-				prev_stencilref = stencilRef;
-				device->BindStencilRef(stencilRef, cmd);
+				STENCILREF engineStencilRef = material.engineStencilRef;
+				uint8_t userStencilRef = userStencilRefOverride > 0 ? userStencilRefOverride : material.userStencilRef;
+				uint32_t stencilRef = CombineStencilrefs(engineStencilRef, userStencilRef);
+				if (stencilRef != prev_stencilref)
+				{
+					prev_stencilref = stencilRef;
+					device->BindStencilRef(stencilRef, cmd);
+				}
 			}
 
 			// Note: the mesh.generalBuffer can be either a standalone allocated buffer, or a suballocated one (to reduce index buffer switching)
@@ -3329,13 +3449,8 @@ void RenderMeshes(
 				device->BindIndexBuffer(ib, ibformat, 0, cmd);
 			}
 
-			if (
-				renderPass != RENDERPASS_PREPASS &&
-				renderPass != RENDERPASS_PREPASS_DEPTHONLY &&
-				renderPass != RENDERPASS_VOXELIZE
-				)
+			if (shading_rate_usage)
 			{
-				// depth only alpha test will be full res
 				device->BindShadingRate(material.shadingRate, cmd);
 			}
 
@@ -3399,13 +3514,12 @@ void RenderMeshes(
 		const uint32_t meshIndex = batch.GetMeshIndex();
 		const uint32_t instanceIndex = batch.GetInstanceIndex();
 		const ObjectComponent& instance = vis.scene->objects[instanceIndex];
-		const AABB& instanceAABB = vis.scene->aabb_objects[instanceIndex];
 		const uint8_t userStencilRefOverride = instance.userStencilRef;
 		const uint8_t lod = batch.lod_override == 0xFF ? (uint8_t)instance.lod : batch.lod_override;
 
 		// When we encounter a new mesh inside the global instance array, we begin a new RenderBatch:
 		if (meshIndex != instancedBatch.meshIndex ||
-			userStencilRefOverride != instancedBatch.userStencilRefOverride ||
+			(stencil_usage && userStencilRefOverride != instancedBatch.userStencilRefOverride) ||
 			lod != instancedBatch.lod
 			)
 		{
@@ -3417,7 +3531,6 @@ void RenderMeshes(
 			instancedBatch.dataOffset = (uint32_t)(instances.offset + instanceCount * sizeof(ShaderMeshInstancePointer));
 			instancedBatch.userStencilRefOverride = userStencilRefOverride;
 			instancedBatch.forceAlphatestForDithering = 0;
-			instancedBatch.aabb = AABB();
 			instancedBatch.lod = lod;
 		}
 
@@ -3435,16 +3548,11 @@ void RenderMeshes(
 			instancedBatch.forceAlphatestForDithering = 1;
 		}
 
-		if (forwardLightmaskRequest)
+		uint32_t camera_bits = batch.camera_mask;
+		while (camera_bits != 0)
 		{
-			instancedBatch.aabb = AABB::Merge(instancedBatch.aabb, instanceAABB);
-		}
-
-		for (uint32_t camera_index = 0; camera_index < camera_count; ++camera_index)
-		{
-			const uint16_t camera_mask = 1 << camera_index;
-			if ((batch.camera_mask & camera_mask) == 0)
-				continue;
+			const uint camera_index = firstbitlow(camera_bits);
+			camera_bits ^= 1u << camera_index;
 
 			ShaderMeshInstancePointer poi;
 			poi.Create(instanceIndex, camera_index, dither);
@@ -3460,13 +3568,19 @@ void RenderMeshes(
 
 	batch_flush();
 
+	if (shading_rate_usage)
+	{
+		device->BindShadingRate(ShadingRate::RATE_1X1, cmd);
+	}
+
 	device->EventEnd(cmd);
 }
 
 void RenderImpostors(
 	const Visibility& vis,
 	RENDERPASS renderPass,
-	CommandList cmd
+	CommandList cmd,
+	uint32_t camera_mask = 1
 )
 {
 	const PipelineState* pso = &PSO_impostor[renderPass];
@@ -3499,7 +3613,15 @@ void RenderImpostors(
 		device->BindResource(&vis.scene->impostorBuffer, 2, cmd, vis.scene->impostor_data.subresource_srv);
 		device->BindResource(&vis.scene->impostorArray, 1, cmd);
 
-		device->DrawIndexedInstancedIndirect(&vis.scene->impostorBuffer, vis.scene->impostor_indirect.offset, cmd);
+		uint push[2] = {}; // camera_index, shadow (impostorVS)
+		push[1] = renderPass == RENDERPASS_SHADOW ? 1 : 0;
+		while (camera_mask != 0)
+		{
+			push[0] = firstbitlow(camera_mask);
+			camera_mask ^= 1u << push[0];
+			device->PushConstants(push, sizeof(push), cmd);
+			device->DrawIndexedInstancedIndirect(&vis.scene->impostorBuffer, vis.scene->impostor_indirect.offset, cmd);
+		}
 
 		device->EventEnd(cmd);
 	}
@@ -3618,6 +3740,8 @@ void UpdateVisibility(Visibility& vis)
 	// Initialize visible indices:
 	vis.Clear();
 
+	vis.meshlet_counter.fetch_add(vis.scene->impostorMeshletCount, std::memory_order_relaxed);
+
 	if (!GetFreezeCullingCameraEnabled())
 	{
 		vis.frustum = vis.camera->frustum;
@@ -3649,23 +3773,35 @@ void UpdateVisibility(Visibility& vis)
 			if ((aabb.layerMask & vis.layerMask) && vis.frustum.CheckBoxFast(aabb))
 			{
 				const LightComponent& light = vis.scene->lights[args.jobIndex];
+
 				if (!light.IsInactive())
 				{
-					// Local stream compaction:
-					stream_compaction.list[stream_compaction.count++] = args.groupIndex;
-					if (light.IsVolumetricsEnabled())
+					bool occluded = false;
+					if (!light.IsStatic() && light.GetType() != LightComponent::DIRECTIONAL && (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING))
 					{
-						vis.volumetriclight_request.store(true);
+						occluded = light.occlusion.IsOccluded();
+
+						if (light.occlusion.occlusionQueries[vis.scene->queryheap_idx] < 0)
+						{
+							if (aabb.intersects(vis.camera->Eye))
+							{
+								// camera is inside the instance, mark it as visible in this frame:
+								light.occlusion.occlusionHistory |= 1;
+							}
+							else
+							{
+								light.occlusion.occlusionQueries[vis.scene->queryheap_idx] = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
+							}
+						}
 					}
 
-					if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
+					if (!occluded)
 					{
-						if (!light.IsStatic() && light.GetType() != LightComponent::DIRECTIONAL && light.occlusionquery < 0)
+						// Local stream compaction:
+						stream_compaction.list[stream_compaction.count++] = args.groupIndex;
+						if (light.IsVolumetricsEnabled() && !light.IsStatic())
 						{
-							if (!aabb.intersects(vis.camera->Eye))
-							{
-								light.occlusionquery = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
-							}
+							vis.volumetriclight_request.store(true);
 						}
 					}
 				}
@@ -3703,60 +3839,57 @@ void UpdateVisibility(Visibility& vis)
 
 			if ((aabb.layerMask & vis.layerMask) && vis.frustum.CheckBoxFast(aabb))
 			{
-				// Local stream compaction:
-				stream_compaction.list[stream_compaction.count++] = args.groupIndex;
-
 				const ObjectComponent& object = vis.scene->objects[args.jobIndex];
-				Scene::OcclusionResult& occlusion_result = vis.scene->occlusion_results_objects[args.jobIndex];
 				bool occluded = false;
 				if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
 				{
-					occluded = occlusion_result.IsOccluded();
-				}
+					occluded = object.occlusion.IsOccluded();
 
-				if ((vis.flags & Visibility::ALLOW_REQUEST_REFLECTION) && object.IsRequestPlanarReflection() && !occluded)
-				{
-					// Planar reflection priority request:
-					float dist = wi::math::DistanceEstimated(vis.camera->Eye, object.center);
-					vis.locker.lock();
-					if (dist < vis.closestRefPlane)
-					{
-						vis.closestRefPlane = dist;
-						XMVECTOR P = XMLoadFloat3(&object.center);
-						XMVECTOR N = XMVectorSet(0, 1, 0, 0);
-						N = XMVector3TransformNormal(N, XMLoadFloat4x4(&vis.scene->matrix_objects[args.jobIndex]));
-						N = XMVector3Normalize(N);
-						XMVECTOR _refPlane = XMPlaneFromPointNormal(P, N);
-						XMStoreFloat4(&vis.reflectionPlane, _refPlane);
-
-						vis.planar_reflection_visible = true;
-					}
-					vis.locker.unlock();
-				}
-
-				if (object.GetFilterMask() & FILTER_TRANSPARENT)
-				{
-					vis.transparents_visible.store(true);
-				}
-
-				if (object.mesh_blend_required)
-				{
-					vis.mesh_blend_visible.store(true);
-				}
-
-				if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
-				{
-					if (object.IsRenderable() && occlusion_result.occlusionQueries[vis.scene->queryheap_idx] < 0)
+					if (object.IsRenderable() && object.occlusion.occlusionQueries[vis.scene->queryheap_idx] < 0)
 					{
 						if (aabb.intersects(vis.camera->Eye))
 						{
 							// camera is inside the instance, mark it as visible in this frame:
-							occlusion_result.occlusionHistory |= 1;
+							object.occlusion.occlusionHistory |= 1;
 						}
 						else
 						{
-							occlusion_result.occlusionQueries[vis.scene->queryheap_idx] = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
+							object.occlusion.occlusionQueries[vis.scene->queryheap_idx] = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
 						}
+					}
+				}
+
+				if (!occluded)
+				{
+					// Local stream compaction:
+					stream_compaction.list[stream_compaction.count++] = args.groupIndex;
+
+					if ((vis.flags & Visibility::ALLOW_REQUEST_REFLECTION) && object.IsRequestPlanarReflection())
+					{
+						// Planar reflection priority request:
+						const uint32_t dist16 = wi::math::f32tof16(wi::math::DistanceEstimated(vis.camera->Eye, object.center));
+						const int64_t packed_ref = int64_t(args.jobIndex) | (int64_t(dist16) << int64_t(32));
+						AtomicMin((volatile int64_t*)&vis.closest_ref, packed_ref);
+					}
+
+					const uint32_t filterMask = object.GetFilterMask();
+					if (filterMask & FILTER_OPAQUE)
+					{
+						vis.meshlet_counter.fetch_add(object.meshletCount, std::memory_order_relaxed);
+					}
+					if (filterMask & FILTER_TRANSPARENT)
+					{
+						vis.transparents_visible.store(true);
+					}
+
+					if (object.mesh_blend_required)
+					{
+						vis.mesh_blend_visible.store(true);
+					}
+
+					if (object.IsForeground())
+					{
+						vis.foreground_object_visible.store(true);
 					}
 				}
 			}
@@ -3785,7 +3918,30 @@ void UpdateVisibility(Visibility& vis)
 
 				if ((aabb.layerMask & vis.layerMask) && vis.frustum.CheckBoxFast(aabb))
 				{
-					vis.visibleDecals.push_back(uint32_t(i));
+					const DecalComponent& decal = vis.scene->decals[i];
+					bool occluded = false;
+					if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
+					{
+						occluded = decal.occlusion.IsOccluded();
+
+						if (decal.occlusion.occlusionQueries[vis.scene->queryheap_idx] < 0)
+						{
+							if (aabb.intersects(vis.camera->Eye))
+							{
+								// camera is inside the instance, mark it as visible in this frame:
+								decal.occlusion.occlusionHistory |= 1;
+							}
+							else
+							{
+								decal.occlusion.occlusionQueries[vis.scene->queryheap_idx] = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
+							}
+						}
+					}
+
+					if (!occluded)
+					{
+						vis.visibleDecals.push_back(uint32_t(i));
+					}
 				}
 			}
 		});
@@ -3801,10 +3957,33 @@ void UpdateVisibility(Visibility& vis)
 
 				if ((aabb.layerMask & vis.layerMask) && vis.frustum.CheckBoxFast(aabb))
 				{
-					vis.visibleEnvProbes.push_back((uint32_t)i);
+					const EnvironmentProbeComponent& probe = vis.scene->probes[i];
+					bool occluded = false;
+					if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
+					{
+						occluded = probe.occlusion.IsOccluded();
+
+						if (probe.occlusion.occlusionQueries[vis.scene->queryheap_idx] < 0)
+						{
+							if (aabb.intersects(vis.camera->Eye))
+							{
+								// camera is inside the instance, mark it as visible in this frame:
+								probe.occlusion.occlusionHistory |= 1;
+							}
+							else
+							{
+								probe.occlusion.occlusionQueries[vis.scene->queryheap_idx] = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
+							}
+						}
+					}
+
+					if (!occluded)
+					{
+						vis.visibleEnvProbes.push_back((uint32_t)i);
+					}
 				}
 			}
-			});
+		});
 	}
 
 	if (vis.flags & Visibility::ALLOW_EMITTERS)
@@ -3820,7 +3999,7 @@ void UpdateVisibility(Visibility& vis)
 				}
 				vis.visibleEmitters.push_back((uint32_t)i);
 			}
-			});
+		});
 	}
 
 	if (vis.flags & Visibility::ALLOW_HAIRS)
@@ -3845,9 +4024,33 @@ void UpdateVisibility(Visibility& vis)
 				{
 					continue;
 				}
-				vis.visibleHairs.push_back((uint32_t)i);
+
+				bool occluded = false;
+				if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
+				{
+					occluded = hair.occlusion.IsOccluded();
+
+					if (hair.occlusion.occlusionQueries[vis.scene->queryheap_idx] < 0)
+					{
+						if (hair.aabb.intersects(vis.camera->Eye))
+						{
+							// camera is inside the instance, mark it as visible in this frame:
+							hair.occlusion.occlusionHistory |= 1;
+						}
+						else
+						{
+							hair.occlusion.occlusionQueries[vis.scene->queryheap_idx] = vis.scene->queryAllocator.fetch_add(1); // allocate new occlusion query from heap
+						}
+					}
+				}
+
+				if (!occluded)
+				{
+					vis.visibleHairs.push_back((uint32_t)i);
+					vis.meshlet_counter.fetch_add(hair.meshletCount, std::memory_order_relaxed);
+				}
 			}
-			});
+		});
 	}
 
 	if (vis.flags & Visibility::ALLOW_COLLIDERS)
@@ -3910,6 +4113,19 @@ void UpdateVisibility(Visibility& vis)
 	// finalize stream compaction:
 	vis.visibleObjects.resize((size_t)vis.object_counter.load());
 	vis.visibleLights.resize((size_t)vis.light_counter.load());
+
+	if ((vis.flags & Visibility::ALLOW_REQUEST_REFLECTION) && vis.closest_ref != INT64_MAX)
+	{
+		const uint32_t objectIndex = uint32_t(vis.closest_ref & int64_t(0xFFFFFFFF));
+		const ObjectComponent& object = vis.scene->objects[objectIndex];
+		XMVECTOR P = XMLoadFloat3(&object.center);
+		XMVECTOR N = XMVectorSet(0, 1, 0, 0);
+		N = XMVector3TransformNormal(N, XMLoadFloat4x4(&vis.scene->matrix_objects[objectIndex]));
+		N = XMVector3Normalize(N);
+		XMVECTOR _refPlane = XMPlaneFromPointNormal(P, N);
+		XMStoreFloat4(&vis.reflectionPlane, _refPlane);
+		vis.planar_reflection_visible = true;
+	}
 
 	if (vis.scene->weather.IsOceanEnabled())
 	{
@@ -4350,7 +4566,30 @@ void UpdatePerFrameData(
 	frameCB.texture_skyluminancelut_index = device->GetDescriptorIndex(&textures[TEXTYPE_2D_SKYATMOSPHERE_SKYLUMINANCELUT], SubresourceType::SRV);
 	frameCB.texture_cameravolumelut_index = device->GetDescriptorIndex(&textures[TEXTYPE_3D_SKYATMOSPHERE_CAMERAVOLUMELUT], SubresourceType::SRV);
 	frameCB.texture_wind_index = device->GetDescriptorIndex(&textures[TEXTYPE_3D_WIND], SubresourceType::SRV);
-	frameCB.texture_wind_prev_index = device->GetDescriptorIndex(&textures[TEXTYPE_3D_WIND_PREV], SubresourceType::SRV);
+	frameCB.cluster_lod_threshold = CLUSTER_LOD_ERROR_THRESHOLD;
+
+	const uint32_t meshletCount = vis.meshlet_counter.load(std::memory_order_acquire);
+	if (buffers[BUFFERTYPE_MESHLET].desc.size < meshletCount * sizeof(ShaderMeshlet))
+	{
+		GPUBufferDesc desc;
+		desc.stride = sizeof(ShaderMeshlet);
+		desc.size = desc.stride * meshletCount * 2; // *2 to grow fast
+		desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
+		desc.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
+		bool success = device->CreateBuffer(&desc, nullptr, &buffers[BUFFERTYPE_MESHLET]);
+		assert(success);
+		device->SetName(&buffers[BUFFERTYPE_MESHLET], "meshletBuffer");
+		wilog("meshlet buffer resized: %s", wi::helper::GetMemorySizeText(desc.size).c_str());
+	}
+	frameCB.meshletbuffer = device->GetDescriptorIndex(&buffers[BUFFERTYPE_MESHLET], SubresourceType::SRV);
+
+	wi::profiler::AddStat("visible meshlets", meshletCount);
+	wi::profiler::AddStat("visible objects", vis.visibleObjects.size());
+	wi::profiler::AddStat("visible lights", vis.visibleLights.size());
+	wi::profiler::AddStat("visible decals", vis.visibleDecals.size());
+	wi::profiler::AddStat("visible probes", vis.visibleEnvProbes.size());
+	wi::profiler::AddStat("visible hairs", vis.visibleHairs.size());
+	wi::profiler::AddStat("visible emitters", vis.visibleEmitters.size());
 
 	// See if indirect debug buffer needs to be resized:
 	if (indirectDebugStatsReadback_available[device->GetBufferIndex()] && indirectDebugStatsReadback[device->GetBufferIndex()].mapped_data != nullptr)
@@ -4487,6 +4726,8 @@ void UpdatePerFrameData(
 
 			const uint32_t decalIndex = vis.visibleDecals[vis.visibleDecals.size() - 1 - i]; // note: reverse order, for correct blending!
 			const DecalComponent& decal = vis.scene->decals[decalIndex];
+			if (decal.range < FLT_EPSILON)
+				continue;
 
 			shaderentity.layerMask = ~0u;
 
@@ -4568,6 +4809,8 @@ void UpdatePerFrameData(
 
 			const uint32_t probeIndex = vis.visibleEnvProbes[vis.visibleEnvProbes.size() - 1 - i]; // note: reverse order, for correct blending!
 			const EnvironmentProbeComponent& probe = vis.scene->probes[probeIndex];
+			if (probe.range < FLT_EPSILON)
+				continue;
 
 			shaderentity = {}; // zero out!
 			shaderentity.layerMask = ~0u;
@@ -4582,6 +4825,7 @@ void UpdatePerFrameData(
 			shaderentity.SetType(ENTITY_TYPE_ENVMAP);
 			shaderentity.position = probe.position;
 			shaderentity.SetRange(probe.range);
+			shaderentity.SetCubemapMipcount(float(probe.texture.desc.mip_levels));
 
 			int texture_index = -1;
 			if (probe.texture.IsValid())
@@ -4656,7 +4900,7 @@ void UpdatePerFrameData(
 
 			const uint32_t max_viewport_count = std::min(device->GetMaxViewportCount(), 16u);
 			const uint cascade_count = std::min(std::min(uint(light.cascade_distances.size() + vis.scene->character_dedicated_shadows.size()), MATRIXARRAY_COUNT - matrixCounter), max_viewport_count);
-			shaderentity.SetShadowCascadeCount(cascade_count);
+			shaderentity.SetShadowCascadeCount(shadowmap ? cascade_count : 0);
 
 			if (shadowmap && cascade_count > 0)
 			{
@@ -4678,7 +4922,7 @@ void UpdatePerFrameData(
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_STATIC);
 			}
 
-			if (light.IsVolumetricCloudsEnabled())
+			if (light.IsVolumetricCloudsEnabled() && !light.IsStatic())
 			{
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_VOLUMETRICCLOUDS);
 			}
@@ -4773,7 +5017,7 @@ void UpdatePerFrameData(
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_STATIC);
 			}
 
-			if (light.IsVolumetricCloudsEnabled())
+			if (light.IsVolumetricCloudsEnabled() && !light.IsStatic())
 			{
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_VOLUMETRICCLOUDS);
 			}
@@ -4862,7 +5106,7 @@ void UpdatePerFrameData(
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_STATIC);
 			}
 
-			if (light.IsVolumetricCloudsEnabled())
+			if (light.IsVolumetricCloudsEnabled() && !light.IsStatic())
 			{
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_VOLUMETRICCLOUDS);
 			}
@@ -4944,7 +5188,7 @@ void UpdatePerFrameData(
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_STATIC);
 			}
 
-			if (light.IsVolumetricCloudsEnabled())
+			if (light.IsVolumetricCloudsEnabled() && !light.IsStatic())
 			{
 				shaderentity.SetFlags(ENTITY_FLAG_LIGHT_VOLUMETRICCLOUDS);
 			}
@@ -4976,6 +5220,8 @@ void UpdatePerFrameData(
 			ShaderEntity shaderentity = {};
 
 			const ColliderComponent& collider = vis.visibleColliders[i];
+			if (collider.shape == ColliderComponent::Shape::Sphere && collider.sphere.radius < FLT_EPSILON)
+				continue;
 			shaderentity.layerMask = collider.layerMask;
 
 			bool cullsphere_required = false;
@@ -5105,101 +5351,43 @@ void UpdateRenderData(
 	auto prof_updatebuffer_cpu = wi::profiler::BeginRangeCPU("Update Buffers (CPU)");
 	auto prof_updatebuffer_gpu = wi::profiler::BeginRangeGPU("Update Buffers (GPU)", cmd);
 
+	static GPUBuffer counterBuffer;
+	if (!counterBuffer.IsValid())
+	{
+		GPUBufferDesc desc;
+		desc.size = sizeof(uint32_t);
+		desc.stride = sizeof(uint32_t);
+		desc.bind_flags = BindFlag::UNORDERED_ACCESS;
+		desc.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
+		device->CreateBuffer(&desc, nullptr, &counterBuffer);
+	}
+	device->ClearUAV(&counterBuffer, 0, cmd);
+	PushBarrier(GPUBarrier::Memory(&counterBuffer));
+
+	const GPUBuffer* instanceBuffer = vis.scene->instanceBuffer[vis.scene->cpu_gpu_mapped_resource_index].IsValid() ? &vis.scene->instanceBuffer[vis.scene->cpu_gpu_mapped_resource_index] : &vis.scene->instanceUploadBuffer[vis.scene->cpu_gpu_mapped_resource_index];
+	PushBarrier(GPUBarrier::Buffer(instanceBuffer, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS));
+
 	PushBarrier(GPUBarrier::Image(&textures[TEXTYPE_3D_WIND], textures[TEXTYPE_3D_WIND].desc.layout, ResourceState::UNORDERED_ACCESS));
-	PushBarrier(GPUBarrier::Image(&textures[TEXTYPE_3D_WIND_PREV], textures[TEXTYPE_3D_WIND_PREV].desc.layout, ResourceState::UNORDERED_ACCESS));
 	PushBarrier(GPUBarrier::Buffer(&buffers[BUFFERTYPE_INDIRECT_DEBUG_0], ResourceState::VERTEX_BUFFER | ResourceState::INDIRECT_ARGUMENT, ResourceState::COPY_SRC));
 	FlushBarriers(cmd);
 
 	device->ClearUAV(&textures[TEXTYPE_3D_WIND], 0, cmd);
-	device->ClearUAV(&textures[TEXTYPE_3D_WIND_PREV], 0, cmd);
 	PushBarrier(GPUBarrier::Memory());
 
 	device->CopyBuffer(&indirectDebugStatsReadback[device->GetBufferIndex()], 0, &buffers[BUFFERTYPE_INDIRECT_DEBUG_0], 0, sizeof(IndirectDrawArgsInstanced), cmd);
 	indirectDebugStatsReadback_available[device->GetBufferIndex()] = true;
 	PushBarrier(GPUBarrier::Buffer(&buffers[BUFFERTYPE_INDIRECT_DEBUG_0], ResourceState::COPY_SRC, ResourceState::COPY_DST));
 
-	PushBarrier(GPUBarrier::Buffer(&vis.scene->meshletBuffer, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS));
+	if (vis.scene->instanceArraySize > 0 && buffers[BUFFERTYPE_MESHLET].IsValid())
+	{
+		PushBarrier(GPUBarrier::Buffer(&buffers[BUFFERTYPE_MESHLET], ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS));
+	}
 
 	PushBarrier(GPUBarrier::Buffer(&buffers[BUFFERTYPE_FRAMECB], ResourceState::CONSTANT_BUFFER, ResourceState::COPY_DST));
-	if (vis.scene->instanceBuffer.IsValid())
-	{
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->instanceBuffer, ResourceState::SHADER_RESOURCE, ResourceState::COPY_DST));
-	}
-	if (vis.scene->geometryBuffer.IsValid())
-	{
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->geometryBuffer, ResourceState::SHADER_RESOURCE, ResourceState::COPY_DST));
-	}
-	if (vis.scene->materialBuffer.IsValid())
-	{
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->materialBuffer, ResourceState::SHADER_RESOURCE, ResourceState::COPY_DST));
-	}
-	if (vis.scene->skinningBuffer.IsValid())
-	{
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->skinningBuffer, ResourceState::SHADER_RESOURCE, ResourceState::COPY_DST));
-	}
 	FlushBarriers(cmd);
 
 	device->UpdateBuffer(&buffers[BUFFERTYPE_FRAMECB], &frameCB, cmd);
 	PushBarrier(GPUBarrier::Buffer(&buffers[BUFFERTYPE_FRAMECB], ResourceState::COPY_DST, ResourceState::CONSTANT_BUFFER));
-
-	if (vis.scene->instanceBuffer.IsValid() && vis.scene->instanceArraySize > 0)
-	{
-		device->CopyBuffer(
-			&vis.scene->instanceBuffer,
-			0,
-			&vis.scene->instanceUploadBuffer[vis.scene->cpu_gpu_mapped_resource_index],
-			0,
-			vis.scene->instanceArraySize * sizeof(ShaderMeshInstance),
-			cmd
-		);
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->instanceBuffer, ResourceState::COPY_DST, ResourceState::SHADER_RESOURCE));
-	}
-
-	if (vis.scene->geometryBuffer.IsValid() && vis.scene->geometryArraySize > 0)
-	{
-		device->CopyBuffer(
-			&vis.scene->geometryBuffer,
-			0,
-			&vis.scene->geometryUploadBuffer[vis.scene->cpu_gpu_mapped_resource_index],
-			0,
-			vis.scene->geometryArraySize * sizeof(ShaderGeometry),
-			cmd
-		);
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->geometryBuffer, ResourceState::COPY_DST, ResourceState::SHADER_RESOURCE));
-	}
-
-	if (vis.scene->materialBuffer.IsValid() && vis.scene->materialArraySize > 0)
-	{
-		device->CopyBuffer(
-			&vis.scene->materialBuffer,
-			0,
-			&vis.scene->materialUploadBuffer[vis.scene->cpu_gpu_mapped_resource_index],
-			0,
-			vis.scene->materialArraySize * sizeof(ShaderMaterial),
-			cmd
-		);
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->materialBuffer, ResourceState::COPY_DST, ResourceState::SHADER_RESOURCE));
-	}
-
-	if (vis.scene->skinningBuffer.IsValid() && vis.scene->skinningDataSize > 0)
-	{
-		device->CopyBuffer(
-			&vis.scene->skinningBuffer,
-			0,
-			&vis.scene->skinningUploadBuffer[vis.scene->cpu_gpu_mapped_resource_index],
-			0,
-			vis.scene->skinningDataSize,
-			cmd
-		);
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->skinningBuffer, ResourceState::COPY_DST, ResourceState::SHADER_RESOURCE));
-	}
-
-	if (vis.scene->voxelgrid_gpu.IsValid() && vis.scene->voxel_grids.GetCount() > 0)
-	{
-		VoxelGrid& voxelgrid = vis.scene->voxel_grids[0];
-		device->UpdateBuffer(&vis.scene->voxelgrid_gpu, voxelgrid.voxels.data(), cmd, voxelgrid.voxels.size() * sizeof(uint64_t));
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->voxelgrid_gpu, ResourceState::COPY_DST, ResourceState::SHADER_RESOURCE));
-	}
 
 	// Indirect debug buffer - clear indirect args:
 	IndirectDrawArgsInstanced debug_indirect = {};
@@ -5230,12 +5418,10 @@ void UpdateRenderData(
 		{
 			device->BindComputeShader(&shaders[CSTYPE_WIND], cmd);
 			device->BindUAV(&textures[TEXTYPE_3D_WIND], 0, cmd);
-			device->BindUAV(&textures[TEXTYPE_3D_WIND_PREV], 1, cmd);
 			const TextureDesc& desc = textures[TEXTYPE_3D_WIND].GetDesc();
 			device->Dispatch(desc.width / 8, desc.height / 8, desc.depth / 8, cmd);
 		}
 		PushBarrier(GPUBarrier::Image(&textures[TEXTYPE_3D_WIND], ResourceState::UNORDERED_ACCESS, textures[TEXTYPE_3D_WIND].desc.layout));
-		PushBarrier(GPUBarrier::Image(&textures[TEXTYPE_3D_WIND_PREV], ResourceState::UNORDERED_ACCESS, textures[TEXTYPE_3D_WIND_PREV].desc.layout));
 		device->EventEnd(cmd);
 		wi::profiler::EndRange(range);
 	}
@@ -5244,9 +5430,9 @@ void UpdateRenderData(
 		device->EventBegin("Skinning and Morph", cmd);
 		auto range = wi::profiler::BeginRangeGPU("Skinning and Morph", cmd);
 		int descriptor_skinningbuffer = -1;
-		if (vis.scene->skinningBuffer.IsValid())
+		if (vis.scene->skinningBuffer[vis.scene->cpu_gpu_mapped_resource_index].IsValid())
 		{
-			descriptor_skinningbuffer = device->GetDescriptorIndex(&vis.scene->skinningBuffer, SubresourceType::SRV);
+			descriptor_skinningbuffer = device->GetDescriptorIndex(&vis.scene->skinningBuffer[vis.scene->cpu_gpu_mapped_resource_index], SubresourceType::SRV);
 		}
 		else if (vis.scene->skinningUploadBuffer[vis.scene->cpu_gpu_mapped_resource_index].IsValid())
 		{
@@ -5333,9 +5519,10 @@ void UpdateRenderData(
 
 	// Hair particle systems GPU simulation:
 	//	(This must be non-async too, as prepass will render hairs!)
-	static thread_local wi::vector<HairParticleSystem::UpdateGPUItem> hair_updates;
 	if (!vis.visibleHairs.empty())
 	{
+		static thread_local wi::vector<HairParticleSystem::UpdateGPUItem> hair_updates;
+		hair_updates.clear();
 		auto range = wi::profiler::BeginRangeGPU("HairParticles - Simulate", cmd);
 		for (uint32_t hairIndex : vis.visibleHairs)
 		{
@@ -5358,12 +5545,11 @@ void UpdateRenderData(
 			}
 		}
 		HairParticleSystem::UpdateGPU(hair_updates.data(), (uint32_t)hair_updates.size(), cmd);
-		hair_updates.clear();
 		wi::profiler::EndRange(range);
 	}
 
 	// Impostor prepare:
-	if (vis.scene->impostors.GetCount() > 0 && vis.scene->objects.GetCount() > 0 && vis.scene->impostorBuffer.IsValid())
+	if (vis.scene->impostors.GetCount() > 0 && (vis.scene->objects.GetCount() > 0 || vis.scene->impostorStaticCount > 0) && vis.scene->impostorBuffer.IsValid())
 	{
 		device->EventBegin("Impostor prepare", cmd);
 		auto range = wi::profiler::BeginRangeGPU("Impostor prepare", cmd);
@@ -5387,10 +5573,33 @@ void UpdateRenderData(
 		device->BindUAV(&vis.scene->impostorBuffer, 3, cmd, vis.scene->impostor_data.subresource_uav);
 		device->BindUAV(&vis.scene->impostorBuffer, 4, cmd, vis.scene->impostor_indirect.subresource_uav);
 
-		uint object_count = (uint)vis.scene->objects.GetCount();
-		device->PushConstants(&object_count, sizeof(object_count), cmd);
+		ImpostorPreparePush push = {};
+		push.count = (uint)vis.scene->objects.GetCount();
+		push.static_impostors = -1;
+		if (push.count > 0)
+		{
+			device->PushConstants(&push, sizeof(push), cmd);
+			device->Dispatch((push.count + 63u) / 64u, 1, 1, cmd);
+		}
 
-		device->Dispatch((object_count + 63u) / 64u, 1, 1, cmd);
+		// Static impostors:
+		for (size_t i = 0; i < vis.scene->impostors.GetCount(); ++i)
+		{
+			const ImpostorComponent& impostor = vis.scene->impostors[i];
+			push.count = impostor.GetStaticImpostorCount();
+			if (push.count == 0 || impostor.textureIndex < 0)
+				continue;
+			const MeshComponent* mesh = vis.scene->meshes.GetComponent(vis.scene->impostors.GetEntity(i));
+			if (mesh == nullptr)
+				continue;
+			const Sphere sphere = mesh->GetBoundingSphere();
+			push.static_impostors = device->GetDescriptorIndex(&impostor.static_impostors, SubresourceType::SRV);
+			push.slice_offset = impostor.textureIndex * impostorCaptureAngles * 3;
+			push.radius = sphere.radius;
+			push.center = sphere.center;
+			device->PushConstants(&push, sizeof(push), cmd);
+			device->Dispatch((push.count + 63u) / 64u, 1, 1, cmd);
+		}
 
 		PushBarrier(GPUBarrier::Buffer(&vis.scene->impostorBuffer, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE | ResourceState::INDIRECT_ARGUMENT));
 		FlushBarriers(cmd);
@@ -5398,7 +5607,7 @@ void UpdateRenderData(
 		wi::profiler::EndRange(range);
 		device->EventEnd(cmd);
 	}
-	else if(vis.scene->impostors.GetCount() > 0 && vis.scene->objects.GetCount() == 0 && vis.scene->impostorBuffer.IsValid())
+	else if(vis.scene->impostors.GetCount() > 0 && vis.scene->impostorBuffer.IsValid())
 	{
 		device->ClearUAV(&vis.scene->impostorBuffer, 0, cmd);
 		PushBarrier(GPUBarrier::Buffer(&vis.scene->impostorBuffer, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE | ResourceState::INDIRECT_ARGUMENT));
@@ -5406,24 +5615,75 @@ void UpdateRenderData(
 	}
 
 	// Meshlets:
-	if(vis.scene->instanceArraySize > 0 && vis.scene->meshletBuffer.IsValid())
+	if (vis.scene->instanceArraySize > 0 && buffers[BUFFERTYPE_MESHLET].IsValid())
 	{
-		device->EventBegin("Meshlet prepare", cmd);
-		auto range = wi::profiler::BeginRangeGPU("Meshlet prepare", cmd);
-		device->BindComputeShader(&shaders[CSTYPE_MESHLET_PREPARE], cmd);
+		const size_t alloc_size = (vis.visibleObjects.size() + vis.visibleHairs.size() + 1) * sizeof(uint32_t);
+		const GraphicsDevice::GPUAllocation alloc = device->AllocateGPU(alloc_size, cmd);
+		uint32_t* dst = (uint32_t*)alloc.data;
+		uint32_t dst_count = 0;
 
-		const GPUResource* uavs[] = {
-			&vis.scene->meshletBuffer,
-		};
-		device->BindUAVs(uavs, 0, arraysize(uavs), cmd);
+		for (uint32_t objectIndex : vis.visibleObjects)
+		{
+			const ObjectComponent& object = vis.scene->objects[objectIndex];
+			if ((object.GetFilterMask() & FILTER_OPAQUE) && object.meshletCount > 0)
+			{
+				std::memcpy(&dst[dst_count++], &objectIndex, sizeof(uint32_t));
+			}
+		}
+		for (uint32_t hairIndex : vis.visibleHairs)
+		{
+			const wi::HairParticleSystem& hair = vis.scene->hairs[hairIndex];
+			if (hair.meshletCount > 0)
+			{
+				const uint32_t hairOffset = vis.scene->hairInstanceOffset + hairIndex; // DMO fork: as Scene::Update() numbered them, see hairInstanceOffset
+				std::memcpy(&dst[dst_count++], &hairOffset, sizeof(uint32_t));
+			}
+		}
+		if (vis.scene->impostors.GetCount() > 0 && vis.scene->impostorMeshletCount > 0)
+		{
+			std::memcpy(&dst[dst_count++], &vis.scene->impostorInstanceOffset, sizeof(uint32_t));
+		}
 
-		device->Dispatch((uint32_t)vis.scene->instanceArraySize, 1, 1, cmd);
+		if (dst_count > 0)
+		{
+			device->EventBegin("Meshlet prepare", cmd);
+			auto range = wi::profiler::BeginRangeGPU("Meshlet prepare", cmd);
+			device->BindComputeShader(&shaders[CSTYPE_MESHLET_PREPARE], cmd);
 
-		PushBarrier(GPUBarrier::Buffer(&vis.scene->meshletBuffer, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE));
+			const GPUResource* uavs[] = {
+				instanceBuffer,
+				&buffers[BUFFERTYPE_MESHLET],
+				&counterBuffer
+			};
+			device->BindUAVs(uavs, 0, arraysize(uavs), cmd);
 
-		wi::profiler::EndRange(range);
-		device->EventEnd(cmd);
+			struct PushConstantsMeshletPrepare
+			{
+				int instances;
+				uint32_t instance_offset;
+				uint32_t startInstance;
+			} push = {};
+			push.instances = device->GetDescriptorIndex(&alloc.buffer, SubresourceType::SRV);
+			push.instance_offset = (uint32_t)alloc.offset;
+
+			uint32_t instanceCountRemaining = dst_count;
+			while (instanceCountRemaining > 0)
+			{
+				const uint32_t instanceCountProcessed = std::min(instanceCountRemaining, uint32_t(65535));
+				device->PushConstants(&push, sizeof(push), cmd);
+				device->Dispatch(instanceCountProcessed, 1, 1, cmd);
+				push.startInstance += instanceCountProcessed;
+				instanceCountRemaining -= instanceCountProcessed;
+			}
+
+			wi::profiler::EndRange(range);
+			device->EventEnd(cmd);
+		}
+
+		PushBarrier(GPUBarrier::Buffer(&buffers[BUFFERTYPE_MESHLET], ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE));
 	}
+
+	PushBarrier(GPUBarrier::Buffer(instanceBuffer, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE));
 
 	FlushBarriers(cmd);
 
@@ -5614,6 +5874,12 @@ void UpdateRenderDataAsync(
 		VolumetricClouds_Capture(*vis.scene, cmd);
 	}
 
+	if (vis.scene->textureStreamingFeedbackBuffer.IsValid())
+	{
+		device->ClearUAV(&vis.scene->textureStreamingFeedbackBuffer, 0, cmd);
+		device->Barrier(GPUBarrier::Memory(&vis.scene->textureStreamingFeedbackBuffer), cmd);
+	}
+
 	// GPU Particle systems simulation/sorting/culling:
 	if (!vis.visibleEmitters.empty() || vis.scene->weather.rain_amount > 0)
 	{
@@ -5633,11 +5899,6 @@ void UpdateRenderDataAsync(
 			vis.scene->rainEmitter.UpdateGPU(vis.scene->rainInstanceOffset, nullptr, cmd);
 		}
 		wi::profiler::EndRange(range);
-	}
-
-	if (vis.scene->textureStreamingFeedbackBuffer.IsValid())
-	{
-		device->ClearUAV(&vis.scene->textureStreamingFeedbackBuffer, 0, cmd);
 	}
 
 	device->EventEnd(cmd);
@@ -5743,32 +6004,18 @@ void UpdateRaytracingAccelerationStructures(const Scene& scene, CommandList cmd)
 				mesh.BLAS_state = MeshComponent::BLAS_STATE_COMPLETE;
 			}
 
-			// Rebuild (rather than refit) the grass BLAS while the camera
-			// moves: fast movement sweeps many strands across the cull boundary
-			// each frame, faster than refits can absorb, which would otherwise
-			// degrade the structure until the next periodic rebuild. Rebuilding
-			// once the camera has moved past a threshold keeps the BVH fresh
-			// during motion (every few frames when moving fast) while staying
-			// cheap when the view is settled.
-			static XMFLOAT3 blas_last_rebuild_eye = XMFLOAT3(0, 0, 0);
-			constexpr float blas_rebuild_move_threshold = 1.0f;
-			const bool motion_rebuild =
-				wi::math::Distance(scene.camera.Eye, blas_last_rebuild_eye) >
-				blas_rebuild_move_threshold;
-
-			if (motion_rebuild)
+			if (scene.hairs.GetCount() > 0)
 			{
-				blas_last_rebuild_eye = scene.camera.Eye;
-			}
-
-			for (size_t i = 0; i < scene.hairs.GetCount(); ++i)
-			{
-				const wi::HairParticleSystem& hair = scene.hairs[i];
-
-				if (hair.meshID != INVALID_ENTITY && hair.BLAS.IsValid())
+				const uint32_t hair_optimization_rebuild_index = scene.blas_optimize_offset % (uint32_t)scene.hairs.GetCount(); // allows a rotation of optimized rebuild for one hair system per frame
+				for (size_t i = 0; i < scene.hairs.GetCount(); ++i)
 				{
-					device->BuildRaytracingAccelerationStructure(&hair.BLAS, cmd, nullptr);
-					hair.must_rebuild_blas = false;
+					const wi::HairParticleSystem& hair = scene.hairs[i];
+					if (hair.meshID != INVALID_ENTITY && hair.BLAS.IsValid())
+					{
+						const bool rebuild = hair.must_rebuild_blas || (hair_optimization_rebuild_index == i);
+						device->BuildRaytracingAccelerationStructure(&hair.BLAS, cmd, rebuild ? nullptr : &hair.BLAS);
+						hair.must_rebuild_blas = false;
+					}
 				}
 			}
 
@@ -5827,19 +6074,14 @@ void UpdateRaytracingAccelerationStructures(const Scene& scene, CommandList cmd)
 	}
 
 	scene.acceleration_structure_update_requested = false;
+	scene.blas_optimize_offset++;
 }
 
 
 void OcclusionCulling_Reset(const Visibility& vis, CommandList cmd)
 {
-	if (!GetOcclusionCullingEnabled() || GetFreezeCullingCameraEnabled() || !vis.scene->queryHeap.IsValid())
-	{
+	if (!GetOcclusionCullingEnabled() || GetFreezeCullingCameraEnabled() || !vis.scene->queryHeap.IsValid() || vis.scene->queryAllocator.load() == 0)
 		return;
-	}
-	if (vis.visibleObjects.empty() && vis.visibleLights.empty() && !vis.scene->weather.IsOceanEnabled())
-	{
-		return;
-	}
 
 	const GPUQueryHeap& queryHeap = vis.scene->queryHeap;
 
@@ -5852,16 +6094,11 @@ void OcclusionCulling_Reset(const Visibility& vis, CommandList cmd)
 }
 void OcclusionCulling_Render(const CameraComponent& camera, const Visibility& vis, CommandList cmd)
 {
-	if (!GetOcclusionCullingEnabled() || GetFreezeCullingCameraEnabled() || !vis.scene->queryHeap.IsValid())
-	{
+	if (!GetOcclusionCullingEnabled() || GetFreezeCullingCameraEnabled() || !vis.scene->queryHeap.IsValid() || vis.scene->queryAllocator.load() == 0)
 		return;
-	}
-	if (vis.visibleObjects.empty() && vis.visibleLights.empty() && !vis.scene->weather.IsOceanEnabled())
-	{
-		return;
-	}
 
-	auto range = wi::profiler::BeginRangeGPU("Occlusion Culling Render", cmd);
+	ScopedCPUProfiling("Occlusion Culling Render");
+	ScopedGPUProfiling("Occlusion Culling Render", cmd);
 
 	device->BindPipelineState(&PSO_occlusionquery, cmd);
 
@@ -5870,56 +6107,108 @@ void OcclusionCulling_Render(const CameraComponent& camera, const Visibility& vi
 	const GPUQueryHeap& queryHeap = vis.scene->queryHeap;
 	int query_write = vis.scene->queryheap_idx;
 
-	if (!vis.visibleObjects.empty())
-	{
-		device->EventBegin("Occlusion Culling Objects", cmd);
-
-		for (uint32_t instanceIndex : vis.visibleObjects)
+	auto test_and_draw_occlusion_box_extended = [&](const AABB& aabb, const OcclusionResult& occlusion) {
+		if ((aabb.layerMask & vis.layerMask) && vis.frustum.CheckBoxFast(aabb))
 		{
-			const Scene::OcclusionResult& occlusion_result = vis.scene->occlusion_results_objects[instanceIndex];
-
-			int queryIndex = occlusion_result.occlusionQueries[query_write];
-			if (queryIndex >= 0)
+			const int queryIndex = occlusion.occlusionQueries[query_write];
+			if (queryIndex >= 0 && queryIndex < (int)vis.scene->queryHeap.desc.query_count)
 			{
-				AABB aabb = vis.scene->aabb_objects[instanceIndex];
+				AABB aabb_ext = aabb;
 				// extrude the bounding box a bit:
-				aabb._min.x -= 0.001f;
-				aabb._min.y -= 0.001f;
-				aabb._min.z -= 0.001f;
-				aabb._max.x += 0.001f;
-				aabb._max.y += 0.001f;
-				aabb._max.z += 0.001f;
-				const XMMATRIX transform = aabb.getAsBoxMatrix() * VP;
-				device->PushConstants(&transform, sizeof(transform), cmd);
+				aabb_ext._min.x -= 0.001f;
+				aabb_ext._min.y -= 0.001f;
+				aabb_ext._min.z -= 0.001f;
+				aabb_ext._max.x += 0.001f;
+				aabb_ext._max.y += 0.001f;
+				aabb_ext._max.z += 0.001f;
 
-				// render bounding box to later read the occlusion status
+				const XMMATRIX transform = aabb_ext.getAsBoxMatrix() * VP;
+				device->PushConstants(&transform, sizeof(transform), cmd);
 				device->QueryBegin(&queryHeap, queryIndex, cmd);
 				device->Draw(14, 0, cmd);
 				device->QueryEnd(&queryHeap, queryIndex, cmd);
 			}
 		}
-
-		device->EventEnd(cmd);
-	}
-
-	if (!vis.visibleLights.empty())
-	{
-		device->EventBegin("Occlusion Culling Lights", cmd);
-
-		for (uint32_t lightIndex : vis.visibleLights)
+	};
+	auto test_and_draw_occlusion_box = [&](const AABB& aabb, const OcclusionResult& occlusion) {
+		if ((aabb.layerMask & vis.layerMask) && vis.frustum.CheckBoxFast(aabb))
 		{
-			const LightComponent& light = vis.scene->lights[lightIndex];
-			if (light.occlusionquery >= 0)
+			const int queryIndex = occlusion.occlusionQueries[query_write];
+			if (queryIndex >= 0 && queryIndex < (int)vis.scene->queryHeap.desc.query_count)
 			{
-				uint32_t queryIndex = (uint32_t)light.occlusionquery;
-				const AABB& aabb = vis.scene->aabb_lights[lightIndex];
 				const XMMATRIX transform = aabb.getAsBoxMatrix() * VP;
 				device->PushConstants(&transform, sizeof(transform), cmd);
-
 				device->QueryBegin(&queryHeap, queryIndex, cmd);
 				device->Draw(14, 0, cmd);
 				device->QueryEnd(&queryHeap, queryIndex, cmd);
 			}
+		}
+	};
+
+	if (vis.scene->objects.GetCount() > 0)
+	{
+		device->EventBegin("Occlusion Culling Objects", cmd);
+
+		for (size_t i = 0; i < vis.scene->objects.GetCount(); ++i)
+		{
+			const AABB& aabb = vis.scene->aabb_objects[i];
+			const ObjectComponent& object = vis.scene->objects[i];
+			test_and_draw_occlusion_box_extended(aabb, object.occlusion);
+		}
+
+		device->EventEnd(cmd);
+	}
+
+	if (vis.scene->lights.GetCount() > 0)
+	{
+		device->EventBegin("Occlusion Culling Lights", cmd);
+
+		for (size_t i = 0; i  < vis.scene->lights.GetCount(); ++i)
+		{
+			const AABB& aabb = vis.scene->aabb_lights[i];
+			const LightComponent& light = vis.scene->lights[i];
+			test_and_draw_occlusion_box(aabb, light.occlusion);
+		}
+
+		device->EventEnd(cmd);
+	}
+
+	if (vis.scene->decals.GetCount() > 0)
+	{
+		device->EventBegin("Occlusion Culling Decals", cmd);
+
+		for (size_t i = 0; i < vis.scene->decals.GetCount(); ++i)
+		{
+			const AABB& aabb = vis.scene->aabb_decals[i];
+			const DecalComponent& decal = vis.scene->decals[i];
+			test_and_draw_occlusion_box(aabb, decal.occlusion);
+		}
+
+		device->EventEnd(cmd);
+	}
+
+	if (vis.scene->probes.GetCount() > 0)
+	{
+		device->EventBegin("Occlusion Culling Probes", cmd);
+
+		for (size_t i = 0; i < vis.scene->probes.GetCount(); ++i)
+		{
+			const AABB& aabb = vis.scene->aabb_probes[i];
+			const EnvironmentProbeComponent& probe = vis.scene->probes[i];
+			test_and_draw_occlusion_box(aabb, probe.occlusion);
+		}
+
+		device->EventEnd(cmd);
+	}
+
+	if (vis.scene->hairs.GetCount() > 0)
+	{
+		device->EventBegin("Occlusion Culling Hairs", cmd);
+
+		for (size_t i = 0; i < vis.scene->hairs.GetCount(); ++i)
+		{
+			const HairParticleSystem& hair = vis.scene->hairs[i];
+			test_and_draw_occlusion_box(hair.aabb, hair.occlusion);
 		}
 
 		device->EventEnd(cmd);
@@ -5939,19 +6228,11 @@ void OcclusionCulling_Render(const CameraComponent& camera, const Visibility& vi
 			device->EventEnd(cmd);
 		}
 	}
-
-	wi::profiler::EndRange(range); // Occlusion Culling Render
 }
 void OcclusionCulling_Resolve(const Visibility& vis, CommandList cmd)
 {
-	if (!GetOcclusionCullingEnabled() || GetFreezeCullingCameraEnabled() || !vis.scene->queryHeap.IsValid())
-	{
+	if (!GetOcclusionCullingEnabled() || GetFreezeCullingCameraEnabled() || !vis.scene->queryHeap.IsValid() || vis.scene->queryAllocator.load() == 0)
 		return;
-	}
-	if (vis.visibleObjects.empty() && vis.visibleLights.empty() && !vis.scene->weather.IsOceanEnabled())
-	{
-		return;
-	}
 
 	int query_write = vis.scene->queryheap_idx;
 	const GPUQueryHeap& queryHeap = vis.scene->queryHeap;
@@ -5966,26 +6247,6 @@ void OcclusionCulling_Resolve(const Visibility& vis, CommandList cmd)
 		0ull,
 		cmd
 	);
-
-	if (device->CheckCapability(GraphicsDeviceCapability::PREDICATION))
-	{
-		// Resolve into predication buffer:
-		device->QueryResolve(
-			&queryHeap,
-			0,
-			queryCount,
-			&vis.scene->queryPredicationBuffer,
-			0ull,
-			cmd
-		);
-
-		{
-			GPUBarrier barriers[] = {
-				GPUBarrier::Buffer(&vis.scene->queryPredicationBuffer, ResourceState::COPY_DST, ResourceState::PREDICATION),
-			};
-			device->Barrier(barriers, arraysize(barriers), cmd);
-		}
-	}
 }
 
 void DrawWaterRipples(const Visibility& vis, CommandList cmd)
@@ -6021,7 +6282,7 @@ void DrawSoftParticles(
 	size_t emitterCount = vis.visibleEmitters.size();
 	if (emitterCount == 0 && vis.scene->weather.rain_amount == 0)
 		return;
-	
+
 	auto range = distortion ?
 		wi::profiler::BeginRangeGPU("EmittedParticles - Render (Distortion)", cmd) :
 		wi::profiler::BeginRangeGPU("EmittedParticles - Render", cmd);
@@ -6564,7 +6825,7 @@ void DrawVolumeLights(
 				continue;
 			type_idx++;
 
-			if (!light.IsVolumetricsEnabled())
+			if (!light.IsVolumetricsEnabled() || light.IsStatic())
 				continue;
 
 			switch (type)
@@ -6755,6 +7016,14 @@ static const MeshComponent& SafeObjectMesh(const Scene& scene, const ObjectCompo
 	return scene.meshes[object.mesh_index];
 }
 
+static CustomShadowCallback customShadowCallback = nullptr;
+static void* customShadowCallbackUserData = nullptr;
+void SetCustomShadowCallback(CustomShadowCallback callback, void* user_data)
+{
+	customShadowCallback = callback;
+	customShadowCallbackUserData = user_data;
+}
+
 void DrawShadowmaps(
 	const Visibility& vis,
 	CommandList cmd
@@ -6767,13 +7036,10 @@ void DrawShadowmaps(
 	if (vis.visibleLights.empty() && vis.scene->weather.rain_amount <= 0)
 		return;
 
-	device->EventBegin("DrawShadowmaps", cmd);
-	auto range_cpu = wi::profiler::BeginRangeCPU("Shadowmap Rendering");
-	auto range_gpu = wi::profiler::BeginRangeGPU("Shadowmap Rendering", cmd);
+	ScopedCPUProfiling("Shadowmap Rendering");
+	ScopedGPUProfiling("Shadowmap Rendering", cmd);
 
-	const bool predicationRequest =
-		device->CheckCapability(GraphicsDeviceCapability::PREDICATION) &&
-		GetOcclusionCullingEnabled();
+	device->EventBegin("DrawShadowmaps", cmd);
 
 	const bool shadow_lod_override = IsShadowLODOverrideEnabled();
 
@@ -6785,15 +7051,218 @@ void DrawShadowmaps(
 	cam_frustum.Transform(cam_frustum, vis.camera->GetInvView());
 	XMStoreFloat4(&cam_frustum.Orientation, XMQuaternionNormalize(XMLoadFloat4(&cam_frustum.Orientation)));
 
-	CameraCB cb;
-	cb.init();
-
 	const XMVECTOR EYE = vis.camera->GetEye();
 
-	const uint32_t max_viewport_count = std::min(device->GetMaxViewportCount(), 16u);
-	Viewport viewports[16];
-	wi::graphics::Rect scissors[16];
-	SHCAM shcams[16];
+	CameraCB cb = camera_cb_null;
+	constexpr uint32_t max_camera_count = arraysize(CameraCB::cameras);
+	const uint32_t max_viewport_count = std::min(device->GetMaxViewportCount(), max_camera_count);
+	Viewport viewports[max_camera_count];
+	wi::graphics::Rect scissors[max_camera_count];
+	SHCAM shcams[max_camera_count];
+	uint32_t cascade_indices[max_camera_count] = {};
+	uint32_t cascade_counts[max_camera_count] = {};
+
+	// This light grouping is done to also quickly check object vs light in shadow batching and reject before object vs frustum checks:
+	struct LightGroup
+	{
+		Sphere boundingsphere;
+		uint32_t outputs[max_camera_count] = {};
+		uint32_t output_count = 0;
+		bool directional = false;
+	};
+	LightGroup light_groups[max_camera_count];
+
+	uint32_t view_count = 0;
+	uint32_t light_group_count = 0;
+	uint32_t impostor_camera_mask = 0;
+
+	auto flush_shadows = [&] {
+		if (view_count == 0)
+			return;
+
+		device->EventBegin("Shadowmap batch", cmd);
+
+		renderQueue.init();
+		renderQueue_transparent.init();
+
+		for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
+		{
+			const AABB& aabb = vis.scene->aabb_objects[i];
+			if (aabb.layerMask & vis.layerMask)
+			{
+				const ObjectComponent& object = vis.scene->objects[i];
+				if (object.IsRenderable() && object.IsCastingShadow())
+				{
+					const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
+					if (distanceSq > sqr(object.draw_distance + object.radius)) // Note: here I use draw_distance instead of fadeDeistance because this doesn't account for impostor switch fade
+						continue;
+
+					// Determine which lights/frustums/cascades the object is contained in:
+					uint16_t camera_mask = 0;
+					uint8_t shadow_lod = 0xFF;
+					for (uint32_t group = 0; group < light_group_count; ++group) // light group iteration, early reject whole light
+					{
+						const LightGroup& light_group = light_groups[group];
+						if (!light_group.directional && !light_group.boundingsphere.intersects(aabb))
+							continue;
+
+						for (uint32_t out = 0; out < light_group.output_count; ++out) // frustum iteration, precisely determine which frustums contain the object
+						{
+							const uint32_t view = light_group.outputs[out];
+							const ShaderCamera& cbcam = cb.cameras[view];
+							const SHCAM& shcam = shcams[view];
+							const uint32_t cascade = cascade_indices[view];
+							const uint32_t cascade_count = cascade_counts[view];
+							if ((!cbcam.IsOrtho() || cascade < (cascade_count - object.cascadeMask)) && shcam.frustum.CheckBoxFast(aabb))
+							{
+								camera_mask |= 1 << view;
+								if (shadow_lod_override)
+								{
+									const uint8_t candidate_lod = (uint8_t)vis.scene->ComputeObjectLODForView(object, aabb, SafeObjectMesh(*vis.scene, object), shcam.view_projection);
+									shadow_lod = std::min(shadow_lod, candidate_lod);
+								}
+							}
+						}
+					}
+					if (distanceSq > sqr(object.fadeDistance + object.radius))
+					{
+						camera_mask &= ~impostor_camera_mask; // replaced by its impostor
+					}
+					if (camera_mask == 0)
+						continue;
+
+					RenderBatch batch;
+					batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, shadow_lod);
+
+					const uint32_t filterMask = object.GetFilterMask();
+					if (filterMask & FILTER_OPAQUE)
+					{
+						renderQueue.add(batch);
+					}
+					if ((filterMask & FILTER_TRANSPARENT) || (filterMask & FILTER_WATER))
+					{
+						renderQueue_transparent.add(batch);
+					}
+				}
+			}
+		}
+
+		device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+		device->BindViewports(view_count, viewports, cmd);
+		device->BindScissorRects(view_count, scissors, cmd);
+
+		if (!renderQueue.empty() || !renderQueue_transparent.empty())
+		{
+			renderQueue.sort_opaque();
+			renderQueue_transparent.sort_transparent();
+			RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, 0, view_count);
+			RenderMeshes(vis, renderQueue_transparent, RENDERPASS_SHADOW, FILTER_TRANSPARENT | FILTER_WATER, cmd, 0, view_count);
+		}
+
+		if (impostor_camera_mask != 0)
+		{
+			RenderImpostors(vis, RENDERPASS_SHADOW, cmd, impostor_camera_mask);
+		}
+
+		if (!vis.visibleHairs.empty())
+		{
+			for (uint32_t hairIndex : vis.visibleHairs)
+			{
+				const HairParticleSystem& hair = vis.scene->hairs[hairIndex];
+				Entity entity = vis.scene->hairs.GetEntity(hairIndex);
+				const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
+				if (material == nullptr || !material->IsCastingShadow()) // DMO fork: hair particles can be told to cast none
+					continue;
+
+				uint16_t camera_mask = 0;
+				for (uint32_t view = 0; view < view_count; ++view)
+				{
+					if (cb.cameras[view].IsOrtho())
+					{
+						const uint32_t cascade = cascade_indices[view];
+						const uint32_t cascade_count = cascade_counts[view];
+						if (cascade >= std::min(2u + (uint32_t)vis.scene->character_dedicated_shadows.size(), cascade_count)) // this is not rendered into further cascades
+							continue;
+					}
+					if (!shcams[view].frustum.CheckBoxFast(hair.aabb))
+						continue;
+					camera_mask |= 1u << view;
+				}
+				if (camera_mask == 0)
+					continue;
+
+				hair.Draw(*material, RENDERPASS_SHADOW, cmd, camera_mask);
+			}
+		}
+
+		if (!vis.visibleEmitters.empty())
+		{
+			for (uint32_t emitterIndex : vis.visibleEmitters)
+			{
+				const EmittedParticleSystem& emitter = vis.scene->emitters[emitterIndex];
+				Entity entity = vis.scene->emitters.GetEntity(emitterIndex);
+				const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
+				if (material == nullptr)
+					continue;
+
+				uint16_t camera_mask = 0;
+				for (uint32_t view = 0; view < view_count; ++view)
+				{
+					if (cb.cameras[view].IsOrtho())
+					{
+						const uint32_t cascade = cascade_indices[view];
+						const uint32_t cascade_count = cascade_counts[view];
+						if (cascade >= std::min(2u + (uint32_t)vis.scene->character_dedicated_shadows.size(), cascade_count)) // this is not rendered into further cascades
+							continue;
+					}
+					// Note: there is no CPU frustum culling for gpu particle system
+					camera_mask |= 1u << view;
+				}
+				if (camera_mask == 0)
+					continue;
+
+				emitter.DrawForShadowmap(*material, cmd, camera_mask);
+			}
+		}
+
+		if (vis.scene->ocean.IsValid())
+		{
+			uint16_t camera_mask = 0;
+			for (uint32_t view = 0; view < view_count; ++view)
+			{
+				if (cb.cameras[view].IsOrtho())
+				{
+					const uint32_t cascade = cascade_indices[view];
+					const uint32_t cascade_count = cascade_counts[view];
+					if (cascade >= std::min(2u + (uint32_t)vis.scene->character_dedicated_shadows.size(), cascade_count)) // this is not rendered into further cascades
+						continue;
+				}
+				if (!shcams[view].frustum.CheckBoxFast(vis.scene->ocean.GetAABB(cb.cameras[view].position)))
+					continue;
+				camera_mask |= 1u << view;
+			}
+			if (camera_mask != 0)
+			{
+				vis.scene->ocean.RenderForShadowmap(cmd, camera_mask);
+			}
+		}
+
+		if (customShadowCallback != nullptr)
+		{
+			// Rebind: the draws above may have changed the camera buffer, viewports and scissors.
+			device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
+			device->BindViewports(view_count, viewports, cmd);
+			device->BindScissorRects(view_count, scissors, cmd);
+			customShadowCallback(vis, view_count, cmd, customShadowCallbackUserData);
+		}
+
+		// New view count batch is started after flushing current:
+		view_count = 0;
+		light_group_count = 0;
+		impostor_camera_mask = 0;
+
+		device->EventEnd(cmd);
+	};
 
 	const RenderPassImage rp[] = {
 		RenderPassImage::DepthStencil(
@@ -6814,6 +7283,7 @@ void DrawShadowmaps(
 	};
 	device->RenderPassBegin(rp, arraysize(rp), cmd);
 
+	// Light shadows will be heavily batched by view instancing into all available viewports:
 	for (uint32_t lightIndex : vis.visibleLights)
 	{
 		const LightComponent& light = vis.scene->lights[lightIndex];
@@ -6824,9 +7294,6 @@ void DrawShadowmaps(
 		if (!shadow)
 			continue;
 		const wi::rectpacker::Rect& shadow_rect = vis.visibleLightShadowRects[lightIndex];
-
-		renderQueue.init();
-		renderQueue_transparent.init();
 
 		switch (light.GetType())
 		{
@@ -6839,193 +7306,59 @@ void DrawShadowmaps(
 			if (cascade_count == 0)
 				break;
 
-			CreateDirLightShadowCams(light, *vis.camera, shcams, cascade_count, shadow_rect, vis.scene->character_dedicated_shadows.data(), vis.scene->character_dedicated_shadows.size());
-
-			for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
+			if (view_count + cascade_count > max_viewport_count)
 			{
-				const AABB& aabb = vis.scene->aabb_objects[i];
-				if (aabb.layerMask & vis.layerMask)
-				{
-					const ObjectComponent& object = vis.scene->objects[i];
-					if (object.IsRenderable() && object.IsCastingShadow())
-					{
-						const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
-						if (distanceSq > sqr(object.draw_distance + object.radius)) // Note: here I use draw_distance instead of fadeDeistance because this doesn't account for impostor switch fade
-							continue;
-
-						// Determine which cascades the object is contained in:
-						uint8_t camera_mask = 0;
-						uint8_t shadow_lod = 0xFF;
-						for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
-						{
-							if ((cascade < (cascade_count - object.cascadeMask)) && shcams[cascade].frustum.CheckBoxFast(aabb))
-							{
-								camera_mask |= 1 << cascade;
-								if (shadow_lod_override)
-								{
-									const uint8_t candidate_lod = (uint8_t)vis.scene->ComputeObjectLODForView(object, aabb, SafeObjectMesh(*vis.scene, object), shcams[cascade].view_projection);
-									shadow_lod = std::min(shadow_lod, candidate_lod);
-								}
-							}
-						}
-						if (camera_mask == 0)
-							continue;
-
-						RenderBatch batch;
-						batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, shadow_lod);
-
-						const uint32_t filterMask = object.GetFilterMask();
-						if (filterMask & FILTER_OPAQUE)
-						{
-							renderQueue.add(batch);
-						}
-						if ((filterMask & FILTER_TRANSPARENT) || (filterMask & FILTER_WATER))
-						{
-							renderQueue_transparent.add(batch);
-						}
-					}
-				}
+				flush_shadows();
 			}
 
-			if (!renderQueue.empty() || !renderQueue_transparent.empty())
-			{
-				for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
-				{
-					cb.cameras[cascade].internal_resolution = uint2(shadow_rect.w, shadow_rect.h);
-					cb.cameras[cascade].internal_resolution_rcp = float2(1.0f / shadow_rect.w, 1.0f / shadow_rect.h);
-					XMStoreFloat4x4(&cb.cameras[cascade].view, shcams[cascade].view);
-					XMStoreFloat4x4(&cb.cameras[cascade].view_projection, shcams[cascade].view_projection);
-					cb.cameras[cascade].output_index = cascade;
-					for (int i = 0; i < arraysize(cb.cameras[cascade].frustum.planes); ++i)
-					{
-						cb.cameras[cascade].frustum.planes[i] = shcams[cascade].frustum.planes[i];
-					}
-					cb.cameras[cascade].options = SHADERCAMERA_OPTION_ORTHO;
-					cb.cameras[cascade].forward.x = -light.direction.x;
-					cb.cameras[cascade].forward.y = -light.direction.y;
-					cb.cameras[cascade].forward.z = -light.direction.z;
+			CreateDirLightShadowCams(light, *vis.camera, &shcams[view_count], cascade_count, shadow_rect, vis.scene->character_dedicated_shadows.data(), vis.scene->character_dedicated_shadows.size());
 
-					Viewport& vp = viewports[cascade];
-					vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
-					vp.top_left_y = float(shadow_rect.y);
-					vp.width = float(shadow_rect.w);
-					vp.height = float(shadow_rect.h);
-					scissors[cascade].from_viewport(vp);
+			LightGroup& light_group = light_groups[light_group_count++];
+			light_group = {};
+			light_group.directional = true;
+
+			for (uint32_t cascade = 0; cascade < cascade_count; ++cascade)
+			{
+				const uint32_t output_index = view_count++;
+				light_group.outputs[light_group.output_count++] = output_index;
+				ShaderCamera& cbcam = cb.cameras[output_index];
+				cbcam = camera_cb_null.cameras[0];
+				SHCAM& shcam = shcams[output_index];
+				Viewport& vp = viewports[output_index];
+				wi::graphics::Rect& scissor = scissors[output_index];
+				cascade_indices[output_index] = cascade;
+				cascade_counts[output_index] = cascade_count;
+				if (cascade > 0 || cascade == cascade_count - 1)
+				{
+					// skip first cascade
+					impostor_camera_mask |= 1u << output_index;
 				}
 
-				device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-				device->BindViewports(cascade_count, viewports, cmd);
-				device->BindScissorRects(cascade_count, scissors, cmd);
-
-				renderQueue.sort_opaque();
-				renderQueue_transparent.sort_transparent();
-				RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, 0, cascade_count);
-				RenderMeshes(vis, renderQueue_transparent, RENDERPASS_SHADOW, FILTER_TRANSPARENT | FILTER_WATER, cmd, 0, cascade_count);
-			}
-
-			if (!vis.visibleHairs.empty())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				for (uint32_t cascade = 0; cascade < std::min(2u + (uint32_t)vis.scene->character_dedicated_shadows.size(), cascade_count); ++cascade)
+				cbcam.position = vis.camera->Eye;
+				cbcam.internal_resolution = uint2(shadow_rect.w, shadow_rect.h);
+				cbcam.internal_resolution_rcp = float2(1.0f / shadow_rect.w, 1.0f / shadow_rect.h);
+				XMStoreFloat4x4(&cbcam.view, shcam.view);
+				XMStoreFloat4x4(&cbcam.view_projection, shcam.view_projection);
+				XMStoreFloat4x4(&cbcam.inverse_view_projection, XMMatrixInverse(nullptr, shcam.view_projection));
+				for (int i = 0; i < arraysize(cbcam.frustum.planes); ++i)
 				{
-					XMStoreFloat4x4(&cb.cameras[0].view, shcams[cascade].view);
-					XMStoreFloat4x4(&cb.cameras[0].view_projection, shcams[cascade].view_projection);
-					cb.cameras[0].options = SHADERCAMERA_OPTION_ORTHO;
-					if (cascade < vis.scene->character_dedicated_shadows.size())
-					{
-						// Note: this hack is to improve the look of dedicated character shadow cascade which otherwise has too sharp grass shadows and cascade transition becomes too obvious
-						cb.cameras[0].options |= SHADERCAMERA_OPTION_DEDICATED_SHADOW_LODBIAS;
-					}
-					device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-					Viewport vp;
-					vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
-					vp.top_left_y = float(shadow_rect.y);
-					vp.width = float(shadow_rect.w);
-					vp.height = float(shadow_rect.h);
-					device->BindViewports(1, &vp, cmd);
-
-					wi::graphics::Rect scissor;
-					scissor.from_viewport(vp);
-					device->BindScissorRects(1, &scissor, cmd);
-
-					for (uint32_t hairIndex : vis.visibleHairs)
-					{
-						const HairParticleSystem& hair = vis.scene->hairs[hairIndex];
-						if (!shcams[cascade].frustum.CheckBoxFast(hair.aabb))
-							continue;
-						Entity entity = vis.scene->hairs.GetEntity(hairIndex);
-						const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-						if (material != nullptr && material->IsCastingShadow())
-						{
-							hair.Draw(*material, RENDERPASS_SHADOW, cmd);
-						}
-					}
+					cbcam.frustum.planes[i] = shcam.frustum.planes[i];
 				}
-			}
-
-			if (!vis.visibleEmitters.empty())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				for (uint32_t cascade = 0; cascade < std::min(2u + (uint32_t)vis.scene->character_dedicated_shadows.size(), cascade_count); ++cascade)
+				cbcam.options = SHADERCAMERA_OPTION_ORTHO;
+				cbcam.forward.x = -light.direction.x;
+				cbcam.forward.y = -light.direction.y;
+				cbcam.forward.z = -light.direction.z;
+				if (cascade < vis.scene->character_dedicated_shadows.size())
 				{
-					XMStoreFloat4x4(&cb.cameras[0].view, shcams[cascade].view);
-					XMStoreFloat4x4(&cb.cameras[0].view_projection, shcams[cascade].view_projection);
-					cb.cameras[0].options = SHADERCAMERA_OPTION_ORTHO;
-					device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-					Viewport vp;
-					vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
-					vp.top_left_y = float(shadow_rect.y);
-					vp.width = float(shadow_rect.w);
-					vp.height = float(shadow_rect.h);
-					device->BindViewports(1, &vp, cmd);
-
-					wi::graphics::Rect scissor;
-					scissor.from_viewport(vp);
-					device->BindScissorRects(1, &scissor, cmd);
-
-					for (uint32_t emitterIndex : vis.visibleEmitters)
-					{
-						const EmittedParticleSystem& emitter = vis.scene->emitters[emitterIndex];
-						Entity entity = vis.scene->emitters.GetEntity(emitterIndex);
-						const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-						if (material != nullptr)
-						{
-							emitter.DrawForShadowmap(*material, cmd);
-						}
-					}
+					// Note: this hack is to improve the look of dedicated character shadow cascade which otherwise has too sharp grass shadows and cascade transition becomes too obvious
+					cbcam.options |= SHADERCAMERA_OPTION_DEDICATED_SHADOW_LODBIAS;
 				}
-			}
 
-			if (vis.scene->ocean.IsValid())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				for (uint32_t cascade = 0; cascade < std::min(2u + (uint32_t)vis.scene->character_dedicated_shadows.size(), cascade_count); ++cascade)
-				{
-					XMStoreFloat4x4(&cb.cameras[0].view, shcams[cascade].view);
-					XMStoreFloat4x4(&cb.cameras[0].view_projection, shcams[cascade].view_projection);
-					XMStoreFloat4x4(&cb.cameras[0].inverse_view_projection, XMMatrixInverse(nullptr, shcams[cascade].view_projection));
-					cb.cameras[0].options = SHADERCAMERA_OPTION_ORTHO;
-					cb.cameras[0].output_index = 0;
-					device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-					Viewport vp;
-					vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
-					vp.top_left_y = float(shadow_rect.y);
-					vp.width = float(shadow_rect.w);
-					vp.height = float(shadow_rect.h);
-					device->BindViewports(1, &vp, cmd);
-
-					wi::graphics::Rect scissor;
-					scissor.from_viewport(vp);
-					device->BindScissorRects(1, &scissor, cmd);
-
-					if (shcams[cascade].frustum.CheckBoxFast(vis.scene->ocean.GetAABB(cb.cameras[0].position)))
-					{
-						vis.scene->ocean.RenderForShadowmap(cmd);
-					}
-				}
+				vp.top_left_x = float(shadow_rect.x + cascade * shadow_rect.w);
+				vp.top_left_y = float(shadow_rect.y);
+				vp.width = float(shadow_rect.w);
+				vp.height = float(shadow_rect.h);
+				scissor.from_viewport(vp);
 			}
 		}
 		break;
@@ -7035,181 +7368,46 @@ void DrawShadowmaps(
 			if (max_shadow_resolution_2D == 0 && light.forced_shadow_resolution < 0)
 				break;
 
-			SHCAM shcam;
-			CreateSpotLightShadowCam(light, shcam);
-			if (!cam_frustum.Intersects(shcam.boundingfrustum))
+			SHCAM shcamtest;
+			CreateSpotLightShadowCam(light, shcamtest);
+			if (!cam_frustum.Intersects(shcamtest.boundingfrustum))
 				break;
 
-			for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
+			if (view_count + 1 > max_viewport_count)
 			{
-				const AABB& aabb = vis.scene->aabb_objects[i];
-				if ((aabb.layerMask & vis.layerMask) && shcam.frustum.CheckBoxFast(aabb))
-				{
-					const ObjectComponent& object = vis.scene->objects[i];
-					if (object.IsRenderable() && object.IsCastingShadow())
-					{
-						const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
-						if (distanceSq > sqr(object.draw_distance + object.radius)) // Note: here I use draw_distance instead of fadeDeistance because this doesn't account for impostor switch fade
-							continue;
-
-						uint8_t shadow_lod = 0xFF;
-						if (shadow_lod_override)
-						{
-							const uint8_t candidate_lod = (uint8_t)vis.scene->ComputeObjectLODForView(object, aabb, SafeObjectMesh(*vis.scene, object), shcam.view_projection);
-							shadow_lod = std::min(shadow_lod, candidate_lod);
-						}
-
-						RenderBatch batch;
-						batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, 0xFF, shadow_lod);
-
-						const uint32_t filterMask = object.GetFilterMask();
-						if (filterMask & FILTER_OPAQUE)
-						{
-							renderQueue.add(batch);
-						}
-						if ((filterMask & FILTER_TRANSPARENT) || (filterMask & FILTER_WATER))
-						{
-							renderQueue_transparent.add(batch);
-						}
-					}
-				}
+				flush_shadows();
 			}
 
-			if (predicationRequest && light.occlusionquery >= 0)
+			LightGroup& light_group = light_groups[light_group_count++];
+			light_group = {};
+			light_group.boundingsphere = light.GetSphere();
+
+			const uint32_t output_index = view_count++;
+			light_group.outputs[light_group.output_count++] = output_index;
+			ShaderCamera& cbcam = cb.cameras[output_index];
+			cbcam = camera_cb_null.cameras[0];
+			SHCAM& shcam = shcams[output_index];
+			Viewport& vp = viewports[output_index];
+			wi::graphics::Rect& scissor = scissors[output_index];
+
+			shcam = shcamtest;
+
+			cbcam.position = vis.camera->Eye;
+			cbcam.internal_resolution = uint2(shadow_rect.w, shadow_rect.h);
+			cbcam.internal_resolution_rcp = float2(1.0f / shadow_rect.w, 1.0f / shadow_rect.h);
+			XMStoreFloat4x4(&cbcam.view, shcam.view);
+			XMStoreFloat4x4(&cbcam.view_projection, shcam.view_projection);
+			XMStoreFloat4x4(&cbcam.inverse_view_projection, XMMatrixInverse(nullptr, shcam.view_projection));
+			for (int i = 0; i < arraysize(cbcam.frustum.planes); ++i)
 			{
-				device->PredicationBegin(
-					&vis.scene->queryPredicationBuffer,
-					(uint64_t)light.occlusionquery * sizeof(uint64_t),
-					PredicationOp::EQUAL_ZERO,
-					cmd
-				);
+				cbcam.frustum.planes[i] = shcam.frustum.planes[i];
 			}
 
-			if (!renderQueue.empty() || !renderQueue_transparent.empty())
-			{
-				cb.cameras[0].internal_resolution = uint2(shadow_rect.w, shadow_rect.h);
-				cb.cameras[0].internal_resolution_rcp = float2(1.0f / shadow_rect.w, 1.0f / shadow_rect.h);
-				XMStoreFloat4x4(&cb.cameras[0].view, shcam.view);
-				XMStoreFloat4x4(&cb.cameras[0].view_projection, shcam.view_projection);
-				cb.cameras[0].output_index = 0;
-				for (int i = 0; i < arraysize(cb.cameras[0].frustum.planes); ++i)
-				{
-					cb.cameras[0].frustum.planes[i] = shcam.frustum.planes[i];
-				}
-				device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-				Viewport vp;
-				vp.top_left_x = float(shadow_rect.x);
-				vp.top_left_y = float(shadow_rect.y);
-				vp.width = float(shadow_rect.w);
-				vp.height = float(shadow_rect.h);
-				device->BindViewports(1, &vp, cmd);
-
-				wi::graphics::Rect scissor;
-				scissor.from_viewport(vp);
-				device->BindScissorRects(1, &scissor, cmd);
-
-				renderQueue.sort_opaque();
-				renderQueue_transparent.sort_transparent();
-				RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd);
-				RenderMeshes(vis, renderQueue_transparent, RENDERPASS_SHADOW, FILTER_TRANSPARENT | FILTER_WATER, cmd);
-			}
-
-			if (!vis.visibleHairs.empty())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				cb.cameras[0].options = SHADERCAMERA_OPTION_NONE;
-				XMStoreFloat4x4(&cb.cameras[0].view, shcam.view);
-				XMStoreFloat4x4(&cb.cameras[0].view_projection, shcam.view_projection);
-				device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-				Viewport vp;
-				vp.top_left_x = float(shadow_rect.x);
-				vp.top_left_y = float(shadow_rect.y);
-				vp.width = float(shadow_rect.w);
-				vp.height = float(shadow_rect.h);
-				device->BindViewports(1, &vp, cmd);
-
-				wi::graphics::Rect scissor;
-				scissor.from_viewport(vp);
-				device->BindScissorRects(1, &scissor, cmd);
-
-				for (uint32_t hairIndex : vis.visibleHairs)
-				{
-					const HairParticleSystem& hair = vis.scene->hairs[hairIndex];
-					if (!shcam.frustum.CheckBoxFast(hair.aabb))
-						continue;
-					Entity entity = vis.scene->hairs.GetEntity(hairIndex);
-					const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-					if (material != nullptr && material->IsCastingShadow())
-					{
-						hair.Draw(*material, RENDERPASS_SHADOW, cmd);
-					}
-				}
-			}
-
-			if (!vis.visibleEmitters.empty())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				cb.cameras[0].options = SHADERCAMERA_OPTION_NONE;
-				XMStoreFloat4x4(&cb.cameras[0].view, shcam.view);
-				XMStoreFloat4x4(&cb.cameras[0].view_projection, shcam.view_projection);
-				device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-				Viewport vp;
-				vp.top_left_x = float(shadow_rect.x);
-				vp.top_left_y = float(shadow_rect.y);
-				vp.width = float(shadow_rect.w);
-				vp.height = float(shadow_rect.h);
-				device->BindViewports(1, &vp, cmd);
-
-				wi::graphics::Rect scissor;
-				scissor.from_viewport(vp);
-				device->BindScissorRects(1, &scissor, cmd);
-
-				for (uint32_t emitterIndex : vis.visibleEmitters)
-				{
-					const EmittedParticleSystem& emitter = vis.scene->emitters[emitterIndex];
-					Entity entity = vis.scene->emitters.GetEntity(emitterIndex);
-					const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-					if (material != nullptr)
-					{
-						emitter.DrawForShadowmap(*material, cmd);
-					}
-				}
-			}
-
-			if (vis.scene->ocean.IsValid())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				cb.cameras[0].options = SHADERCAMERA_OPTION_NONE;
-				cb.cameras[0].output_index = 0;
-				XMStoreFloat4x4(&cb.cameras[0].view, shcam.view);
-				XMStoreFloat4x4(&cb.cameras[0].view_projection, shcam.view_projection);
-				XMStoreFloat4x4(&cb.cameras[0].inverse_view_projection, XMMatrixInverse(nullptr, shcam.view_projection));
-				device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-				Viewport vp;
-				vp.top_left_x = float(shadow_rect.x);
-				vp.top_left_y = float(shadow_rect.y);
-				vp.width = float(shadow_rect.w);
-				vp.height = float(shadow_rect.h);
-				device->BindViewports(1, &vp, cmd);
-
-				wi::graphics::Rect scissor;
-				scissor.from_viewport(vp);
-				device->BindScissorRects(1, &scissor, cmd);
-
-				if (shcam.frustum.CheckBoxFast(vis.scene->ocean.GetAABB(cb.cameras[0].position)))
-				{
-					vis.scene->ocean.RenderForShadowmap(cmd);
-				}
-			}
-
-			if (predicationRequest && light.occlusionquery >= 0)
-			{
-				device->PredicationEnd(cmd);
-			}
+			vp.top_left_x = float(shadow_rect.x);
+			vp.top_left_y = float(shadow_rect.y);
+			vp.width = float(shadow_rect.w);
+			vp.height = float(shadow_rect.h);
+			scissor.from_viewport(vp);
 		}
 		break;
 		case LightComponent::POINT:
@@ -7217,204 +7415,73 @@ void DrawShadowmaps(
 			if (max_shadow_resolution_cube == 0 && light.forced_shadow_resolution < 0)
 				break;
 
-			Sphere boundingsphere(light.position, light.GetRange());
-
 			const float zNearP = 0.1f;
 			const float zFarP = std::max(1.0f, light.GetRange());
-			SHCAM cameras[6];
-			CreateCubemapCameras(light.position, zNearP, zFarP, cameras, arraysize(cameras));
-			Viewport vp[arraysize(cameras)];
-			wi::graphics::Rect scissors[arraysize(cameras)];
-			Frustum frusta[arraysize(cameras)];
-			uint32_t camera_count = 0;
+			SHCAM faces[6];
+			CreateCubemapCameras(light.position, zNearP, zFarP, faces, arraysize(faces));
 
-			for (uint32_t shcam = 0; shcam < arraysize(cameras); ++shcam)
+			uint32_t face_mask = 0;
+			for (uint32_t face = 0; face < arraysize(faces); ++face)
 			{
-				// always set up viewport and scissor just to be safe, even if this one is skipped:
-				vp[shcam].top_left_x = float(shadow_rect.x + shcam * shadow_rect.w);
-				vp[shcam].top_left_y = float(shadow_rect.y);
-				vp[shcam].width = float(shadow_rect.w);
-				vp[shcam].height = float(shadow_rect.h);
-				scissors[shcam].from_viewport(vp[shcam]);
-
 				// Check if cubemap face frustum is visible from main camera, otherwise, it will be skipped:
-				if (cam_frustum.Intersects(cameras[shcam].boundingfrustum))
+				if (!cam_frustum.Intersects(faces[face].boundingfrustum))
+					continue;
+				face_mask |= 1u << face;
+			}
+
+			const uint32_t face_count = countbits(face_mask);
+			if (face_count == 0)
+				break;
+
+			if (view_count + face_count > max_viewport_count)
+			{
+				flush_shadows();
+			}
+
+			LightGroup& light_group = light_groups[light_group_count++];
+			light_group = {};
+			light_group.boundingsphere = light.GetSphere();
+
+			while (face_mask != 0) // for each visible face
+			{
+				const uint32_t face = firstbitlow(face_mask);
+				face_mask ^= 1u << face;
+
+				const uint32_t output_index = view_count;
+				light_group.outputs[light_group.output_count++] = output_index;
+				ShaderCamera& cbcam = cb.cameras[output_index];
+				cbcam = camera_cb_null.cameras[0];
+				SHCAM& shcam = shcams[output_index];
+				Viewport& vp = viewports[output_index];
+				wi::graphics::Rect& scissor = scissors[output_index];
+
+				vp.top_left_x = float(shadow_rect.x + face * shadow_rect.w);
+				vp.top_left_y = float(shadow_rect.y);
+				vp.width = float(shadow_rect.w);
+				vp.height = float(shadow_rect.h);
+				scissor.from_viewport(vp);
+
+				shcam = faces[face];
+				cbcam.position = vis.camera->Eye;
+				cbcam.internal_resolution = uint2(shadow_rect.w, shadow_rect.h);
+				cbcam.internal_resolution_rcp = float2(1.0f / shadow_rect.w, 1.0f / shadow_rect.h);
+				XMStoreFloat4x4(&cbcam.view, shcam.view);
+				XMStoreFloat4x4(&cbcam.view_projection, shcam.view_projection);
+				XMStoreFloat4x4(&cbcam.inverse_view_projection, XMMatrixInverse(nullptr, shcam.view_projection));
+				cbcam.options = SHADERCAMERA_OPTION_NONE;
+				for (int i = 0; i < arraysize(cbcam.frustum.planes); ++i)
 				{
-					cb.cameras[camera_count].internal_resolution = uint2(shadow_rect.w, shadow_rect.h);
-					cb.cameras[camera_count].internal_resolution_rcp = float2(1.0f / shadow_rect.w, 1.0f / shadow_rect.h);
-					XMStoreFloat4x4(&cb.cameras[camera_count].view, cameras[shcam].view);
-					XMStoreFloat4x4(&cb.cameras[camera_count].view_projection, cameras[shcam].view_projection);
-					// We no longer have a straight mapping from camera to viewport:
-					//	- there will be always 6 viewports
-					//	- there will be only as many cameras, as many cubemap face frustums are visible from main camera
-					//	- output_index is mapping camera to viewport, used by shader to output to SV_ViewportArrayIndex
-					cb.cameras[camera_count].output_index = shcam;
-					cb.cameras[camera_count].options = SHADERCAMERA_OPTION_NONE;
-					for (int i = 0; i < arraysize(cb.cameras[camera_count].frustum.planes); ++i)
-					{
-						cb.cameras[camera_count].frustum.planes[i] = cameras[shcam].frustum.planes[i];
-					}
-					frusta[camera_count] = cameras[shcam].frustum;
-					camera_count++;
+					cbcam.frustum.planes[i] = shcam.frustum.planes[i];
 				}
+				view_count++;
 			}
-
-			for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)
-			{
-				const AABB& aabb = vis.scene->aabb_objects[i];
-				if ((aabb.layerMask & vis.layerMask) && boundingsphere.intersects(aabb))
-				{
-					const ObjectComponent& object = vis.scene->objects[i];
-					if (object.IsRenderable() && object.IsCastingShadow())
-					{
-						const float distanceSq = wi::math::DistanceSquared(EYE, object.center);
-						if (distanceSq > sqr(object.draw_distance + object.radius)) // Note: here I use draw_distance instead of fadeDeistance because this doesn't account for impostor switch fade
-							continue;
-
-						// Check for each frustum, if object is visible from it:
-						uint8_t camera_mask = 0;
-						uint8_t shadow_lod = 0xFF;
-						for (uint32_t camera_index = 0; camera_index < camera_count; ++camera_index)
-						{
-							if (frusta[camera_index].CheckBoxFast(aabb))
-							{
-								camera_mask |= 1 << camera_index;
-								if (shadow_lod_override)
-								{
-									const uint8_t candidate_lod = (uint8_t)vis.scene->ComputeObjectLODForView(object, aabb, SafeObjectMesh(*vis.scene, object), cameras[camera_index].view_projection);
-									shadow_lod = std::min(shadow_lod, candidate_lod);
-								}
-							}
-						}
-						if (camera_mask == 0)
-							continue;
-
-						RenderBatch batch;
-						batch.Create(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask, shadow_lod);
-
-						const uint32_t filterMask = object.GetFilterMask();
-						if (filterMask & FILTER_OPAQUE)
-						{
-							renderQueue.add(batch);
-						}
-						if ((filterMask & FILTER_TRANSPARENT) || (filterMask & FILTER_WATER))
-						{
-							renderQueue_transparent.add(batch);
-						}
-					}
-				}
-			}
-
-			if (predicationRequest && light.occlusionquery >= 0)
-			{
-				device->PredicationBegin(
-					&vis.scene->queryPredicationBuffer,
-					(uint64_t)light.occlusionquery * sizeof(uint64_t),
-					PredicationOp::EQUAL_ZERO,
-					cmd
-				);
-			}
-
-			if (!renderQueue.empty() || renderQueue_transparent.empty())
-			{
-				device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-				device->BindViewports(arraysize(vp), vp, cmd);
-				device->BindScissorRects(arraysize(scissors), scissors, cmd);
-
-				renderQueue.sort_opaque();
-				renderQueue_transparent.sort_transparent();
-				RenderMeshes(vis, renderQueue, RENDERPASS_SHADOW, FILTER_OPAQUE, cmd, 0, camera_count);
-				RenderMeshes(vis, renderQueue_transparent, RENDERPASS_SHADOW, FILTER_TRANSPARENT | FILTER_WATER, cmd, 0, camera_count);
-			}
-
-			if (!vis.visibleHairs.empty())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				for (uint32_t cami = 0; cami < camera_count; ++cami)
-				{
-					const uint32_t shcam = cb.cameras[cami].output_index;
-					XMStoreFloat4x4(&cb.cameras[0].view, cameras[shcam].view);
-					XMStoreFloat4x4(&cb.cameras[0].view_projection, cameras[shcam].view_projection);
-					device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-					device->BindViewports(1, &vp[shcam], cmd);
-					device->BindScissorRects(1, &scissors[shcam], cmd);
-
-					for (uint32_t hairIndex : vis.visibleHairs)
-					{
-						const HairParticleSystem& hair = vis.scene->hairs[hairIndex];
-						if (!cameras[shcam].frustum.CheckBoxFast(hair.aabb))
-							continue;
-						Entity entity = vis.scene->hairs.GetEntity(hairIndex);
-						const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-						if (material != nullptr && material->IsCastingShadow())
-						{
-							hair.Draw(*material, RENDERPASS_SHADOW, cmd);
-						}
-					}
-				}
-			}
-
-			if (!vis.visibleEmitters.empty())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				for (uint32_t cami = 0; cami < camera_count; ++cami)
-				{
-					const uint32_t shcam = cb.cameras[cami].output_index;
-					XMStoreFloat4x4(&cb.cameras[0].view, cameras[shcam].view);
-					XMStoreFloat4x4(&cb.cameras[0].view_projection, cameras[shcam].view_projection);
-					device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-					device->BindViewports(1, &vp[shcam], cmd);
-					device->BindScissorRects(1, &scissors[shcam], cmd);
-
-					for (uint32_t emitterIndex : vis.visibleEmitters)
-					{
-						const EmittedParticleSystem& emitter = vis.scene->emitters[emitterIndex];
-						Entity entity = vis.scene->emitters.GetEntity(emitterIndex);
-						const MaterialComponent* material = vis.scene->materials.GetComponent(entity);
-						if (material != nullptr)
-						{
-							emitter.DrawForShadowmap(*material, cmd);
-						}
-					}
-				}
-			}
-
-			if (vis.scene->ocean.IsValid())
-			{
-				cb.cameras[0].position = vis.camera->Eye;
-				cb.cameras[0].options = SHADERCAMERA_OPTION_NONE;
-				cb.cameras[0].output_index = 0;
-				for (uint32_t cami = 0; cami < camera_count; ++cami)
-				{
-					const uint32_t shcam = cb.cameras[cami].output_index;
-					XMStoreFloat4x4(&cb.cameras[0].view, cameras[shcam].view);
-					XMStoreFloat4x4(&cb.cameras[0].view_projection, cameras[shcam].view_projection);
-					XMStoreFloat4x4(&cb.cameras[0].inverse_view_projection, XMMatrixInverse(nullptr, cameras[shcam].view_projection));
-					device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
-
-					device->BindViewports(1, &vp[shcam], cmd);
-					device->BindScissorRects(1, &scissors[shcam], cmd);
-
-					if (cameras[shcam].frustum.CheckBoxFast(vis.scene->ocean.GetAABB(cb.cameras[0].position)))
-					{
-						vis.scene->ocean.RenderForShadowmap(cmd);
-					}
-				}
-			}
-
-			if (predicationRequest && light.occlusionquery >= 0)
-			{
-				device->PredicationEnd(cmd);
-			}
-
 		}
 		break;
 		default:
 			break;
 		} // terminate switch
 	}
+	flush_shadows(); // Light batching ends here
 
 	// Rain blocker:
 	if (vis.scene->weather.rain_amount > 0)
@@ -7429,17 +7496,9 @@ void DrawShadowmaps(
 			if (aabb.layerMask & vis.layerMask)
 			{
 				const ObjectComponent& object = vis.scene->objects[i];
-				if (object.IsRenderable())
+				if (object.IsRenderable() && shcam.frustum.CheckBoxFast(aabb))
 				{
-					uint8_t camera_mask = 0;
-					if (shcam.frustum.CheckBoxFast(aabb))
-					{
-						camera_mask |= 1 << 0;
-					}
-					if (camera_mask == 0)
-						continue;
-
-					renderQueue.add(object.mesh_index, uint32_t(i), 0, object.sort_bits, camera_mask);
+					renderQueue.add(object.mesh_index, uint32_t(i), 0, object.sort_bits);
 				}
 			}
 		}
@@ -7449,7 +7508,6 @@ void DrawShadowmaps(
 			device->EventBegin("Rain Blocker", cmd);
 			const uint cascade = 0;
 			XMStoreFloat4x4(&cb.cameras[cascade].view_projection, shcam.view_projection);
-			cb.cameras[cascade].output_index = cascade;
 			for (int i = 0; i < arraysize(cb.cameras[cascade].frustum.planes); ++i)
 			{
 				cb.cameras[cascade].frustum.planes[i] = shcam.frustum.planes[i];
@@ -7469,15 +7527,13 @@ void DrawShadowmaps(
 			device->BindScissorRects(1, &scissor, cmd);
 
 			renderQueue.sort_opaque();
-			RenderMeshes(vis, renderQueue, RENDERPASS_RAINBLOCKER, FILTER_OBJECT_ALL, cmd, 0, 1);
+			RenderMeshes(vis, renderQueue, RENDERPASS_RAINBLOCKER, FILTER_OBJECT_ALL, cmd);
 			device->EventEnd(cmd);
 		}
 	}
 
 	device->RenderPassEnd(cmd);
 
-	wi::profiler::EndRange(range_gpu);
-	wi::profiler::EndRange(range_cpu);
 	device->EventEnd(cmd);
 }
 
@@ -7492,7 +7548,6 @@ void DrawScene(
 	const bool transparent = flags & DRAWSCENE_TRANSPARENT;
 	const bool hairparticle = flags & DRAWSCENE_HAIRPARTICLE;
 	const bool impostor = flags & DRAWSCENE_IMPOSTOR;
-	const bool occlusion = (flags & DRAWSCENE_OCCLUSIONCULLING) && (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING) && GetOcclusionCullingEnabled();
 	const bool ocean = flags & DRAWSCENE_OCEAN;
 	const bool skip_planar_reflection_objects = flags & DRAWSCENE_SKIP_PLANAR_REFLECTION_OBJECTS;
 	const bool foreground = flags & DRAWSCENE_FOREGROUND_ONLY;
@@ -7505,7 +7560,7 @@ void DrawScene(
 
 	if (ocean && !skip_planar_reflection_objects && vis.scene->weather.IsOceanEnabled() && vis.scene->ocean.IsValid())
 	{
-		if (!occlusion || !vis.scene->ocean.IsOccluded())
+		if (!GetOcclusionCullingEnabled() || !vis.scene->ocean.IsOccluded())
 		{
 			vis.scene->ocean.Render(*vis.camera, cmd);
 		}
@@ -7527,9 +7582,6 @@ void DrawScene(
 		renderQueue.init();
 		for (uint32_t instanceIndex : vis.visibleObjects)
 		{
-			if (occlusion && vis.scene->occlusion_results_objects[instanceIndex].IsOccluded())
-				continue;
-
 			const ObjectComponent& object = vis.scene->objects[instanceIndex];
 			if (!object.IsRenderable())
 				continue;
@@ -9418,8 +9470,7 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 			tilebuffer_descriptor = device->GetDescriptorIndex(&tiledlights.entityTiles, SubresourceType::SRV);
 		}
 
-		CameraCB cb;
-		cb.init();
+		CameraCB cb = camera_cb_null;
 		for (uint32_t i = 0; i < arraysize(cameras); ++i)
 		{
 			ShaderCamera& shadercam = cb.cameras[i];
@@ -9431,7 +9482,6 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 			XMStoreFloat4x4(&shadercam.inverse_projection, XMMatrixInverse(nullptr, cameras[i].projection));
 			XMStoreFloat4x4(&shadercam.inverse_view, XMMatrixInverse(nullptr, cameras[i].view));
 			shadercam.position = probe.position;
-			shadercam.output_index = i;
 			shadercam.z_near = zNearP;
 			shadercam.z_near_rcp = zNearPRcp;
 			shadercam.z_far = zFarP;
@@ -9731,7 +9781,7 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 					const ObjectComponent& object = vis.scene->objects[i];
 					if (object.IsRenderable() && !object.IsNotVisibleInReflections())
 					{
-						uint8_t camera_mask = 0;
+						uint16_t camera_mask = 0;
 						uint8_t probe_lod = 0xFF;
 						for (uint32_t camera_index = 0; camera_index < arraysize(cameras); ++camera_index)
 						{
@@ -9812,6 +9862,7 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 
 			TextureDesc desc = envrenderingColorBuffer_Filtered.GetDesc();
 
+			static_assert(format_rendertarget_envprobe == Format::R11G11B10_FLOAT, "filterEnvMapCS pre-rounds its output with Pack/Unpack_R11G11B10_FLOAT, update it when changing this format");
 			device->BindComputeShader(&shaders[CSTYPE_FILTERENVMAP], cmd);
 
 			int mip_start = desc.mip_levels - 1;
@@ -9835,6 +9886,10 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 					else
 					{
 						push.filterRayCount = 8192;
+					}
+					if (probe.filter_samplecount > 0)
+					{
+						push.filterRayCount = probe.filter_samplecount;
 					}
 				}
 				else
@@ -9869,7 +9924,21 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 		else
 		{
 			// In this case, block compression is not used, simply copy render result into final probe tex:
+			{
+				GPUBarrier barriers[] = {
+					GPUBarrier::Image(&envrenderingColorBuffer_Filtered, envrenderingColorBuffer_Filtered.desc.layout, ResourceState::COPY_SRC),
+					GPUBarrier::Image(&probe.texture, probe.texture.desc.layout, ResourceState::COPY_DST),
+				};
+				device->Barrier(barriers, arraysize(barriers), cmd);
+			}
 			device->CopyResource(&probe.texture, &envrenderingColorBuffer_Filtered, cmd);
+			{
+				GPUBarrier barriers[] = {
+					GPUBarrier::Image(&envrenderingColorBuffer_Filtered, ResourceState::COPY_SRC, envrenderingColorBuffer_Filtered.desc.layout),
+					GPUBarrier::Image(&probe.texture, ResourceState::COPY_DST, probe.texture.desc.layout),
+				};
+				device->Barrier(barriers, arraysize(barriers), cmd);
+			}
 		}
 	};
 
@@ -9914,8 +9983,7 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 		// Reset SkyAtmosphere SkyViewLut after usage:
 		if (rendered_anything)
 		{
-			CameraCB cb;
-			cb.init();
+			CameraCB cb = camera_cb_null;
 			cb.cameras[0].position = vis.camera->Eye;
 			device->BindDynamicConstantBuffer(cb, CBSLOT_RENDERER_CAMERA, cmd);
 
@@ -9953,7 +10021,7 @@ void RefreshImpostors(const Scene& scene, CommandList cmd)
 		// impostor camera will fit around mesh bounding sphere:
 		const Sphere boundingsphere = mesh.GetBoundingSphere();
 
-		device->BindIndexBuffer(&mesh.generalBuffer, mesh.GetIndexFormat(), mesh.ib.offset, cmd);
+		device->BindIndexBuffer(&mesh.generalBuffer, mesh.GetProvokingIndexFormat(), mesh.ib_provoke.offset, cmd);
 
 		for (size_t i = 0; i < impostorCaptureAngles; ++i)
 		{
@@ -10124,17 +10192,27 @@ void CreateVXGIResources(VXGIResources& res, XMUINT2 resolution)
 	TextureDesc desc;
 	desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
 
+	// Full-resolution outputs (bilateral-upsampled, sampled during shading):
 	desc.width = resolution.x;
 	desc.height = resolution.y;
 	desc.format = Format::R11G11B10_FLOAT;
 	device->CreateTexture(&desc, nullptr, &res.diffuse);
 	device->SetName(&res.diffuse, "vxgi.diffuse");
 
-	desc.width = resolution.x;
-	desc.height = resolution.y;
 	desc.format = Format::R16G16B16A16_FLOAT;
 	device->CreateTexture(&desc, nullptr, &res.specular);
 	device->SetName(&res.specular, "vxgi.specular");
+
+	// Half-resolution cone-trace targets (the expensive tracing happens here):
+	desc.width = std::max(1u, (resolution.x + 1u) / 2u);
+	desc.height = std::max(1u, (resolution.y + 1u) / 2u);
+	desc.format = Format::R11G11B10_FLOAT;
+	device->CreateTexture(&desc, nullptr, &res.diffuse_half);
+	device->SetName(&res.diffuse_half, "vxgi.diffuse_half");
+
+	desc.format = Format::R16G16B16A16_FLOAT;
+	device->CreateTexture(&desc, nullptr, &res.specular_half);
+	device->SetName(&res.specular_half, "vxgi.specular_half");
 
 	res.pre_clear = true;
 }
@@ -10340,6 +10418,7 @@ void VXGI_Voxelize(
 void VXGI_Resolve(
 	const VXGIResources& res,
 	const Scene& scene,
+	const Texture& depth,
 	CommandList cmd
 )
 {
@@ -10353,22 +10432,27 @@ void VXGI_Resolve(
 
 	BindCommonResources(cmd);
 
+	// Cone tracing runs at half resolution into diffuse_half / specular_half,
+	// then gets bilateral-upsampled into the full-res diffuse / specular outputs
+	// that shading samples. This keeps the (expensive) per-pixel cone marching to
+	// a quarter of the pixels.
+
 	if (res.pre_clear)
 	{
 		res.pre_clear = false;
 		{
 			GPUBarrier barriers[] = {
-				GPUBarrier::Image(&res.diffuse, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS),
-				GPUBarrier::Image(&res.specular, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS),
+				GPUBarrier::Image(&res.diffuse_half, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS),
+				GPUBarrier::Image(&res.specular_half, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS),
 			};
 			device->Barrier(barriers, arraysize(barriers), cmd);
 		}
-		device->ClearUAV(&res.diffuse, 0, cmd);
-		device->ClearUAV(&res.specular, 0, cmd);
+		device->ClearUAV(&res.diffuse_half, 0, cmd);
+		device->ClearUAV(&res.specular_half, 0, cmd);
 		{
 			GPUBarrier barriers[] = {
-				GPUBarrier::Image(&res.diffuse, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE),
-				GPUBarrier::Image(&res.specular, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE),
+				GPUBarrier::Image(&res.diffuse_half, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE),
+				GPUBarrier::Image(&res.specular_half, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE),
 			};
 			device->Barrier(barriers, arraysize(barriers), cmd);
 		}
@@ -10376,8 +10460,8 @@ void VXGI_Resolve(
 
 	{
 		GPUBarrier barriers[] = {
-			GPUBarrier::Image(&res.diffuse, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS),
-			GPUBarrier::Image(&res.specular, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS),
+			GPUBarrier::Image(&res.diffuse_half, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS),
+			GPUBarrier::Image(&res.specular_half, ResourceState::SHADER_RESOURCE, ResourceState::UNORDERED_ACCESS),
 		};
 		device->Barrier(barriers, arraysize(barriers), cmd);
 	}
@@ -10387,18 +10471,14 @@ void VXGI_Resolve(
 		device->BindComputeShader(&shaders[CSTYPE_VXGI_RESOLVE_DIFFUSE], cmd);
 
 		PostProcess postprocess;
-		device->BindUAV(&res.diffuse, 0, cmd);
-		postprocess.resolution.x = res.diffuse.desc.width;
-		postprocess.resolution.y = res.diffuse.desc.height;
+		device->BindUAV(&res.diffuse_half, 0, cmd);
+		postprocess.resolution.x = res.diffuse_half.desc.width;
+		postprocess.resolution.y = res.diffuse_half.desc.height;
 		postprocess.resolution_rcp.x = 1.0f / postprocess.resolution.x;
 		postprocess.resolution_rcp.y = 1.0f / postprocess.resolution.y;
 		device->PushConstants(&postprocess, sizeof(postprocess), cmd);
 
-		uint2 dispatch_dim;
-		dispatch_dim.x = postprocess.resolution.x;
-		dispatch_dim.y = postprocess.resolution.y;
-
-		device->Dispatch((dispatch_dim.x + 7u) / 8u, (dispatch_dim.y + 7u) / 8u, 1, cmd);
+		device->Dispatch((postprocess.resolution.x + 7u) / 8u, (postprocess.resolution.y + 7u) / 8u, 1, cmd);
 
 		device->EventEnd(cmd);
 	}
@@ -10409,28 +10489,36 @@ void VXGI_Resolve(
 		device->BindComputeShader(&shaders[CSTYPE_VXGI_RESOLVE_SPECULAR], cmd);
 
 		PostProcess postprocess;
-		device->BindUAV(&res.specular, 0, cmd);
-		postprocess.resolution.x = res.specular.desc.width;
-		postprocess.resolution.y = res.specular.desc.height;
+		device->BindUAV(&res.specular_half, 0, cmd);
+		postprocess.resolution.x = res.specular_half.desc.width;
+		postprocess.resolution.y = res.specular_half.desc.height;
 		postprocess.resolution_rcp.x = 1.0f / postprocess.resolution.x;
 		postprocess.resolution_rcp.y = 1.0f / postprocess.resolution.y;
 		device->PushConstants(&postprocess, sizeof(postprocess), cmd);
 
-		uint2 dispatch_dim;
-		dispatch_dim.x = postprocess.resolution.x;
-		dispatch_dim.y = postprocess.resolution.y;
-
-		device->Dispatch((dispatch_dim.x + 7u) / 8u, (dispatch_dim.y + 7u) / 8u, 1, cmd);
+		device->Dispatch((postprocess.resolution.x + 7u) / 8u, (postprocess.resolution.y + 7u) / 8u, 1, cmd);
 
 		device->EventEnd(cmd);
 	}
 
 	{
 		GPUBarrier barriers[] = {
-			GPUBarrier::Image(&res.diffuse, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE),
-			GPUBarrier::Image(&res.specular, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE),
+			GPUBarrier::Image(&res.diffuse_half, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE),
+			GPUBarrier::Image(&res.specular_half, ResourceState::UNORDERED_ACCESS, ResourceState::SHADER_RESOURCE),
 		};
 		device->Barrier(barriers, arraysize(barriers), cmd);
+	}
+
+	// Bilateral upsample the half-res traces to full resolution (depth-guided,
+	// so it does not bleed indirect light across depth discontinuities):
+	{
+		device->EventBegin("Upsample", cmd);
+		Postprocess_Upsample_Bilateral(res.diffuse_half, depth, res.diffuse, cmd);
+		if (VXGI_REFLECTIONS_ENABLED)
+		{
+			Postprocess_Upsample_Bilateral(res.specular_half, depth, res.specular, cmd);
+		}
+		device->EventEnd(cmd);
 	}
 
 	wi::profiler::EndRange(range);
@@ -10517,10 +10605,16 @@ void ResolveMSAADepthBuffer(const Texture& dst, const Texture& src, CommandList 
 	device->BindResource(&src, 0, cmd);
 	device->BindUAV(&dst, 0, cmd);
 
-	device->Barrier(GPUBarrier::Image(&dst, dst.desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
-
-	device->ClearUAV(&dst, 0, cmd);
-	device->Barrier(GPUBarrier::Memory(&dst), cmd);
+	if (!has_flag(dst.desc.bind_flags, BindFlag::RENDER_TARGET) && !has_flag(dst.desc.bind_flags, BindFlag::DEPTH_STENCIL))
+	{
+		device->Barrier(GPUBarrier::Image(&dst, ResourceState::UNDEFINED, ResourceState::UNORDERED_ACCESS), cmd);
+	}
+	else
+	{
+		device->Barrier(GPUBarrier::Image(&dst, dst.desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
+		device->ClearUAV(&dst, 0, cmd);
+		device->Barrier(GPUBarrier::Memory(&dst), cmd);
+	}
 
 	const TextureDesc& desc = src.GetDesc();
 
@@ -11255,23 +11349,30 @@ void RefreshLightmaps(const Scene& scene, CommandList cmd)
 		}
 	}
 
+	static GPUBuffer lightmap_aliasingAllocation;
 	static Texture lightmap_color_tmp;
 	static Texture lightmap_depth_tmp;
 	if (lightmap_color_tmp.desc.width < max_width || lightmap_color_tmp.desc.height < max_height)
 	{
-		TextureDesc desc;
-		desc.width = wi::math::GetNextPowerOfTwo(max_width);
-		desc.height = wi::math::GetNextPowerOfTwo(max_height);
-		desc.format = Format::R16G16B16A16_FLOAT;
-		desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS | BindFlag::RENDER_TARGET; // Note: RENDER_TARGET is not used, but it's created with support for ResourceMiscFlag::ALIASING_TEXTURE_RT_DS
-		desc.misc_flags = ResourceMiscFlag::ALIASING_TEXTURE_RT_DS;
-		device->CreateTexture(&desc, nullptr, &lightmap_color_tmp);
+		TextureDesc desc_color;
+		desc_color.width = wi::math::GetNextPowerOfTwo(max_width);
+		desc_color.height = wi::math::GetNextPowerOfTwo(max_height);
+		desc_color.format = Format::R16G16B16A16_FLOAT;
+		desc_color.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS | BindFlag::RENDER_TARGET; // Note: RENDER_TARGET is not used, but it's created with support for ResourceMiscFlag::ALIASING_TEXTURE_RT_DS
 
-		desc.format = Format::D16_UNORM;
-		desc.bind_flags = BindFlag::DEPTH_STENCIL;
-		desc.layout = ResourceState::DEPTHSTENCIL;
-		desc.misc_flags = ResourceMiscFlag::NONE;
-		device->CreateTexture(&desc, nullptr, &lightmap_depth_tmp, &lightmap_color_tmp); // aliased!
+		TextureDesc desc_depth;
+		desc_depth.width = desc_color.width;
+		desc_depth.height = desc_color.height;
+		desc_depth.format = Format::D16_UNORM;
+		desc_depth.bind_flags = BindFlag::DEPTH_STENCIL;
+		desc_depth.layout = ResourceState::DEPTHSTENCIL;
+
+		auto aliasing_allocator = device->CreateAliasingAllocator();
+		aliasing_allocator.Add({ &desc_color, &desc_depth });
+		lightmap_aliasingAllocation = aliasing_allocator.Commit();
+
+		device->CreateTexture(&desc_color, nullptr, &lightmap_color_tmp, &lightmap_aliasingAllocation); // aliased!
+		device->CreateTexture(&desc_depth, nullptr, &lightmap_depth_tmp, &lightmap_aliasingAllocation); // aliased!
 	}
 
 	// Render lightmaps for each object:
@@ -11301,7 +11402,7 @@ void RefreshLightmaps(const Scene& scene, CommandList cmd)
 			{
 				RenderPassImage rp[] = {
 					RenderPassImage::RenderTarget(&object.lightmap_render, RenderPassImage::LoadOp::CLEAR),
-					RenderPassImage::DepthStencil(&lightmap_depth_tmp, RenderPassImage::LoadOp::CLEAR),
+					RenderPassImage::DepthStencil(&lightmap_depth_tmp, RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::DONTCARE),
 				};
 				device->RenderPassBegin(rp, arraysize(rp), cmd);
 			}
@@ -11309,7 +11410,7 @@ void RefreshLightmaps(const Scene& scene, CommandList cmd)
 			{
 				RenderPassImage rp[] = {
 					RenderPassImage::RenderTarget(&object.lightmap_render, RenderPassImage::LoadOp::LOAD),
-					RenderPassImage::DepthStencil(&lightmap_depth_tmp, RenderPassImage::LoadOp::CLEAR),
+					RenderPassImage::DepthStencil(&lightmap_depth_tmp, RenderPassImage::LoadOp::CLEAR, RenderPassImage::StoreOp::DONTCARE),
 				};
 				device->RenderPassBegin(rp, arraysize(rp), cmd);
 			}
@@ -11494,8 +11595,7 @@ void BindCameraCB(
 	CommandList cmd
 )
 {
-	CameraCB cb;
-	cb.init();
+	CameraCB cb = camera_cb_null;
 	ShaderCamera& shadercam = cb.cameras[0];
 
 	shadercam.options = camera.shadercamera_options;
@@ -11854,7 +11954,7 @@ void CreateVisibilityResourcesSimple(VisibilityResources& res, XMUINT2 resolutio
 	device->SetName(&res.primitive_bins, "visibility.primitive_bins");
 
 	desc.stride = sizeof(PrimitiveVisibilityTile);
-	desc.size = desc.stride * res.tile_count.x * res.tile_count.y * 2; // uniform, divergent
+	desc.size = desc.stride * res.tile_count.x * res.tile_count.y; // double-ended: uniform from front, divergent from back
 	desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
 	desc.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
 	success = device->CreateBuffer(&desc, nullptr, &res.primitive_binned_tiles);
@@ -11878,8 +11978,7 @@ void CreateVisibilityResources(VisibilityResources& res, XMUINT2 resolution)
 		device->SetName(&res.bins, "visibility.bins");
 
 		desc.stride = sizeof(VisibilityTile);
-		desc.size = desc.stride * res.tile_count.x * res.tile_count.y * MaterialComponent::SHADERTYPE_COUNT;
-		desc.size *= 2; // uniform, divergent
+		desc.size = desc.stride * res.tile_count.x * res.tile_count.y * MaterialComponent::SHADERTYPE_COUNT; // double-ended: uniform from front, divergent from back per shadertype
 		desc.bind_flags = BindFlag::SHADER_RESOURCE | BindFlag::UNORDERED_ACCESS;
 		desc.misc_flags = ResourceMiscFlag::BUFFER_STRUCTURED;
 		success = device->CreateBuffer(&desc, nullptr, &res.binned_tiles);
@@ -11950,7 +12049,7 @@ void Visibility_Prepare(
 		if (res.primitiveID_resolved)
 		{
 			device->BindUAV(res.primitiveID_resolved, 2, cmd);
-			device->Barrier(GPUBarrier::Image(res.primitiveID_resolved, ResourceState::UNDEFINED, ResourceState::UNORDERED_ACCESS), cmd);
+			device->Barrier(GPUBarrier::Image(res.primitiveID_resolved, res.primitiveID_resolved->desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
 			device->ClearUAV(res.primitiveID_resolved, 0, cmd);
 			device->Barrier(GPUBarrier::Memory(res.primitiveID_resolved), cmd);
 		}
@@ -12080,6 +12179,7 @@ void Visibility_Surface(
 	device->EventEnd(cmd);
 
 	device->EventBegin("Surface parameters DIVERGENT", cmd);
+	visibility_tile_offset = visibility_tilecount_flat - 1;
 	for (uint i = 0; i < MaterialComponent::SHADERTYPE_COUNT; ++i)
 	{
 		if (i != MaterialComponent::SHADERTYPE_UNLIT && i != MaterialComponent::SHADERTYPE_INTERIORMAPPING) // these shaders are special, they don't use normals or roughness based post processing
@@ -12109,8 +12209,8 @@ void Visibility_Shade(
 	device->EventBegin("Visibility_Shade", cmd);
 	auto range = wi::profiler::BeginRangeGPU("Visibility_Shade", cmd);
 
-	PushBarrier(GPUBarrier::Image(&output, ResourceState::UNDEFINED, ResourceState::UNORDERED_ACCESS));
-	FlushBarriers(cmd);
+	device->Barrier(GPUBarrier::Image(&output, ResourceState::UNDEFINED, ResourceState::RENDERTARGET), cmd); // dx12: discard here must be in render target
+	device->Barrier(GPUBarrier::Image(&output, ResourceState::RENDERTARGET, ResourceState::UNORDERED_ACCESS), cmd);
 
 	BindCommonResources(cmd);
 
@@ -12134,6 +12234,7 @@ void Visibility_Shade(
 	device->EventEnd(cmd);
 
 	device->EventBegin("Shading DIVERGENT", cmd);
+	visibility_tile_offset = visibility_tilecount_flat - 1;
 	for (uint i = 0; i < MaterialComponent::SHADERTYPE_COUNT; ++i)
 	{
 		device->BindComputeShader(&shaders[CSTYPE_VISIBILITY_SHADE_DIVERGENT_PERMUTATION_BEGIN + i], cmd);
@@ -12481,8 +12582,11 @@ void SurfelGI(
 			device->Barrier(barriers, arraysize(barriers), cmd);
 		}
 
+		// One thread per grid cell. This pass also resets the cell counts, so every cell must be covered:
+		//	an oversized dispatch (more than 65535 groups) is invalid and leaves cells stale.
+		assert((SURFEL_TOTAL_TABLE_SIZE + SURFEL_GRIDOFFSETS_NUMTHREADS - 1) / SURFEL_GRIDOFFSETS_NUMTHREADS <= 65535u);
 		device->Dispatch(
-			(SURFEL_TOTAL_TABLE_SIZE + 63) / 64,
+			(SURFEL_TOTAL_TABLE_SIZE + SURFEL_GRIDOFFSETS_NUMTHREADS - 1) / SURFEL_GRIDOFFSETS_NUMTHREADS,
 			1,
 			1,
 			cmd
@@ -17077,6 +17181,30 @@ void Postprocess_AerialPerspective(
 	wi::profiler::EndRange(range);
 	device->EventEnd(cmd);
 }
+void Postprocess_AerialPerspective_Blend(
+	const AerialPerspectiveResources& res,
+	CommandList cmd,
+	const Texture* primitiveID_msaa
+)
+{
+	device->EventBegin("Aerial Perspective Blend", cmd);
+	if (primitiveID_msaa != nullptr && primitiveID_msaa->IsValid() && primitiveID_msaa->desc.sample_count > 1)
+	{
+		BindCommonResources(cmd);
+		device->BindPipelineState(&PSO_aerialperspective_blend_msaa, cmd);
+		device->BindResource(&res.texture_output, 0, cmd);
+		device->BindResource(primitiveID_msaa, 1, cmd);
+		device->Draw(3, 0, cmd);
+	}
+	else
+	{
+		wi::image::Params fx;
+		fx.enableFullScreen();
+		fx.blendFlag = BLENDMODE_PREMULTIPLIED;
+		wi::image::Draw(&res.texture_output, fx, cmd);
+	}
+	device->EventEnd(cmd);
+}
 void CreateVolumetricCloudResources(VolumetricCloudResources& res, XMUINT2 resolution)
 {
 	res.ResetFrame();
@@ -17276,7 +17404,8 @@ void Postprocess_VolumetricClouds(
 }
 void Postprocess_VolumetricClouds_Upsample(
 	const VolumetricCloudResources& res,
-	CommandList cmd
+	CommandList cmd,
+	const Texture* primitiveID_msaa
 )
 {
 	device->EventBegin("Postprocess_VolumetricClouds_Upsample", cmd);
@@ -17303,13 +17432,30 @@ void Postprocess_VolumetricClouds_Upsample(
 
 	// Cloud upsample pass:
 	{
-		device->BindPipelineState(&PSO_volumetricclouds_upsample, cmd);
-		device->PushConstants(&postprocess, sizeof(postprocess), cmd);
-
 		device->BindResource(&res.texture_reproject[temporal_output], 0, cmd);
 		device->BindResource(&res.texture_reproject_depth[temporal_output], 1, cmd);
 
-		device->Draw(3, 0, cmd);
+		if (primitiveID_msaa != nullptr && primitiveID_msaa->IsValid() && primitiveID_msaa->desc.sample_count > 1)
+		{
+			device->BindPipelineState(&PSO_volumetricclouds_upsample_msaa, cmd);
+			device->BindResource(primitiveID_msaa, 2, cmd);
+
+			// Pass 1: shade interior and sample-0-matching edge samples
+			postprocess.params1.x = 0.0f;
+			device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+			device->Draw(3, 0, cmd);
+
+			// Pass 2: shade remaining MSAA silhouette edge samples
+			postprocess.params1.x = 1.0f;
+			device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+			device->Draw(3, 0, cmd);
+		}
+		else
+		{
+			device->BindPipelineState(&PSO_volumetricclouds_upsample, cmd);
+			device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+			device->Draw(3, 0, cmd);
+		}
 	}
 
 	wi::profiler::EndRange(range);
@@ -17662,17 +17808,25 @@ void Postprocess_Tonemap(
 	{
 		tonemap_push.flags_hdrcalibration |= TONEMAP_FLAG_DITHER;
 	}
-	if (tonemap == Tonemap::ACES)
-	{
-		tonemap_push.flags_hdrcalibration |= TONEMAP_FLAG_ACES;
-	}
-	if (tonemap == Tonemap::Uchimura)
-	{
-		tonemap_push.flags_hdrcalibration |= TONEMAP_FLAG_UCHIMURA;
-	}
 	if (display_colorspace == ColorSpace::SRGB)
 	{
 		tonemap_push.flags_hdrcalibration |= TONEMAP_FLAG_SRGB;
+	}
+	switch (tonemap)
+	{
+	case wi::renderer::Tonemap::Reinhard:
+		break;
+	case wi::renderer::Tonemap::ACES:
+		tonemap_push.flags_hdrcalibration |= TONEMAP_FLAG_ACES;
+		break;
+	case wi::renderer::Tonemap::Uchimura:
+		tonemap_push.flags_hdrcalibration |= TONEMAP_FLAG_UCHIMURA;
+		break;
+	case wi::renderer::Tonemap::Clamp:
+		tonemap_push.flags_hdrcalibration |= TONEMAP_FLAG_CLAMP;
+		break;
+	default:
+		break;
 	}
 	tonemap_push.flags_hdrcalibration |= XMConvertFloatToHalf(hdr_calibration) << 16u;
 	tonemap_push.texture_input = device->GetDescriptorIndex(&input, SubresourceType::SRV);
@@ -18538,7 +18692,8 @@ void Postprocess_Upsample_Bilateral(
 	const Texture& output,
 	CommandList cmd,
 	bool pixelshader,
-	float threshold
+	float threshold,
+	const Texture* primitiveID_msaa
 )
 {
 	device->EventBegin("Postprocess_Upsample_Bilateral", cmd);
@@ -18566,10 +18721,29 @@ void Postprocess_Upsample_Bilateral(
 
 	if (pixelshader)
 	{
-		device->BindPipelineState(&PSO_upsample_bilateral, cmd);
-		device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+		if (primitiveID_msaa != nullptr && primitiveID_msaa->IsValid() && primitiveID_msaa->desc.sample_count > 1)
+		{
+			BindCommonResources(cmd);
+			device->BindPipelineState(&PSO_upsample_bilateral_msaa, cmd);
+			device->BindResource(primitiveID_msaa, 3, cmd);
 
-		device->Draw(3, 0, cmd);
+			// Pass 1: shade interior and sample-0-matching edge samples
+			postprocess.params0.y = 0.0f;
+			device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+			device->Draw(3, 0, cmd);
+
+			// Pass 2: shade remaining MSAA silhouette edge samples
+			postprocess.params0.y = 1.0f;
+			device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+			device->Draw(3, 0, cmd);
+		}
+		else
+		{
+			device->BindPipelineState(&PSO_upsample_bilateral, cmd);
+			device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+
+			device->Draw(3, 0, cmd);
+		}
 	}
 	else
 	{
@@ -18630,7 +18804,7 @@ void Postprocess_Downsample4x(
 {
 	device->EventBegin("Postprocess_Downsample4x", cmd);
 
-	device->BindComputeShader(&shaders[CSTYPE_POSTPROCESS_DOWNSAMPLE4X], cmd);
+	device->BindComputeShader(&shaders[input.desc.sample_count > 1 ? CSTYPE_POSTPROCESS_DOWNSAMPLE4X_MSAA : CSTYPE_POSTPROCESS_DOWNSAMPLE4X], cmd);
 
 	const TextureDesc& desc = output.GetDesc();
 
@@ -18649,10 +18823,18 @@ void Postprocess_Downsample4x(
 	};
 	device->BindUAVs(uavs, 0, arraysize(uavs), cmd);
 
-	device->Barrier(GPUBarrier::Image(&output, output.desc.layout, ResourceState::UNORDERED_ACCESS), cmd);
-
-	device->ClearUAV(&output, 0, cmd);
-	device->Barrier(GPUBarrier::Memory(&output), cmd);
+	const bool can_discard = !has_flag(output.desc.bind_flags, BindFlag::RENDER_TARGET) && !has_flag(output.desc.bind_flags, BindFlag::DEPTH_STENCIL);
+	const int mip = (can_discard && desc.mip_levels > 1) ? 0 : -1;
+	if (can_discard)
+	{
+		device->Barrier(GPUBarrier::Image(&output, ResourceState::UNDEFINED, ResourceState::UNORDERED_ACCESS, mip), cmd);
+	}
+	else
+	{
+		device->Barrier(GPUBarrier::Image(&output, output.desc.layout, ResourceState::UNORDERED_ACCESS, mip), cmd);
+		device->ClearUAV(&output, 0, cmd);
+		device->Barrier(GPUBarrier::Memory(&output), cmd);
+	}
 
 	device->Dispatch(
 		(desc.width + POSTPROCESS_BLOCKSIZE - 1) / POSTPROCESS_BLOCKSIZE,
@@ -18661,7 +18843,7 @@ void Postprocess_Downsample4x(
 		cmd
 	);
 
-	device->Barrier(GPUBarrier::Image(&output, ResourceState::UNORDERED_ACCESS, output.desc.layout), cmd);
+	device->Barrier(GPUBarrier::Image(&output, ResourceState::UNORDERED_ACCESS, output.desc.layout, mip), cmd);
 
 	device->EventEnd(cmd);
 }
@@ -18822,14 +19004,23 @@ void CreateMeshBlendResources(MeshBlendResources& res, XMUINT2 resolution)
 	device->CreateTexture(&desc, nullptr, &res.mask);
 	device->SetName(&res.mask, "meshblend.mask");
 
-	desc.format = Format::R16G16_UINT;
-	device->CreateTexture(&desc, nullptr, &res.expand[0]);
-	device->SetName(&res.expand[0], "meshblend.expand[0]");
-	device->CreateTexture(&desc, nullptr, &res.expand[1]);
-	device->SetName(&res.expand[1], "meshblend.expand[1]");
+	TextureDesc desc_expand = desc;
+	TextureDesc desc_temp = desc;
 
-	desc.format = Format::R11G11B10_FLOAT;
-	device->CreateTexture(&desc, nullptr, &res.tmp, &res.expand[meshblend_final_write]); // aliased! Need to take into account the ping-ponging indices!
+	desc_expand.format = Format::R16G16_UINT;
+
+	desc_temp.format = Format::R11G11B10_FLOAT;
+
+	auto aliasing_allocator = device->CreateAliasingAllocator();
+	aliasing_allocator.Add({ &desc_expand, &desc_temp });
+	res.aliasingAllocation = aliasing_allocator.Commit();
+
+	device->CreateTexture(&desc_expand, nullptr, &res.expand[meshblend_final_write], &res.aliasingAllocation); // aliased!
+	device->SetName(&res.expand[meshblend_final_write], "meshblend.expand[meshblend_final_write]");
+	device->CreateTexture(&desc_expand, nullptr, &res.expand[meshblend_final_read]);
+	device->SetName(&res.expand[meshblend_final_read], "meshblend.expand[meshblend_final_read]");
+
+	device->CreateTexture(&desc_temp, nullptr, &res.tmp, &res.aliasingAllocation); // aliased!
 	device->SetName(&res.tmp, "meshblend.temp");
 }
 void PostProcess_MeshBlend_EdgeProcess(
@@ -19064,6 +19255,38 @@ void YUV_to_RGB(
 	);
 
 	device->Barrier(GPUBarrier::Image(&output, ResourceState::UNORDERED_ACCESS, output.desc.layout), cmd);
+
+	device->EventEnd(cmd);
+}
+
+
+void RenderDebugMeshlets(
+	const wi::graphics::Texture& input_primitiveID,
+	const wi::graphics::Texture& output,
+	wi::graphics::CommandList cmd
+)
+{
+	device->EventBegin("Debug meshlets", cmd);
+
+	device->BindComputeShader(&shaders[CSTYPE_MESHLET_DEBUG], cmd);
+
+	const TextureDesc& output_desc = output.GetDesc();
+
+	device->BindResource(&input_primitiveID, 0, cmd);
+
+	const GPUResource* uavs[] = {
+		&output,
+	};
+	device->BindUAVs(uavs, 0, arraysize(uavs), cmd);
+
+	device->ClearUAV(&output, 0, cmd);
+	device->Barrier(cmd);
+	device->Dispatch(
+		(output_desc.width + POSTPROCESS_BLOCKSIZE - 1) / POSTPROCESS_BLOCKSIZE,
+		(output_desc.height + POSTPROCESS_BLOCKSIZE - 1) / POSTPROCESS_BLOCKSIZE,
+		1,
+		cmd
+	);
 
 	device->EventEnd(cmd);
 }
@@ -19853,6 +20076,14 @@ bool IsMeshletOcclusionCullingEnabled()
 {
 	return MESHLET_OCCLUSION_CULLING;
 }
+void SetClusterLODErrorThreshold(float pixels)
+{
+	CLUSTER_LOD_ERROR_THRESHOLD = std::max(0.0f, pixels);
+}
+float GetClusterLODErrorThreshold()
+{
+	return CLUSTER_LOD_ERROR_THRESHOLD;
+}
 void SetCapsuleShadowEnabled(bool value)
 {
 	CAPSULE_SHADOW_ENABLED = value;
@@ -19884,6 +20115,14 @@ void SetShadowLODOverrideEnabled(bool value)
 bool IsShadowLODOverrideEnabled()
 {
 	return SHADOW_LOD_OVERRIDE;
+}
+void SetDebugMeshlets(bool enabled)
+{
+	DEBUG_MESHLETS = enabled;
+}
+bool GetDebugMeshlets()
+{
+	return DEBUG_MESHLETS;
 }
 
 void SetDebugDrawEnabled(bool value)

@@ -47,32 +47,38 @@ elseif(APPLE)
         message(STATUS "OpenImageDenoise ${OpenImageDenoise_VERSION} Found.")
     endif()
 else ()
-    find_package(SDL2 REQUIRED)
+    if (PLATFORM STREQUAL "SDL3")
+        find_package(SDL3 REQUIRED CONFIG)
+    else ()
+        find_package(SDL2 REQUIRED)
+
+        if(NOT TARGET SDL2::SDL2)
+            # using old SDL2 cmake, lets create a SDL2 target ourselves
+            find_library(SDL2_LIBRARY_FILE_LOCATION SDL2 REQUIRED)
+
+            add_library(SDL2::SDL2 SHARED IMPORTED)
+            set_target_properties(SDL2::SDL2 PROPERTIES
+                INTERFACE_INCLUDE_DIRECTORIES ${SDL2_INCLUDE_DIRS}
+                INTERFACE_LINK_LIBRARIES ${SDL2_LIBRARIES}
+                IMPORTED_LOCATION ${SDL2_LIBRARY_FILE_LOCATION}
+            )
+
+            unset(SDL2_LIBRARY_FILE_LOCATION)
+        endif()
+
+        # minimum sdl version is 2.0.14 for controller LED support
+		if("${SDL2_VERSION_MAJOR}.${SDL2_VERSION_MINOR}.${SDL2_VERSION_PATCH}" VERSION_GREATER_EQUAL "2.0.14")
+		    add_compile_definitions(SDL2_FEATURE_CONTROLLER_LED=1)
+		endif()
+        # SDL3 always supports controller LED (SDL_SetGamepadLED), no version gate needed.
+    endif ()
+
     find_package(OpenImageDenoise "${MIN_OpenImageDenoise_VERSION}" QUIET)
     find_package(Threads REQUIRED)
     if(NOT ${OpenImageDenoise_FOUND})
         message(STATUS "OpenImageDenoise>=${MIN_OpenImageDenoise_VERSION} not found, it will be disabled.")
     else()
         message(STATUS "OpenImageDenoise ${OpenImageDenoise_VERSION} Found.")
-    endif()
-
-    if(NOT TARGET SDL2::SDL2)
-        # using old SDL2 cmake, lets create a SDL2 target ourselves
-        find_library(SDL2_LIBRARY_FILE_LOCATION SDL2 REQUIRED)
-
-        add_library(SDL2::SDL2 SHARED IMPORTED)
-        set_target_properties(SDL2::SDL2 PROPERTIES
-            INTERFACE_INCLUDE_DIRECTORIES ${SDL2_INCLUDE_DIRS}
-            INTERFACE_LINK_LIBRARIES ${SDL2_LIBRARIES}
-            IMPORTED_LOCATION ${SDL2_LIBRARY_FILE_LOCATION}
-        )
-
-        unset(SDL2_LIBRARY_FILE_LOCATION)
-    endif()
-
-    # minimum sdl version is 2.0.14 for controller LED support
-    if((${SDL_VERSION_MAJOR} GREATER_EQUAL 2) AND (${SDL2_VERSION_MINOR} GREATER_EQUAL 0) AND (${SDL2_VERSION_PATCH} GREATER_EQUAL 14))
-        add_compile_definitions(SDL2_FEATURE_CONTROLLER_LED=1)
     endif()
 endif()
 
@@ -89,7 +95,7 @@ endif()
 set_target_properties(Jolt PROPERTIES
     POSITION_INDEPENDENT_CODE ${WICKED_PIC}
 )
-add_compile_definitions(Jolt JPH_DEBUG_RENDERER)
+target_compile_definitions(Jolt PUBLIC JPH_DEBUG_RENDERER)
 
 file(GLOB HEADER_FILES CONFIGURE_DEPENDS *.h)
 file(GLOB SOURCE_FILES CONFIGURE_DEPENDS *.cpp)
@@ -292,9 +298,15 @@ else ()
     # in same cases. Use `robin_hood::unordered_flat_map` instead
     target_compile_definitions(WickedEngine_common PUBLIC WI_UNORDERED_MAP_TYPE=2)
 
+    if (PLATFORM STREQUAL "SDL3")
+        set(WICKED_SDL_TARGET SDL3::SDL3)
+    else ()
+        set(WICKED_SDL_TARGET SDL2::SDL2)
+    endif ()
+
     target_link_libraries(WickedEngine_common PUBLIC
         Threads::Threads
-        SDL2::SDL2
+        ${WICKED_SDL_TARGET}
         $<$<BOOL:${OpenImageDenoise_FOUND}>:OpenImageDenoise> # links OpenImageDenoise only if it's found
     )
 
@@ -313,6 +325,8 @@ target_link_libraries(WickedEngine_common PUBLIC ${WICKEDENGINE_STATIC_LIBRARIES
 
 if (PLATFORM MATCHES "SDL2")
     target_compile_definitions(WickedEngine_common PUBLIC SDL2=1)
+elseif (PLATFORM MATCHES "SDL3")
+    target_compile_definitions(WickedEngine_common PUBLIC SDL3=1)
 endif()
 
 add_library(dxcompiler SHARED IMPORTED)
@@ -323,10 +337,18 @@ add_executable(offlineshadercompiler
     offlineshadercompiler.cpp
 )
 
+# Ninja workaround: toggling WICKED_EMBED_SHADERS moves the libWickedEngine.a filename to the
+# other variant, but ninja's deps log still holds the old linker depfile entry, creating a
+# dependency cycle via wiShaderDump.h. LINK_DEPENDS_NO_SHARED also disables the linker depfile
+# (see CMAKE_LINK_DEPENDS_USE_LINKER docs).
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    set_target_properties(offlineshadercompiler PROPERTIES LINK_DEPENDS_NO_SHARED ON)
+endif()
+
 # Copy the shader library next to the executable
 add_custom_command(
-    TARGET WickedEngine_ext_shaders POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${WICKED_ROOT_DIR}/WickedEngine/${LIBDXCOMPILER} ${CMAKE_CURRENT_BINARY_DIR}
+    TARGET offlineshadercompiler POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${WICKED_ROOT_DIR}/WickedEngine/${LIBDXCOMPILER} $<TARGET_FILE_DIR:offlineshadercompiler>
     COMMAND ${CMAKE_COMMAND} -E ${COPY_OR_SYMLINK_DIR_CMD} ${WICKED_ROOT_DIR}/WickedEngine/shaders ${CMAKE_CURRENT_BINARY_DIR}/shaders
 )
 

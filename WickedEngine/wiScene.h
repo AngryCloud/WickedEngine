@@ -45,7 +45,7 @@ namespace wi::scene
 		wi::ecs::ComponentManager<ArmatureComponent>& armatures = componentLibrary.Register<ArmatureComponent>("wi::scene::Scene::armatures");
 		wi::ecs::ComponentManager<LightComponent>& lights = componentLibrary.Register<LightComponent>("wi::scene::Scene::lights", 5); // version = 5
 		wi::ecs::ComponentManager<CameraComponent>& cameras = componentLibrary.Register<CameraComponent>("wi::scene::Scene::cameras", 3); // version = 3
-		wi::ecs::ComponentManager<EnvironmentProbeComponent>& probes = componentLibrary.Register<EnvironmentProbeComponent>("wi::scene::Scene::probes", 3); // version = 3
+		wi::ecs::ComponentManager<EnvironmentProbeComponent>& probes = componentLibrary.Register<EnvironmentProbeComponent>("wi::scene::Scene::probes", 4); // version = 4
 		wi::ecs::ComponentManager<ForceFieldComponent>& forces = componentLibrary.Register<ForceFieldComponent>("wi::scene::Scene::forces", 1); // version = 1
 		wi::ecs::ComponentManager<DecalComponent>& decals = componentLibrary.Register<DecalComponent>("wi::scene::Scene::decals", 1); // version = 1
 		wi::ecs::ComponentManager<AnimationComponent>& animations = componentLibrary.Register<AnimationComponent>("wi::scene::Scene::animations", 2); // version = 2
@@ -54,14 +54,14 @@ namespace wi::scene
 		wi::ecs::ComponentManager<HairParticleSystem>& hairs = componentLibrary.Register<HairParticleSystem>("wi::scene::Scene::hairs", 3); // version = 3
 		wi::ecs::ComponentManager<WeatherComponent>& weathers = componentLibrary.Register<WeatherComponent>("wi::scene::Scene::weathers", 6); // version = 6
 		wi::ecs::ComponentManager<SoundComponent>& sounds = componentLibrary.Register<SoundComponent>("wi::scene::Scene::sounds", 1); // version = 1
-		wi::ecs::ComponentManager<VideoComponent>& videos = componentLibrary.Register<VideoComponent>("wi::scene::Scene::videos", 1); // version = 1
+		wi::ecs::ComponentManager<VideoComponent>& videos = componentLibrary.Register<VideoComponent>("wi::scene::Scene::videos", 2); // version = 2
 		wi::ecs::ComponentManager<InverseKinematicsComponent>& inverse_kinematics = componentLibrary.Register<InverseKinematicsComponent>("wi::scene::Scene::inverse_kinematics");
-		wi::ecs::ComponentManager<SpringComponent>& springs = componentLibrary.Register<SpringComponent>("wi::scene::Scene::springs", 1); // version = 1
+		wi::ecs::ComponentManager<SpringComponent>& springs = componentLibrary.Register<SpringComponent>("wi::scene::Scene::springs", 2); // version = 2
 		wi::ecs::ComponentManager<ColliderComponent>& colliders = componentLibrary.Register<ColliderComponent>("wi::scene::Scene::colliders", 2); // version = 2
 		wi::ecs::ComponentManager<ScriptComponent>& scripts = componentLibrary.Register<ScriptComponent>("wi::scene::Scene::scripts");
 		wi::ecs::ComponentManager<ExpressionComponent>& expressions = componentLibrary.Register<ExpressionComponent>("wi::scene::Scene::expressions");
 		wi::ecs::ComponentManager<HumanoidComponent>& humanoids = componentLibrary.Register<HumanoidComponent>("wi::scene::Scene::humanoids", 3); // version = 3
-		wi::ecs::ComponentManager<wi::terrain::Terrain>& terrains = componentLibrary.Register<wi::terrain::Terrain>("wi::scene::Scene::terrains", 6); // version = 6
+		wi::ecs::ComponentManager<wi::terrain::Terrain>& terrains = componentLibrary.Register<wi::terrain::Terrain>("wi::scene::Scene::terrains", 9); // version = 9
 		wi::ecs::ComponentManager<wi::Sprite>& sprites = componentLibrary.Register<wi::Sprite>("wi::scene::Scene::sprites", 2); // version = 2
 		wi::ecs::ComponentManager<wi::SpriteFont>& fonts = componentLibrary.Register<wi::SpriteFont>("wi::scene::Scene::fonts");
 		wi::ecs::ComponentManager<wi::VoxelGrid>& voxel_grids = componentLibrary.Register<wi::VoxelGrid>("wi::scene::Scene::voxel_grids");
@@ -105,6 +105,8 @@ namespace wi::scene
 		wi::unordered_map<wi::ecs::Entity, wi::vector<wi::ecs::Entity>> topdown_hierarchy; // managed by BuildTopDownHierarchy() in every Update(), allows parent->children traversal
 		wi::jobsystem::context topdown_hierarchy_workload;
 		uint32_t cpu_gpu_mapped_resource_index = 0;
+		mutable uint32_t blas_optimize_offset = 0;
+		uint32_t sun_index = 0;
 
 		// AABB culling streams:
 		wi::vector<wi::primitive::AABB> aabb_objects;
@@ -129,7 +131,7 @@ namespace wi::scene
 		wi::graphics::GPUBuffer instanceUploadBuffer[wi::graphics::GraphicsDevice::GetBufferCount()];
 		ShaderMeshInstance* instanceArrayMapped = nullptr;
 		size_t instanceArraySize = 0;
-		wi::graphics::GPUBuffer instanceBuffer;
+		wi::graphics::GPUBuffer instanceBuffer[wi::graphics::GraphicsDevice::GetBufferCount()];
 
 		// Geometries for bindless visiblity indexing:
 		//	contains in order:
@@ -140,49 +142,28 @@ namespace wi::scene
 		wi::graphics::GPUBuffer geometryUploadBuffer[wi::graphics::GraphicsDevice::GetBufferCount()];
 		ShaderGeometry* geometryArrayMapped = nullptr;
 		size_t geometryArraySize = 0;
-		wi::graphics::GPUBuffer geometryBuffer;
+		wi::graphics::GPUBuffer geometryBuffer[wi::graphics::GraphicsDevice::GetBufferCount()];
 		std::atomic<uint32_t> geometryAllocator{ 0 };
 
 		// Materials for bindless visibility indexing:
 		wi::graphics::GPUBuffer materialUploadBuffer[wi::graphics::GraphicsDevice::GetBufferCount()];
 		ShaderMaterial* materialArrayMapped = nullptr;
 		size_t materialArraySize = 0;
-		wi::graphics::GPUBuffer materialBuffer;
+		wi::graphics::GPUBuffer materialBuffer[wi::graphics::GraphicsDevice::GetBufferCount()];
 		wi::graphics::GPUBuffer textureStreamingFeedbackBuffer;
 		wi::graphics::GPUBuffer textureStreamingFeedbackBuffer_readback[wi::graphics::GraphicsDevice::GetBufferCount()];
 		const uint32_t* textureStreamingFeedbackMapped = nullptr;
-
-		// Meshlets:
-		wi::graphics::GPUBuffer meshletBuffer;
-		std::atomic<uint32_t> meshletAllocator{ 0 };
 
 		// Skinning GPU data containining all bones, all morph descriptions:
 		wi::graphics::GPUBuffer skinningUploadBuffer[wi::graphics::GraphicsDevice::GetBufferCount()];
 		void* skinningDataMapped = nullptr;
 		size_t skinningDataSize = 0;
-		wi::graphics::GPUBuffer skinningBuffer;
+		wi::graphics::GPUBuffer skinningBuffer[wi::graphics::GraphicsDevice::GetBufferCount()];
 		std::atomic<uint32_t> skinningAllocator{ 0 };
 
-		// Occlusion query state:
-		struct OcclusionResult
-		{
-			int occlusionQueries[wi::graphics::GraphicsDevice::GetBufferCount()];
-			// occlusion result history bitfield (32 bit->32 frame history)
-			uint32_t occlusionHistory = ~0u;
-
-			constexpr bool IsOccluded() const
-			{
-				// Perform a conservative occlusion test:
-				// If it is visible in any frames in the history, it is determined visible in this frame
-				// But if all queries failed in the history, it is occluded.
-				// If it pops up for a frame after occluded, it is visible again for some frames
-				return occlusionHistory == 0;
-			}
-		};
-		mutable wi::vector<OcclusionResult> occlusion_results_objects;
 		wi::graphics::GPUQueryHeap queryHeap;
 		wi::graphics::GPUBuffer queryResultBuffer[arraysize(OcclusionResult::occlusionQueries)];
-		wi::graphics::GPUBuffer queryPredicationBuffer;
+		void UpdateOcclusionResult(OcclusionResult& occlusion);
 		uint32_t queryheap_idx = 0;
 		mutable std::atomic<uint32_t> queryAllocator{ 0 };
 
@@ -234,7 +215,7 @@ namespace wi::scene
 			float maxDistance = 100.0f;
 			struct ClipMap
 			{
-				float voxelsize = 0.125;
+				float voxelsize = 0.25;
 				XMFLOAT3 center = XMFLOAT3(0, 0, 0);
 				XMINT3 offsetfromPrevFrame = XMINT3(0, 0, 0);
 				XMFLOAT3 extents = XMFLOAT3(0, 0, 0);
@@ -280,6 +261,8 @@ namespace wi::scene
 		uint32_t impostorInstanceOffset = ~0u;
 		uint32_t impostorGeometryOffset = ~0u;
 		uint32_t impostorMaterialOffset = ~0u;
+		uint32_t impostorMeshletCount = 0;
+		uint32_t impostorStaticCount = 0; // total count of static impostors in all ImpostorComponent::static_impostors buffers
 
 		wi::EmittedParticleSystem rainEmitter;
 		MaterialComponent rainMaterial;
@@ -314,7 +297,8 @@ namespace wi::scene
 		void PutWaterRipple(const XMFLOAT3& pos);
 		void PutWaterRipple(const std::string& image, const XMFLOAT3& pos);
 
-		wi::graphics::GPUBuffer voxelgrid_gpu; // primary CPU voxelgrid uploaded to GPU
+		wi::graphics::GPUBuffer voxelgrid_gpu_upload[wi::graphics::GraphicsDevice::GetBufferCount()];
+		wi::graphics::GPUBuffer voxelgrid_gpu[wi::graphics::GraphicsDevice::GetBufferCount()]; // primary CPU voxelgrid uploaded to GPU
 
 		// Animation processing optimizer:
 		struct AnimationQueue
@@ -330,8 +314,9 @@ namespace wi::scene
 
 		wi::vector<SpringComponent*> spring_queues; // these indicate which chains can be updated on separate threads
 		wi::jobsystem::context spring_dependency_scan_workload;
+		float spring_prev_dt = 1.0f / 60.0f;
 		void ScanSpringDependencies();
-		void UpdateSpringsTopDownRecursive(SpringComponent* parent_spring, SpringComponent& spring);
+		void UpdateSpringsTopDownRecursive(SpringComponent* parent_spring, SpringComponent& spring, float step_dt, float prev_dt, float substep_alpha, bool is_last_substep);
 
 		float wetmap_fadeout_time = 0;
 		bool IsWetmapProcessingRequired() const;
@@ -574,7 +559,7 @@ namespace wi::scene
 
 			constexpr bool operator==(const RayIntersectionResult& other) const
 			{
-				return entity == other.entity;
+				return entity == other.entity && subsetIndex == other.subsetIndex;
 			}
 		};
 		// Given a ray, finds the closest intersection point against all mesh instances or collliders

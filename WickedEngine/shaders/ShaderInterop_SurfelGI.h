@@ -30,6 +30,7 @@ static const float SURFEL_RECYCLE_TRICKLE_START = 0.75f; // pool fill fraction (
 static const float SURFEL_RECYCLE_OVERFLOW_GAIN = 0.25f; // over-target shed: per-frame eviction scale once past the soft target, applied regardless of recency so an all-visible view (e.g. sky looking down) can't grow the set without bound
 static const uint SURFEL_PROPERTY_SEEN_BIT = 1u << 17u; // SurfelData.properties bit set by surfel_coverageCS when a surfel contributes to a visible pixel
 static const uint SURFEL_INDIRECT_NUMTHREADS = 32;
+static const uint SURFEL_GRIDOFFSETS_NUMTHREADS = 256; // one thread per grid cell; large enough that SURFEL_TOTAL_TABLE_SIZE / this fits the 65535 thread group limit of a dispatch dimension
 static const float SURFEL_TARGET_COVERAGE = 0.8f; // how many surfels should affect a pixel fully, higher values will increase quality and cost
 static const float SURFEL_COVERAGE_TEMPORAL_BLEND = 0.2f; // fraction of THIS frame's freshly gathered GI blended into the temporal history each frame in surfel_coverage (the rest is carried from the reprojected history) when history is CONSISTENT with the fresh value. Lower = more temporal smoothing/denoising and more history reuse, but slower to react to lighting changes; 1 = no accumulation (history ignored). The history is reprojected by the motion vector, so this denoises a stable view without ghosting under camera motion
 static const float SURFEL_COVERAGE_TEMPORAL_REJECT = 4.0f; // consistency sensitivity for the temporal blend. The reprojected history's blend weight ramps back toward fresh (alpha->1) as its relative luminance difference from the fresh gather times this exceeds 1 - so a disocclusion / lighting change / reprojection error (history disagrees) falls back to the freshly gathered value instead of ghosting. Higher = reject history sooner (less ghosting, less denoising); lower = hold history through bigger differences (more denoising, more ghost risk)
@@ -47,7 +48,7 @@ static const uint SURFEL_CELL_LIMIT = 512; // hard per-cell ceiling: surfel_cove
 static const uint SURFEL_SPAWN_BUDGET = 8192; // safety cap on new surfels per frame (spawnCount atomically counted, reset each frame). With the distance-compensated per-cell rate above doing the real density control, this is just a ceiling for pathological views; lower it if you also want a deliberately slower reveal
 static const float SURFEL_SPAWN_FADE_FRAMES = 64; // frames over which a newborn surfel's GI contribution WEIGHT ramps from 0 to full in surfel_coverage (by its life counter). A just-spawned surfel can start off-colour - dark if its first rays were ray-budget-starved, or bright from a stray ray - before the estimator converges to its neighbours; snapping it straight to full weight at life 1 makes that error POP. Fading the weight in lets it blend and converge first, so spawns are not visible. Higher = smoother/slower reveal (a surface lights up more gradually); 1 = the old hard 1-frame snap
 static const float SURFEL_EMISSIVE_SPAWN_SKIP = 2.0f; // do not spawn surfels on strongly emissive surfaces (max emissive channel >= this). Their own look is dominated by emission, so cached diffuse GI on them is wasted; they still act as GI light sources for other surfels via ray hits (emission is picked up at ray-trace hit points, not from surfels sitting on them), so skipping placement here costs nothing in light transport. 0 disables the skip
-static const float SURFEL_METALLIC_ALBEDO_SKIP = 0.001f; // do not spawn surfels on fully-metallic surfaces (max albedo channel <= this). Surface stores no metalness, but full metalness zeroes albedo (albedo = baseColor * (1 - max(reflectance, metalness)) => 0 at metalness 1), so a ~zero albedo is exactly the "metalness >= 1" case. Metals have no diffuse response, so cached diffuse GI is invisible on them (they reflect via specular/RT reflections, not surfels); this also skips fully-black diffuse, which likewise shows no GI. Raise slightly to also skip near-metals; set < 0 to disable
+static const float SURFEL_METALLIC_ALBEDO_SKIP = 0.001f; // do not spawn surfels on fully-metallic surfaces (max albedo channel <= this). Surface stores no metalness, but full metalness zeroes albedo (albedo = baseColor * (1 - metalness) => 0 at metalness 1), so a ~zero albedo is exactly the "metalness >= 1" case. Metals have no diffuse response, so cached diffuse GI is invisible on them (they reflect via specular/RT reflections, not surfels); this also skips fully-black diffuse, which likewise shows no GI. Raise slightly to also skip near-metals; set < 0 to disable
 static const float SURFEL_TRANSMISSION_SPAWN_SKIP = 0.0f; // do not spawn surfels on transparent surfaces (surface.transmission > this). transmission already folds in cloak (transmission = lerp(GetTransmission(), 1, GetCloak())), so this covers both transmissive and cloaked materials. Glass/transparent surfaces transmit and refract light along ray paths rather than reflecting it diffusely, so cached diffuse GI on them is meaningless. Default 0 skips any transparent surface; raise to require more transmission before skipping; set >= 1 to disable (transmission maxes at 1)
 static const uint SURFEL_RAY_BUDGET = 100000; // max number of rays per frame
 static const uint SURFEL_RAY_BOOST_MAX = 64; // max rays per surfel, at the FINEST level (level 0, near). surfel_update scales the per-surfel ray boost down with cascade level (toward SURFEL_RAY_BOOST_MIN at the coarsest level), so near/detailed surfels get the full ray count while coarse far ones - which are low-frequency and long-lived, so they converge fine on fewer rays per frame via temporal accumulation - don't saturate the ray budget when a huge far area is visible at once (looking down from altitude). Packed at 8 bits, so must stay < 256
@@ -99,20 +100,6 @@ static_assert(SURFEL_RECYCLE_RECENCY_MAX < 256, "Must be < 256 because it is pac
 static_assert(SURFEL_RAY_BOOST_MAX < 256, "Must be < 256 because it is packed at 8 bits!");
 #endif // __cplusplus
 
-// This per-surfel surfel structure will be accessed rapidly on GI lookup, so keep it as small as possible
-//	But also ensure that it is 16-byte aligned for structured buffer access performance
-struct alignas(16) Surfel
-{
-	SH::L1_RGB::Packed radiance;
-	uint2 normal;
-	float3 position;
-	uint radius_packed; // 16-bit half: per-surfel world radius (distance scaled)
-
-#ifndef __cplusplus
-	inline float GetRadius() { return f16tof32(radius_packed); }
-	inline void SetRadius(float value) { radius_packed = f32tof16(value); }
-#endif // __cplusplus
-};
 // This per-surfel structure will store all additional persistent data per surfel that isn't needed at GI lookup
 struct SurfelData
 {
@@ -202,11 +189,6 @@ struct SurfelRayDataPacked
 	}
 #endif // __cplusplus
 };
-struct SurfelGridCell
-{
-	uint count;
-	uint offset;
-};
 struct PushConstantsSurfelRaytrace
 {
 	uint instanceInclusionMask;
@@ -229,6 +211,7 @@ struct SurfelDebugPushConstants
 };
 
 #ifndef __cplusplus
+
 // World-space cell size (and surfel radius) of cascaded grid level L. Level 0
 // is the finest (SURFEL_MIN_RADIUS); each coarser level doubles. A surfel is
 // placed at the level whose cell matches its radius, so near surfaces use fine
@@ -542,6 +525,94 @@ void MultiscaleMeanEstimator(
 	data.vbbr = vbbr;
 	data.variance = variance;
 	data.inconsistency = inconsistency;
+}
+
+// Gather world-space surfel GI irradiance at a shading point by reading the
+// cached surfels around it, using the SAME geometry weighting as the coverage
+// pass (surfel_geometry_weight). Read-only: it never spawns surfels or marks
+// them seen.
+//
+// This is the world-space analogue of the screen-space surfel GI texture, for
+// surfaces that texture cannot serve - the TRANSPARENT forward path (water),
+// whose pixels are not in the opaque G-buffer the coverage pass runs on. It is
+// sampled like DDGI's probe volume: at an arbitrary world position/normal,
+// gathering the surrounding opaque-surface surfels (water itself never carries
+// surfels). The caller must first check GetScene().surfelgi.buffer >= 0 (surfel
+// GI active).
+//
+// The moment (visibility) weight the coverage gather applies is intentionally
+// omitted: it needs the moments texture the forward pass does not bind, and
+// water is a minor GI receiver where the extra anti-leak is not worth the
+// binding. Everything else mirrors gather_surfel in surfel_coverageCS.
+//
+// @note Loops the surfels of up to three cascade cells per call with no group
+// cooperation; fine for the limited water footprint, but not meant for
+// full-screen opaque use (that stays on the screen-space texture).
+//
+// @param[in] P - world-space shading position.
+// @param[in] N - world-space shading normal.
+//
+// @return Diffuse irradiance from the surfel cache (already /PI, matching the
+// coverage result), or 0 if no surfels cover the point.
+float3 SampleSurfelGI(float3 P, float3 N)
+{
+	StructuredBuffer<Surfel> surfelBuffer =
+		bindless_structured_surfel[descriptor_index(GetScene().surfelgi.buffer)];
+	StructuredBuffer<SurfelGridCell> surfelGridBuffer =
+		bindless_structured_surfelgridcell[descriptor_index(GetScene().surfelgi.gridbuffer)];
+	StructuredBuffer<uint> surfelCellBuffer =
+		bindless_structured_uint[descriptor_index(GetScene().surfelgi.cellbuffer)];
+
+	N = normalize(N);
+
+	float4 color = 0; // rgb = weighted irradiance sum, a = weight sum
+
+	// Same cascade window as the coverage gather: the point's own level +/-1.
+	const uint base_level = surfel_level(P);
+	const uint level_lo = (base_level > 0) ? (base_level - 1) : 0;
+	const uint level_hi = min(base_level + 1, SURFEL_GRID_LEVELS - 1);
+
+	for (uint level = level_lo; level <= level_hi; ++level)
+	{
+		int3 gridpos = surfel_cell(P, level);
+		if (!surfel_cellvalid(gridpos))
+			continue;
+
+		const uint cellindex = surfel_cellindex(gridpos, level);
+		SurfelGridCell cell = surfelGridBuffer[cellindex];
+
+		for (uint i = 0; i < cell.count; ++i)
+		{
+			Surfel surfel = surfelBuffer[surfelCellBuffer[cell.offset + i]];
+
+			float3 L = P - surfel.position;
+			float dist2 = dot(L, L);
+			if (dist2 >= sqr(surfel.GetRadius()))
+				continue;
+
+			float3 normal = normalize(unpack_half3(surfel.normal));
+			float dotN = dot(N, normal);
+			if (dotN <= 0)
+				continue;
+
+			float contribution = surfel_geometry_weight(
+				L, normal, surfel.GetRadius(), dist2, dotN);
+
+			// max(0,...): L1 SH irradiance can ring negative away from its
+			// dominant lobe; unclamped it would subtract light (same guard as
+			// gather_surfel in surfel_coverageCS).
+			color += float4(
+				max(0, SH::CalculateIrradiance(surfel.radiance.Unpack(), N)),
+				1) * contribution;
+		}
+	}
+
+	if (color.a > 0)
+	{
+		color.rgb /= color.a; // weighted average of contributors
+		color.rgb /= PI;      // match the coverage result normalization
+	}
+	return color.rgb;
 }
 
 #endif // __cplusplus

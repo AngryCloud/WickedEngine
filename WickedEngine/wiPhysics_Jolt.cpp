@@ -568,6 +568,12 @@ namespace wi::physics
 				}
 			}
 
+			if (physicsobject.shape == nullptr)
+			{
+				wilog_warning("Physics shape creation failed, rigid boody will not be created!");
+				return;
+			}
+
 			// Apply vehicle-specific transformations
 			if (physicscomponent.IsVehicle())
 			{
@@ -2135,9 +2141,20 @@ namespace wi::physics
 	}
 	using namespace jolt;
 
+	static void JoltTrace(const char* fmt, ...) {
+		char buf[1024];
+		va_list args;
+		va_start(args, fmt);
+		vsnprintf(buf, sizeof(buf), fmt, args);
+		va_end(args);
+		wilog_warning("[Jolt] %s", buf);
+	}
+
 	void Initialize()
 	{
 		wi::Timer timer;
+
+		JPH::Trace = JoltTrace;
 
 		RegisterDefaultAllocator();
 
@@ -4369,6 +4386,8 @@ namespace wi::physics
 			if (!result.IsValid())
 				return;
 			Body* body = (Body*)result.physicsobject;
+			if (body->IsRigidBody() && !body->IsDynamic())
+				return;
 
 			auto internal_state = wi::allocator::make_shared<PickDragOperation_Jolt>();
 			internal_state->physics_scene = scene.physics_scene;

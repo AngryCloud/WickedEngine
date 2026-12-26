@@ -11,8 +11,9 @@
 #include "wiUnorderedMap.h"
 #include "wiLua.h"
 
-#include "Utility/mikktspace.h"
 #include "Utility/meshoptimizer/meshoptimizer.h"
+#define CLUSTERLOD_IMPLEMENTATION
+#include "Utility/meshoptimizer/clusterlod.h"
 
 #if __has_include("OpenImageDenoise/oidn.hpp")
 #include "OpenImageDenoise/oidn.hpp"
@@ -292,17 +293,8 @@ namespace wi::scene
 		material.roughness_reflectance_metalness_refraction = pack_half4(roughness, reflectance, metalness, refraction);
 		material.normalmap_pom_alphatest_displacement = pack_half4(normalMapStrength, parallaxOcclusionMapping, 1 - alphaRef, displacementMapping);
 		XMFLOAT4 sss = subsurfaceScattering;
-		sss.x *= sss.w;
-		sss.y *= sss.w;
-		sss.z *= sss.w;
-		XMFLOAT4 sss_inv = XMFLOAT4(
-			sss_inv.x = 1.0f / ((1 + sss.x) * (1 + sss.x)),
-			sss_inv.y = 1.0f / ((1 + sss.y) * (1 + sss.y)),
-			sss_inv.z = 1.0f / ((1 + sss.z) * (1 + sss.z)),
-			sss_inv.w = 1.0f / ((1 + sss.w) * (1 + sss.w))
-		);
+		sss.w = std::max(0.0f, sss.w);
 		material.subsurfaceScattering = pack_half4(sss);
-		material.subsurfaceScattering_inv = pack_half4(sss_inv);
 
 		if (shaderType == SHADERTYPE_WATER)
 		{
@@ -336,7 +328,7 @@ namespace wi::scene
 		{
 			// Note: the sss params are repurposed for this shader type
 			material.subsurfaceScattering = pack_half4(interiorMappingScale.x, interiorMappingScale.y, interiorMappingScale.z, std::sin(interiorMappingRotation));
-			material.subsurfaceScattering_inv = pack_half4(interiorMappingOffset.x, interiorMappingOffset.y, interiorMappingOffset.z, std::cos(interiorMappingRotation));
+			material.specular_chromatic = pack_half4(interiorMappingOffset.x, interiorMappingOffset.y, interiorMappingOffset.z, std::cos(interiorMappingRotation));
 		}
 
 		material.options_stencilref = 0;
@@ -458,10 +450,13 @@ namespace wi::scene
 	}
 	uint32_t MaterialComponent::GetFilterMask() const
 	{
-		if (IsCustomShader() && customShaderID < (int)wi::renderer::GetCustomShaders().size())
+		if (IsCustomShader())
 		{
-			auto& customShader = wi::renderer::GetCustomShaders()[customShaderID];
-			return customShader.filterMask;
+			const wi::renderer::CustomShader* customShader = wi::renderer::FindCustomShader(customShaderID);
+			if (customShader != nullptr)
+			{
+				return customShader->filterMask;
+			}
 		}
 		if (shaderType == SHADERTYPE_WATER)
 		{
@@ -527,66 +522,6 @@ namespace wi::scene
 		return wi::renderer::CombineStencilrefs(engineStencilRef, userStencilRef);
 	}
 
-	struct MikkTSpaceUserdata
-	{
-		MeshComponent* mesh = nullptr;
-		const uint32_t* indicesLOD0 = nullptr;
-		int faceCountLOD0 = 0;
-	};
-	int get_num_faces(const SMikkTSpaceContext* context)
-	{
-		const MikkTSpaceUserdata* userdata = static_cast<const MikkTSpaceUserdata*>(context->m_pUserData);
-		return userdata->faceCountLOD0;
-	}
-	int get_num_vertices_of_face(const SMikkTSpaceContext* context, const int iFace)
-	{
-		return 3;
-	}
-	int get_vertex_index(const SMikkTSpaceContext* context, int iFace, int iVert)
-	{
-		const MikkTSpaceUserdata* userdata = static_cast<const MikkTSpaceUserdata*>(context->m_pUserData);
-		int face_size = get_num_vertices_of_face(context, iFace);
-		int indices_index = iFace * face_size + iVert;
-		int index = int(userdata->indicesLOD0[indices_index]);
-		return index;
-	}
-	void get_position(const SMikkTSpaceContext* context, float* outpos, const int iFace, const int iVert)
-	{
-		const MikkTSpaceUserdata* userdata = static_cast<const MikkTSpaceUserdata*>(context->m_pUserData);
-		int index = get_vertex_index(context, iFace, iVert);
-		const XMFLOAT3& vert = userdata->mesh->vertex_positions[index];
-		outpos[0] = vert.x;
-		outpos[1] = vert.y;
-		outpos[2] = vert.z;
-	}
-	void get_normal(const SMikkTSpaceContext* context, float* outnormal, const int iFace, const int iVert)
-	{
-		const MikkTSpaceUserdata* userdata = static_cast<const MikkTSpaceUserdata*>(context->m_pUserData);
-		int index = get_vertex_index(context, iFace, iVert);
-		const XMFLOAT3& vert = userdata->mesh->vertex_normals[index];
-		outnormal[0] = vert.x;
-		outnormal[1] = vert.y;
-		outnormal[2] = vert.z;
-	}
-	void get_tex_coords(const SMikkTSpaceContext* context, float* outuv, const int iFace, const int iVert)
-	{
-		const MikkTSpaceUserdata* userdata = static_cast<const MikkTSpaceUserdata*>(context->m_pUserData);
-		int index = get_vertex_index(context, iFace, iVert);
-		const XMFLOAT2& vert = userdata->mesh->vertex_uvset_0[index];
-		outuv[0] = vert.x;
-		outuv[1] = vert.y;
-	}
-	void set_tspace_basic(const SMikkTSpaceContext* context, const float* tangentu, const float fSign, const int iFace, const int iVert)
-	{
-		const MikkTSpaceUserdata* userdata = static_cast<const MikkTSpaceUserdata*>(context->m_pUserData);
-		auto index = get_vertex_index(context, iFace, iVert);
-		XMFLOAT4& vert = userdata->mesh->vertex_tangents[index];
-		vert.x = tangentu[0];
-		vert.y = tangentu[1];
-		vert.z = tangentu[2];
-		vert.w = fSign;
-	}
-
 	void MeshComponent::DeleteRenderData()
 	{
 		generalBufferOffsetAllocation = {};
@@ -603,6 +538,9 @@ namespace wi::scene
 		vb_atl = {};
 		vb_col = {};
 		vb_bon = {};
+		vb_clu = {};
+		vb_bou = {};
+		vb_lod = {};
 		so_pos = {};
 		so_nor = {};
 		so_tan = {};
@@ -623,14 +561,8 @@ namespace wi::scene
 		if (vertex_tangents.empty() && !vertex_uvset_0.empty() && !vertex_normals.empty())
 		{
 			// Generate tangents if not found:
-			vertex_tangents.resize(vertex_positions.size());
-
-#if 1
-			// MikkTSpace tangent generation:
-			MikkTSpaceUserdata userdata;
-			userdata.mesh = this;
 			uint32_t indexOffsetLOD0 = ~0u;
-			uint32_t indexCountLOD0 = 0;
+			uint32_t indexEndLOD0 = 0;
 			uint32_t first_subset = 0;
 			uint32_t last_subset = 0;
 			GetLODSubsetRange(0, first_subset, last_subset);
@@ -638,105 +570,307 @@ namespace wi::scene
 			{
 				const MeshComponent::MeshSubset& subset = subsets[subsetIndex];
 				indexOffsetLOD0 = std::min(indexOffsetLOD0, subset.indexOffset);
-				indexCountLOD0 = std::max(indexCountLOD0, subset.indexCount);
+				indexEndLOD0 = std::max(indexEndLOD0, subset.indexOffset + subset.indexCount);
 			}
-			userdata.indicesLOD0 = indices.data() + indexOffsetLOD0;
-			userdata.faceCountLOD0 = int(indexCountLOD0) / 3;
-
-			SMikkTSpaceInterface iface = {};
-			iface.m_getNumFaces = get_num_faces;
-			iface.m_getNumVerticesOfFace = get_num_vertices_of_face;
-			iface.m_getNormal = get_normal;
-			iface.m_getPosition = get_position;
-			iface.m_getTexCoord = get_tex_coords;
-			iface.m_setTSpaceBasic = set_tspace_basic;
-			SMikkTSpaceContext context = {};
-			context.m_pInterface = &iface;
-			context.m_pUserData = &userdata;
-			tbool mikktspace_result = genTangSpaceDefault(&context);
-			assert(mikktspace_result == 1);
-
-#else
-			// Old tangent generation logic:
-			uint32_t first_subset = 0;
-			uint32_t last_subset = 0;
-			GetLODSubsetRange(0, first_subset, last_subset);
-			for (uint32_t subsetIndex = first_subset; subsetIndex < last_subset; ++subsetIndex)
+			if (indexOffsetLOD0 < indexEndLOD0)
 			{
-				const MeshComponent::MeshSubset& subset = subsets[subsetIndex];
-				for (size_t i = 0; i < subset.indexCount; i += 3)
+				const uint32_t indexCountLOD0 = indexEndLOD0 - indexOffsetLOD0;
+				const uint32_t* indicesLOD0 = indices.data() + indexOffsetLOD0;
+				wi::vector<XMFLOAT4> index_tangents(indexCountLOD0);
+				meshopt_generateTangents((float*)index_tangents.data(), indicesLOD0, indexCountLOD0, (float*)vertex_positions.data(), vertex_positions.size(), sizeof(XMFLOAT3), (float*)vertex_normals.data(), sizeof(XMFLOAT3), (float*)vertex_uvset_0.data(), sizeof(XMFLOAT2));
+				vertex_tangents.resize(vertex_positions.size());
+				for (size_t i = 0; i < indexCountLOD0; ++i)
 				{
-					const uint32_t i0 = indices[subset.indexOffset + i + 0];
-					const uint32_t i1 = indices[subset.indexOffset + i + 1];
-					const uint32_t i2 = indices[subset.indexOffset + i + 2];
-
-					const XMFLOAT3 v0 = vertex_positions[i0];
-					const XMFLOAT3 v1 = vertex_positions[i1];
-					const XMFLOAT3 v2 = vertex_positions[i2];
-
-					const XMFLOAT2 u0 = vertex_uvset_0[i0];
-					const XMFLOAT2 u1 = vertex_uvset_0[i1];
-					const XMFLOAT2 u2 = vertex_uvset_0[i2];
-
-					const XMFLOAT3 n0 = vertex_normals[i0];
-					const XMFLOAT3 n1 = vertex_normals[i1];
-					const XMFLOAT3 n2 = vertex_normals[i2];
-
-					const XMVECTOR nor0 = XMLoadFloat3(&n0);
-					const XMVECTOR nor1 = XMLoadFloat3(&n1);
-					const XMVECTOR nor2 = XMLoadFloat3(&n2);
-
-					const XMVECTOR facenormal = XMVector3Normalize(nor0 + nor1 + nor2);
-
-					const float x1 = v1.x - v0.x;
-					const float x2 = v2.x - v0.x;
-					const float y1 = v1.y - v0.y;
-					const float y2 = v2.y - v0.y;
-					const float z1 = v1.z - v0.z;
-					const float z2 = v2.z - v0.z;
-
-					const float s1 = u1.x - u0.x;
-					const float s2 = u2.x - u0.x;
-					const float t1 = u1.y - u0.y;
-					const float t2 = u2.y - u0.y;
-
-					const float r = 1.0f / (s1 * t2 - s2 * t1);
-					const XMVECTOR sdir = XMVectorSet((t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r,
-						(t2 * z1 - t1 * z2) * r, 0);
-					const XMVECTOR tdir = XMVectorSet((s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r,
-						(s1 * z2 - s2 * z1) * r, 0);
-
-					XMVECTOR tangent;
-					tangent = XMVector3Normalize(sdir - facenormal * XMVector3Dot(facenormal, sdir));
-					float sign = XMVectorGetX(XMVector3Dot(XMVector3Cross(tangent, facenormal), tdir)) < 0.0f ? -1.0f : 1.0f;
-
-					XMFLOAT3 t;
-					XMStoreFloat3(&t, tangent);
-
-					vertex_tangents[i0].x += t.x;
-					vertex_tangents[i0].y += t.y;
-					vertex_tangents[i0].z += t.z;
-					vertex_tangents[i0].w = sign;
-
-					vertex_tangents[i1].x += t.x;
-					vertex_tangents[i1].y += t.y;
-					vertex_tangents[i1].z += t.z;
-					vertex_tangents[i1].w = sign;
-
-					vertex_tangents[i2].x += t.x;
-					vertex_tangents[i2].y += t.y;
-					vertex_tangents[i2].z += t.z;
-					vertex_tangents[i2].w = sign;
+					vertex_tangents[indicesLOD0[i]] = index_tangents[i];
 				}
 			}
-#endif
 		}
 
-		// SV_PrimitiveID avoiding workaround: provoking vertex can refer to triangel index
+		wi::vector<uint32_t> reordered_indices;
+		wi::vector<uint32_t> clod_indices;
+		wi::vector<ShaderCluster> clusters;
+		wi::vector<ShaderClusterBounds> cluster_bounds;
+		wi::vector<ShaderClusterLOD> cluster_lods;
+		cluster_ranges.clear();
+
+		if (wi::renderer::IsMeshShaderAllowed())
+		{
+			const size_t max_vertices = MESHLET_VERTEX_COUNT;
+			const size_t max_triangles = MESHLET_TRIANGLE_COUNT;
+			const float cone_weight = 0.5f;
+
+			auto create_cluster = [&](const unsigned int* meshlet_vertices, const unsigned char* meshlet_triangles, size_t vertex_count, size_t triangle_count) {
+				meshopt_Bounds bounds = meshopt_computeMeshletBounds(
+					meshlet_vertices,
+					meshlet_triangles,
+					triangle_count,
+					&vertex_positions[0].x,
+					vertex_positions.size(),
+					sizeof(XMFLOAT3)
+				);
+
+				ShaderClusterBounds& clusterbound = cluster_bounds.emplace_back();
+				clusterbound.sphere.center.x = bounds.center[0];
+				clusterbound.sphere.center.y = bounds.center[1];
+				clusterbound.sphere.center.z = bounds.center[2];
+				clusterbound.sphere.radius = bounds.radius;
+				clusterbound.cone_axis.x = -bounds.cone_axis[0];
+				clusterbound.cone_axis.y = -bounds.cone_axis[1];
+				clusterbound.cone_axis.z = -bounds.cone_axis[2];
+				clusterbound.cone_cutoff = bounds.cone_cutoff;
+
+				ShaderCluster& cluster = clusters.emplace_back();
+				cluster.SetCounts((uint)triangle_count, (uint)vertex_count);
+				cluster.triangleOffset = 0;
+				for (size_t tri = 0; tri < triangle_count; ++tri)
+				{
+					cluster.SetTriangle(
+						(uint)tri,
+						meshlet_triangles[tri * 3 + 0],
+						meshlet_triangles[tri * 3 + 1],
+						meshlet_triangles[tri * 3 + 2]
+					);
+				}
+				for (size_t vert = 0; vert < vertex_count; ++vert)
+				{
+					cluster.vertices[vert] = meshlet_vertices[vert];
+				}
+			};
+
+			// Cluster LOD is not used for deforming geometry, because the simplification is computed on the bind pose:
+			const bool cluster_lod = IsClusterLODEnabled() && !IsSkinned() && morph_targets.empty();
+			if (!cluster_lod)
+			{
+				reordered_indices = indices;
+			}
+
+			// Attributes for attribute-aware simplification: normals are weighted, UVs are only protected from collapsing across seams
+			static constexpr size_t clod_attribute_stride = 5;
+			static constexpr float clod_attribute_weights[] = { 0.5f, 0.5f, 0.5f };
+			wi::vector<float> clod_attributes;
+			wi::vector<unsigned char> clod_vertex_lock;
+			wi::vector<unsigned int> clod_position_remap;
+			if (cluster_lod)
+			{
+				clod_attributes.resize(vertex_positions.size() * clod_attribute_stride);
+				for (size_t i = 0; i < vertex_positions.size(); ++i)
+				{
+					float* attributes = &clod_attributes[i * clod_attribute_stride];
+					if (i < vertex_normals.size())
+					{
+						attributes[0] = vertex_normals[i].x;
+						attributes[1] = vertex_normals[i].y;
+						attributes[2] = vertex_normals[i].z;
+					}
+					if (i < vertex_uvset_0.size())
+					{
+						attributes[3] = vertex_uvset_0[i].x;
+						attributes[4] = vertex_uvset_0[i].y;
+					}
+				}
+				clod_vertex_lock.resize(vertex_positions.size());
+				clod_position_remap.resize(vertex_positions.size());
+				meshopt_generatePositionRemap(clod_position_remap.data(), &vertex_positions[0].x, vertex_positions.size(), sizeof(XMFLOAT3));
+			}
+
+			const uint32_t lod_count = GetLODCount();
+			for (uint32_t lod = 0; lod < lod_count; ++lod)
+			{
+				uint32_t first_subset = 0;
+				uint32_t last_subset = 0;
+				GetLODSubsetRange(lod, first_subset, last_subset);
+
+				if (cluster_lod)
+				{
+					// Each subset has its own cluster hierarchy, so vertices that are shared between subsets of this LOD are locked to avoid cracks between them:
+					static constexpr uint32_t unused = ~0u;
+					static constexpr uint32_t shared = ~0u - 1;
+					wi::vector<uint32_t> owner(vertex_positions.size(), unused);
+					for (uint32_t subsetIndex = first_subset; subsetIndex < last_subset; ++subsetIndex)
+					{
+						const MeshSubset& subset = subsets[subsetIndex];
+						for (uint32_t i = 0; i < subset.indexCount; ++i)
+						{
+							uint32_t& o = owner[clod_position_remap[indices[subset.indexOffset + i]]];
+							o = (o == unused || o == subsetIndex) ? subsetIndex : shared;
+						}
+					}
+					for (size_t i = 0; i < vertex_positions.size(); ++i)
+					{
+						clod_vertex_lock[i] = owner[clod_position_remap[i]] == shared ? meshopt_SimplifyVertex_Lock : 0;
+					}
+				}
+
+				for (uint32_t subsetIndex = first_subset; subsetIndex < last_subset; ++subsetIndex)
+				{
+					const MeshSubset& subset = subsets[subsetIndex];
+					SubsetClusterRange& meshlet_range = cluster_ranges.emplace_back();
+
+					if (subset.indexCount == 0)
+						continue;
+
+					if (cluster_lod)
+					{
+						meshlet_range.clusterOffset = (uint32_t)clusters.size();
+
+						clodConfig config = clodDefaultConfig(max_triangles);
+						config.max_vertices = max_vertices;
+
+						clodMesh clod_mesh = {};
+						clod_mesh.indices = &indices[subset.indexOffset];
+						clod_mesh.index_count = subset.indexCount;
+						clod_mesh.vertex_count = vertex_positions.size();
+						clod_mesh.vertex_positions = &vertex_positions[0].x;
+						clod_mesh.vertex_positions_stride = sizeof(XMFLOAT3);
+						clod_mesh.vertex_attributes = clod_attributes.data();
+						clod_mesh.vertex_attributes_stride = clod_attribute_stride * sizeof(float);
+						clod_mesh.vertex_lock = clod_vertex_lock.data();
+						clod_mesh.attribute_weights = clod_attribute_weights;
+						clod_mesh.attribute_count = arraysize(clod_attribute_weights);
+						clod_mesh.attribute_protect_mask = (1u << 3u) | (1u << 4u); // UV
+
+						wi::vector<clodBounds> groups;
+						wi::vector<ShaderClusterLOD> subset_lods;
+						clodBuild(config, clod_mesh, [&](clodGroup group, const clodCluster* group_clusters, size_t group_cluster_count) {
+							for (size_t i = 0; i < group_cluster_count; ++i)
+							{
+								const clodCluster& src = group_clusters[i];
+								unsigned int meshlet_vertices[MESHLET_VERTEX_COUNT];
+								unsigned char meshlet_triangles[MESHLET_TRIANGLE_COUNT * 3];
+								const size_t vertex_count = clodLocalIndices(meshlet_vertices, meshlet_triangles, src.indices, src.index_count);
+								create_cluster(meshlet_vertices, meshlet_triangles, vertex_count, src.index_count / 3);
+
+								ShaderClusterLOD& dst = subset_lods.emplace_back();
+								dst.simplified.center = XMFLOAT3(group.simplified.center);
+								dst.simplified.radius = group.simplified.radius;
+								dst.simplified_error = group.simplified.error;
+								if (src.refined < 0)
+								{
+									// original geometry is always detailed enough:
+									dst.refined = dst.simplified;
+									dst.refined_error = 0;
+								}
+								else
+								{
+									const clodBounds& refined = groups[src.refined];
+									dst.refined.center = XMFLOAT3(refined.center);
+									dst.refined.radius = refined.radius;
+									dst.refined_error = refined.error;
+								}
+								// the selection is only crack-free if the error is monotonic along the DAG:
+								assert(dst.refined_error <= dst.simplified_error);
+							}
+							groups.push_back(group.simplified);
+							return int(groups.size() - 1);
+						});
+
+						// Sort clusters of the subset by decreasing simplified error, this lets the amplification shader skip whole groups of clusters that are too detailed:
+						const size_t count = subset_lods.size();
+						wi::vector<uint32_t> order(count);
+						for (uint32_t i = 0; i < (uint32_t)count; ++i)
+						{
+							order[i] = i;
+						}
+						std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+							return subset_lods[a].simplified_error > subset_lods[b].simplified_error;
+						});
+						wi::vector<ShaderCluster> sorted_clusters(count);
+						wi::vector<ShaderClusterBounds> sorted_bounds(count);
+						cluster_lods.resize(meshlet_range.clusterOffset + count);
+						for (size_t i = 0; i < count; ++i)
+						{
+							sorted_clusters[i] = clusters[meshlet_range.clusterOffset + order[i]];
+							sorted_bounds[i] = cluster_bounds[meshlet_range.clusterOffset + order[i]];
+							cluster_lods[meshlet_range.clusterOffset + i] = subset_lods[order[i]];
+						}
+						std::copy(sorted_clusters.begin(), sorted_clusters.end(), clusters.begin() + meshlet_range.clusterOffset);
+						std::copy(sorted_bounds.begin(), sorted_bounds.end(), cluster_bounds.begin() + meshlet_range.clusterOffset);
+
+						// Append CLOD cluster triangles to the GPU index buffer so PrimitiveID::tri() can always read flat IB:
+						for (size_t i = 0; i < count; ++i)
+						{
+							ShaderCluster& cluster = clusters[meshlet_range.clusterOffset + i];
+							cluster.triangleOffset = uint32_t((indices.size() + clod_indices.size() - subset.indexOffset) / 3);
+							const uint32_t tri_count = cluster.GetTriangleCount();
+							for (uint32_t tri = 0; tri < tri_count; ++tri)
+							{
+								const uint3 t = cluster.GetTriangle(tri);
+								clod_indices.push_back(cluster.vertices[t.x]);
+								clod_indices.push_back(cluster.vertices[t.y]);
+								clod_indices.push_back(cluster.vertices[t.z]);
+							}
+						}
+
+						meshlet_range.clusterCount = (uint32_t)count;
+						continue;
+					}
+
+					size_t max_meshlets = meshopt_buildMeshletsBound(subset.indexCount, max_vertices, max_triangles);
+					std::vector<meshopt_Meshlet> meshopt_meshlets(max_meshlets);
+					std::vector<unsigned int> meshlet_vertices(max_meshlets * max_vertices);
+					std::vector<unsigned char> meshlet_triangles(max_meshlets * max_triangles * 3);
+
+					size_t meshlet_count = meshopt_buildMeshlets(
+						meshopt_meshlets.data(),
+						meshlet_vertices.data(),
+						meshlet_triangles.data(),
+						&indices[subset.indexOffset],
+						subset.indexCount,
+						&vertex_positions[0].x,
+						vertex_positions.size(),
+						sizeof(XMFLOAT3),
+						max_vertices,
+						max_triangles,
+						cone_weight
+					);
+
+					clusters.reserve(clusters.size() + meshlet_count);
+					cluster_bounds.reserve(cluster_bounds.size() + meshlet_count);
+
+					meshlet_range.clusterOffset = (uint32_t)clusters.size();
+					meshlet_range.clusterCount = (uint32_t)meshlet_count;
+
+					const meshopt_Meshlet& last = meshopt_meshlets[meshlet_count - 1];
+
+					meshlet_vertices.resize(last.vertex_offset + last.vertex_count);
+					meshlet_triangles.resize(last.triangle_offset + ((last.triangle_count * 3 + 3) & ~3));
+					meshopt_meshlets.resize(meshlet_count);
+
+					// Reorder this subset's GPU indices to match cluster order so PrimitiveID::tri() can always read flat IB:
+					size_t write_index = subset.indexOffset;
+					for (size_t i = 0; i < meshopt_meshlets.size(); ++i)
+					{
+						const meshopt_Meshlet& meshlet = meshopt_meshlets[i];
+						meshopt_optimizeMeshlet(
+							&meshlet_vertices[meshlet.vertex_offset],
+							&meshlet_triangles[meshlet.triangle_offset],
+							meshlet.triangle_count,
+							meshlet.vertex_count
+						);
+						create_cluster(&meshlet_vertices[meshlet.vertex_offset], &meshlet_triangles[meshlet.triangle_offset], meshlet.vertex_count, meshlet.triangle_count);
+						ShaderCluster& cluster = clusters.back();
+						cluster.triangleOffset = uint32_t((write_index - subset.indexOffset) / 3);
+						const uint32_t tri_count = cluster.GetTriangleCount();
+						for (uint32_t tri = 0; tri < tri_count; ++tri)
+						{
+							const uint3 t = cluster.GetTriangle(tri);
+							reordered_indices[write_index++] = cluster.vertices[t.x];
+							reordered_indices[write_index++] = cluster.vertices[t.y];
+							reordered_indices[write_index++] = cluster.vertices[t.z];
+						}
+					}
+					assert(write_index == subset.indexOffset + subset.indexCount);
+				}
+			}
+		}
+
+		const wi::vector<uint32_t>& base_indices = reordered_indices.empty() ? indices : reordered_indices;
+
+		// SV_PrimitiveID avoiding workaround: provoking vertex can refer to triangle index
 		//	SV_PrimitiveID needs geometry shader emulation on some platforms (on PC is can happen automatically by driver), but with this that can be avoided.
-		wi::vector<unsigned int> provoke(indices.size()); // mesh needs to be drawn with this as index buffer when SV_PrimitiveID is required
-		wi::vector<unsigned int> reorder(vertex_positions.size() + indices.size() / 3); // This can be used as vertexID lookup from current index
-		reorder.resize(meshopt_generateProvokingIndexBuffer(&provoke[0], &reorder[0], &indices[0], indices.size(), vertex_positions.size()));
+		wi::vector<unsigned int> provoke(base_indices.size()); // mesh needs to be drawn with this as index buffer when SV_PrimitiveID is required
+		wi::vector<unsigned int> reorder(vertex_positions.size() + base_indices.size() / 3); // This can be used as vertexID lookup from current index
+		reorder.resize(meshopt_generateProvokingIndexBuffer(&provoke[0], &reorder[0], &base_indices[0], base_indices.size(), vertex_positions.size()));
 
 		const size_t uv_count = std::max(vertex_uvset_0.size(), vertex_uvset_1.size());
 
@@ -863,7 +997,7 @@ namespace wi::scene
 			align(uint64_t(vertex_positions.size() * position_stride), alignment) + // position will be first to have 0 offset for flexible alignment!
 			align(uint64_t(provoke.size() * GetProvokingIndexStride()), alignment) +
 			align(uint64_t(reorder.size() * GetIndexStride()), alignment) +
-			align(uint64_t(indices.size() * GetIndexStride()), alignment) +
+			align(uint64_t((indices.size() + clod_indices.size()) * GetIndexStride()), alignment) +
 			align(uint64_t(vertex_normals.size() * sizeof(Vertex_NOR)), alignment) +
 			align(uint64_t(vertex_tangents.size() * sizeof(Vertex_TAN)), alignment) +
 			align(uint64_t(uv_count * uv_stride), alignment) +
@@ -887,114 +1021,15 @@ namespace wi::scene
 			}
 		}
 
-		wi::vector<ShaderCluster> clusters;
-		wi::vector<ShaderClusterBounds> cluster_bounds;
-		cluster_ranges.clear();
-
-		if (wi::renderer::IsMeshShaderAllowed())
+		if (!clusters.empty())
 		{
-			const size_t max_vertices = MESHLET_VERTEX_COUNT;
-			const size_t max_triangles = MESHLET_TRIANGLE_COUNT;
-			const float cone_weight = 0.5f;
-
-			const uint32_t lod_count = GetLODCount();
-			for (uint32_t lod = 0; lod < lod_count; ++lod)
-			{
-				uint32_t first_subset = 0;
-				uint32_t last_subset = 0;
-				GetLODSubsetRange(lod, first_subset, last_subset);
-				for (uint32_t subsetIndex = first_subset; subsetIndex < last_subset; ++subsetIndex)
-				{
-					const MeshSubset& subset = subsets[subsetIndex];
-					SubsetClusterRange& meshlet_range = cluster_ranges.emplace_back();
-
-					if (subset.indexCount == 0)
-						continue;
-
-					size_t max_meshlets = meshopt_buildMeshletsBound(subset.indexCount, max_vertices, max_triangles);
-					std::vector<meshopt_Meshlet> meshopt_meshlets(max_meshlets);
-					std::vector<unsigned int> meshlet_vertices(max_meshlets * max_vertices);
-					std::vector<unsigned char> meshlet_triangles(max_meshlets * max_triangles * 3);
-
-					size_t meshlet_count = meshopt_buildMeshlets(
-						meshopt_meshlets.data(),
-						meshlet_vertices.data(),
-						meshlet_triangles.data(),
-						&indices[subset.indexOffset],
-						subset.indexCount,
-						&vertex_positions[0].x,
-						vertex_positions.size(),
-						sizeof(XMFLOAT3),
-						max_vertices,
-						max_triangles,
-						cone_weight
-					);
-
-					clusters.reserve(clusters.size() + meshlet_count);
-					cluster_bounds.reserve(cluster_bounds.size() + meshlet_count);
-
-					meshlet_range.clusterOffset = (uint32_t)clusters.size();
-					meshlet_range.clusterCount = (uint32_t)meshlet_count;
-
-					const meshopt_Meshlet& last = meshopt_meshlets[meshlet_count - 1];
-
-					meshlet_vertices.resize(last.vertex_offset + last.vertex_count);
-					meshlet_triangles.resize(last.triangle_offset + ((last.triangle_count * 3 + 3) & ~3));
-					meshopt_meshlets.resize(meshlet_count);
-
-					for (size_t i = 0; i < meshopt_meshlets.size(); ++i)
-					{
-						const meshopt_Meshlet& meshlet = meshopt_meshlets[i];
-						meshopt_optimizeMeshlet(
-							&meshlet_vertices[meshlet.vertex_offset],
-							&meshlet_triangles[meshlet.triangle_offset],
-							meshlet.triangle_count,
-							meshlet.vertex_count
-						);
-
-						meshopt_Bounds bounds = meshopt_computeMeshletBounds(
-							&meshlet_vertices[meshlet.vertex_offset],
-							&meshlet_triangles[meshlet.triangle_offset],
-							meshlet.triangle_count,
-							&vertex_positions[0].x,
-							vertex_positions.size(),
-							sizeof(XMFLOAT3)
-						);
-
-						ShaderClusterBounds& clusterbound = cluster_bounds.emplace_back();
-						clusterbound.sphere.center.x = bounds.center[0];
-						clusterbound.sphere.center.y = bounds.center[1];
-						clusterbound.sphere.center.z = bounds.center[2];
-						clusterbound.sphere.radius = bounds.radius;
-						clusterbound.cone_axis.x = -bounds.cone_axis[0];
-						clusterbound.cone_axis.y = -bounds.cone_axis[1];
-						clusterbound.cone_axis.z = -bounds.cone_axis[2];
-						clusterbound.cone_cutoff = bounds.cone_cutoff;
-
-						ShaderCluster& cluster = clusters.emplace_back();
-						cluster.vertexCount = meshlet.vertex_count;
-						cluster.triangleCount = meshlet.triangle_count;
-						for (size_t tri = 0; tri < meshlet.triangle_count; ++tri)
-						{
-							cluster.triangles[tri].init(
-								meshlet_triangles[meshlet.triangle_offset + tri * 3 + 0],
-								meshlet_triangles[meshlet.triangle_offset + tri * 3 + 1],
-								meshlet_triangles[meshlet.triangle_offset + tri * 3 + 2]
-							);
-						}
-						for (size_t vert = 0; vert < meshlet.vertex_count; ++vert)
-						{
-							cluster.vertices[vert] = meshlet_vertices[meshlet.vertex_offset + vert];
-						}
-					}
-				}
-			}
-
 			bd.size = align(bd.size, uint64_t(sizeof(ShaderCluster)));
 			bd.size = align(uint64_t(bd.size + clusters.size() * sizeof(ShaderCluster)), alignment);
 
 			bd.size = align(bd.size, uint64_t(sizeof(ShaderClusterBounds)));
 			bd.size = align(uint64_t(bd.size + cluster_bounds.size() * sizeof(ShaderClusterBounds)), alignment);
+
+			bd.size = align(uint64_t(bd.size + cluster_lods.size() * sizeof(ShaderClusterLOD)), alignment);
 		}
 
 		auto init_callback = [&](void* dest) {
@@ -1103,20 +1138,28 @@ namespace wi::scene
 			if (GetIndexFormat() == IndexBufferFormat::UINT32)
 			{
 				ib.offset = buffer_offset;
-				ib.size = indices.size() * sizeof(uint32_t);
+				ib.size = (base_indices.size() + clod_indices.size()) * sizeof(uint32_t);
 				uint32_t* indexdata = (uint32_t*)(buffer_data + buffer_offset);
 				buffer_offset += align(ib.size, alignment);
-				std::memcpy(indexdata, indices.data(), ib.size);
+				std::memcpy(indexdata, base_indices.data(), base_indices.size() * sizeof(uint32_t));
+				if (!clod_indices.empty())
+				{
+					std::memcpy(indexdata + base_indices.size(), clod_indices.data(), clod_indices.size() * sizeof(uint32_t));
+				}
 			}
 			else
 			{
 				ib.offset = buffer_offset;
-				ib.size = indices.size() * sizeof(uint16_t);
+				ib.size = (base_indices.size() + clod_indices.size()) * sizeof(uint16_t);
 				uint16_t* indexdata = (uint16_t*)(buffer_data + buffer_offset);
 				buffer_offset += align(ib.size, alignment);
-				for (size_t i = 0; i < indices.size(); ++i)
+				for (size_t i = 0; i < base_indices.size(); ++i)
 				{
-					std::memcpy(indexdata + i, &indices[i], sizeof(uint16_t));
+					std::memcpy(indexdata + i, &base_indices[i], sizeof(uint16_t));
+				}
+				for (size_t i = 0; i < clod_indices.size(); ++i)
+				{
+					std::memcpy(indexdata + base_indices.size() + i, &clod_indices[i], sizeof(uint16_t));
 				}
 			}
 
@@ -1247,7 +1290,12 @@ namespace wi::scene
 					{
 						sum += weight;
 					}
-					if (sum > 0)
+					// Only normalize if not already normalized (and non-zero). Otherwise we could slightly
+					// change already normalized weights each time due to floating point rounding errors.
+					// epsilon = 1e-5 is fine because weights on the GPU are packed into 12 bits, so there
+					// the smallest difference is 1/4095 = 2.4e-4, and for CPU skinning 1e-5 is still unnoticeable
+					// (a vertex 100m from the origin would be shifted by 1mm at most)
+					if (sum > 0 && std::abs(sum - 1) > 1e-5f)
 					{
 						const float norm = 1.0f / sum;
 						for (auto& weight : weights)
@@ -1308,7 +1356,6 @@ namespace wi::scene
 								XMStoreHalf4(vertices + ind, XMLoadFloat3(&morph.vertex_positions[i]));
 							}
 						}
-						// Sparse morphs are flattened to the full vertex count above, so advance by that (as the sizing pass does):
 						buffer_offset += align(uint64_t(vertex_positions.size() * sizeof(XMHALF4)), alignment);
 					}
 					if (!morph.vertex_normals.empty())
@@ -1354,6 +1401,13 @@ namespace wi::scene
 				vb_bou.size = cluster_bounds.size() * sizeof(ShaderClusterBounds);
 				std::memcpy(buffer_data + buffer_offset, cluster_bounds.data(), vb_bou.size);
 				buffer_offset += align(vb_bou.size, alignment);
+			}
+			if (!cluster_lods.empty())
+			{
+				vb_lod.offset = buffer_offset;
+				vb_lod.size = cluster_lods.size() * sizeof(ShaderClusterLOD);
+				std::memcpy(buffer_data + buffer_offset, cluster_lods.data(), vb_lod.size);
+				buffer_offset += align(vb_lod.size, alignment);
 			}
 		};
 
@@ -1437,6 +1491,11 @@ namespace wi::scene
 			static constexpr uint32_t cluster_stride = sizeof(ShaderClusterBounds);
 			vb_bou.subresource_srv = device->CreateSubresource(&generalBuffer, SubresourceType::SRV, vb_bou.offset, vb_bou.size, nullptr, &cluster_stride);
 			vb_bou.descriptor_srv = device->GetDescriptorIndex(&generalBuffer, SubresourceType::SRV, vb_bou.subresource_srv);
+		}
+		if (vb_lod.IsValid())
+		{
+			vb_lod.subresource_srv = device->CreateSubresource(&generalBuffer, SubresourceType::SRV, vb_lod.offset, vb_lod.size);
+			vb_lod.descriptor_srv = device->GetDescriptorIndex(&generalBuffer, SubresourceType::SRV, vb_lod.subresource_srv);
 		}
 
 		if (!vertex_boneindices.empty() || !morph_targets.empty())

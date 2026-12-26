@@ -4,13 +4,22 @@
 Texture2D<float4> texture_displacementmap : register(t0);
 Texture2D<float4> texture_perlin : register(t2);
 
-PSIn main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID, out uint RTIndex : SV_RenderTargetArrayIndex)
+struct OceanShadowPush
 {
-	PSIn Out;
-	Out.cameraIndex = instanceID;
+	uint camera_index;
+};
+PUSHCONSTANT(push, OceanShadowPush);
 
-	ShaderCamera camera = GetCameraIndexed(Out.cameraIndex);
-	RTIndex = camera.output_index;
+PSIn main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID, out uint RTIndex : SV_RenderTargetArrayIndex, out uint VPIndex : SV_ViewportArrayIndex)
+{
+	VPIndex = push.camera_index;
+	const uint camera_index = push.camera_index + instanceID;
+
+	PSIn Out;
+	Out.cameraIndex = camera_index;
+
+	ShaderCamera camera = GetCameraIndexed(camera_index);
+	RTIndex = camera_index;
 	
 	float2 dim = xOceanScreenSpaceParams.xy;
 	float2 invdim = xOceanScreenSpaceParams.zw;

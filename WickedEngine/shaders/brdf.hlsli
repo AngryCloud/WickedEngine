@@ -89,7 +89,7 @@ half f0ToIor(half f0)
 
 struct SurfaceToLight
 {
-	half3 L;		// surface to light vector (normalized)
+	highp float3 L;		// surface to light vector (normalized)
 	highp float3 H;		// half-vector between view vector and light vector
 	half NdotL;		// cos angle between normal and light direction
 	half3 NdotL_sss;// NdotL with subsurface parameters applied
@@ -105,7 +105,7 @@ struct SurfaceToLight
 	float BdotH;
 #endif // ANISOTROPIC
 
-	inline void create(in Surface surface, in half3 Lnormalized)
+	inline void create(in Surface surface, in highp float3 Lnormalized)
 	{
 		L = Lnormalized;
 		H = normalize(L + surface.V);
@@ -115,8 +115,6 @@ struct SurfaceToLight
 #ifdef BRDF_NDOTL_BIAS
 		NdotL += BRDF_NDOTL_BIAS;
 #endif // BRDF_NDOTL_BIAS
-
-		NdotL_sss = (NdotL + surface.sss.rgb) * surface.sss_inv.rgb;
 
 		NdotH = saturate(dot(surface.N, H));
 		LdotH = saturate(dot(L, H));
@@ -131,7 +129,32 @@ struct SurfaceToLight
 		BdotH = dot(surface.aniso.B, H);
 #endif // ANISOTROPIC
 
-#ifndef CARTOON
+		const half NdotL_raw = NdotL;
+		const half wrap = saturate(surface.sss.a);
+		const half3 sss_color = surface.sss.rgb;
+
+		// View-dependent backlit translucency (Barre-Brisebois / Frostbite):
+		const half3 H_back = normalize(L + surface.N * 0.35);
+		const half VdotH_back = saturate(dot(surface.V, -H_back));
+
+#ifdef CARTOON
+		NdotH = smoothstep(0.98, 0.99, NdotH);
+		const half edge_low = 0.005 - wrap * 0.35;
+		const half edge_high = lerp(0.05, 0.35, wrap);
+		NdotL = smoothstep(edge_low, edge_high, NdotL_raw);
+		const half NdotL_wrap = smoothstep(0.005 - surface.sss.a, edge_high, NdotL_raw);
+		const half scatter_band = saturate(NdotL_wrap - NdotL);
+		const half backlit = smoothstep(0.05, 0.5, pow4(VdotH_back)) * wrap * 0.5;
+		NdotL_sss = saturate(NdotL + sss_color * (scatter_band + backlit));
+#else
+		NdotL = saturate(NdotL_raw);
+
+		const half3 w = sss_color * surface.sss.a;
+		const half3 u = saturate((NdotL_raw + w) / (1 + w));
+		const half3 wrap_diffuse = lerp(u, u * u, saturate(w));
+		const half backlit = pow4(VdotH_back) * wrap;
+		NdotL_sss = wrap_diffuse + sss_color * backlit;
+
 		[branch]
 		if (surface.dmo_paint.x > 0)
 		{
@@ -140,33 +163,16 @@ struct SurfaceToLight
 			// a short soft transition, a compressed gradation inside the light family (planes turning away darken
 			// only a little), and a deep crimson / burnt-sienna glow where the form turns into shadow. The cool
 			// shadow family is composed in DmoPaintedApplyLighting.
-			const half wrap = 0.04;
-			const half edge = 0.12;
-			const half n = (NdotL + wrap) / (1 + wrap);
-			const half lit = smoothstep(-edge, edge, n);
+			const half paint_wrap = 0.04;
+			const half paint_edge = 0.12;
+			const half n = (NdotL_raw + paint_wrap) / (1 + paint_wrap);
+			const half lit = smoothstep(-paint_edge, paint_edge, n);
 			const half turn = lerp((half)0.62, (half)1, saturate(n * 1.3));
 			const half band = saturate(lit * (1 - lit) * 4);
-			NdotL = lit * turn;
-			NdotL_sss = NdotL + band * surface.dmo_paint.z * half3(1.0, 0.26, 0.14);
+			NdotL = saturate(lit * turn);
+			NdotL_sss = saturate(NdotL + band * surface.dmo_paint.z * half3(1.0, 0.26, 0.14));
 		}
 #endif // CARTOON
-
-#ifdef CARTOON
-		// SSS is handled differently in cartoon shader:
-		//	1) The diffuse wraparound is monochrome at first to avoid banding with smoothstep()
-		NdotL_sss = (NdotL + surface.sss.a) * surface.sss_inv.a;
-
-		NdotL = smoothstep(0.005, 0.05, NdotL);
-		NdotL_sss = smoothstep(0.005, 0.05, NdotL_sss);
-		NdotH = smoothstep(0.98, 0.99, NdotH);
-
-		// SSS is handled differently in cartoon shader:
-		//	2) The diffuse wraparound is tinted after smoothstep
-		NdotL_sss = (NdotL_sss + surface.sss.rgb) * surface.sss_inv.rgb;
-#endif // CARTOON
-
-		NdotL = saturate(NdotL);
-		NdotL_sss = saturate(NdotL_sss);
 	}
 };
 
@@ -207,7 +213,7 @@ half3 BRDF_GetSpecular(in Surface surface, in SurfaceToLight surface_to_light)
 	half Vis = V_SmithGGXCorrelated(roughnessBRDF, surface.NdotV, surface_to_light.NdotL);
 #endif // ANISOTROPIC
 
-	half3 specular = D * Vis * surface_to_light.F;
+	half3 specular = D * Vis * surface_to_light.F * (1 + surface.f0 * surface.multiscatter);
 
 #ifdef SHEEN
 	specular *= surface.sheen.albedoScaling;
@@ -230,9 +236,14 @@ half3 BRDF_GetSpecular(in Surface surface, in SurfaceToLight surface_to_light)
 }
 half3 BRDF_GetDiffuse(in Surface surface, in SurfaceToLight surface_to_light)
 {
-	// Note: subsurface scattering will remove Fresnel (F), because otherwise
-	//	there would be artifact on backside where diffuse wraps
-	half3 diffuse = (1 - lerp(surface_to_light.F, 0, saturate(surface.sss.a)));
+	half3 diffuse = max(0, surface_to_light.NdotL_sss - surface_to_light.F * surface_to_light.NdotL);
+	// DMO fork: the painted ramp is already the whole diffuse light, crimson turn included, so the highlight is
+	// taken from all of it.
+	[flatten]
+	if (surface.dmo_paint.x > 0)
+	{
+		diffuse = (1 - lerp(surface_to_light.F, 0, saturate(surface.sss.a))) * surface_to_light.NdotL_sss;
+	}
 
 #ifdef SHEEN
 	diffuse *= surface.sheen.albedoScaling;
@@ -242,7 +253,7 @@ half3 BRDF_GetDiffuse(in Surface surface, in SurfaceToLight surface_to_light)
 	diffuse *= 1 - surface.clearcoat.F;
 #endif // CLEARCOAT
 
-	return diffuse * surface_to_light.NdotL_sss;
+	return diffuse;
 }
 
 #endif // WI_BRDF_HF
