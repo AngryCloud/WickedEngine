@@ -7,6 +7,8 @@
 #include "wiUnorderedMap.h"
 
 #include <mutex>
+#include <memory>
+#include <shared_mutex>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -1359,13 +1361,119 @@ namespace wi::shadercompiler
 		}
 	}
 
+	namespace identity_detail
+	{
+		// What has been asked about source files, shared by all identity checks that overlap in time. The
+		// shaders of a start-up are checked by every worker at once and mostly include the same files:
+		// without this, one start asks the file system some 200,000 times about a few hundred files. It is
+		// forgotten as soon as no check is running, so a later check always sees files as they are then.
+		struct SourceNode
+		{
+			struct Include
+			{
+				std::filesystem::path file; // empty when unresolved
+				std::string name; // as written
+			};
+			std::string line; // this file's part of the identity text
+			wi::vector<Include> includes; // in include order
+		};
+		std::shared_mutex sources_locker;
+		int sources_users = 0;
+		wi::unordered_map<std::string, std::filesystem::path> source_places; // asked path -> canonical path, empty when missing
+		wi::unordered_map<std::string, std::shared_ptr<const SourceNode>> source_nodes; // include directories + file -> node
+
+		struct SharedSources
+		{
+			SharedSources()
+			{
+				std::unique_lock lock(sources_locker);
+				sources_users++;
+			}
+			~SharedSources()
+			{
+				std::unique_lock lock(sources_locker);
+				if (--sources_users == 0)
+				{
+					source_places.clear();
+					source_nodes.clear();
+				}
+			}
+			SharedSources(const SharedSources&) = delete;
+			SharedSources& operator=(const SharedSources&) = delete;
+
+			// The canonical path of an existing file, or empty.
+			std::filesystem::path Place(const std::filesystem::path& asked) const
+			{
+				const std::string key = asked.generic_string();
+				{
+					std::shared_lock lock(sources_locker);
+					auto found = source_places.find(key);
+					if (found != source_places.end())
+						return found->second;
+				}
+				std::error_code error;
+				std::filesystem::path place;
+				if (std::filesystem::exists(asked, error))
+				{
+					place = std::filesystem::weakly_canonical(asked, error);
+				}
+				std::unique_lock lock(sources_locker);
+				source_places[key] = place;
+				return place;
+			}
+
+			// A file's identity line and resolved includes; the directories and the root belong to `scope`.
+			std::shared_ptr<const SourceNode> Node(const std::filesystem::path& file, const std::filesystem::path& root, const CompilerInput& input, const std::string& scope) const
+			{
+				const std::string key = scope + file.generic_string();
+				{
+					std::shared_lock lock(sources_locker);
+					auto found = source_nodes.find(key);
+					if (found != source_nodes.end())
+						return found->second;
+				}
+				auto node = std::make_shared<SourceNode>();
+				const std::string relative = file.lexically_relative(root).generic_string();
+				FileFacts fileFacts;
+				if (Facts(file, fileFacts))
+				{
+					node->line = "file " + relative + " " + fileFacts.digest + "\n";
+					node->includes.reserve(fileFacts.includes.size());
+					for (const auto& name : fileFacts.includes)
+					{
+						SourceNode::Include include;
+						include.name = name;
+						include.file = Place(file.parent_path() / name);
+						for (size_t i = 0; include.file.empty() && i < input.include_directories.size(); ++i)
+						{
+							include.file = Place(std::filesystem::path(input.include_directories[i]) / name);
+						}
+						node->includes.push_back(std::move(include));
+					}
+				}
+				else
+				{
+					node->line = "missing " + relative + "\n";
+				}
+				std::unique_lock lock(sources_locker);
+				source_nodes[key] = node;
+				return node;
+			}
+		};
+	}
+
 	std::string ComputeShaderIdentity(const CompilerInput& input)
 	{
 		namespace fs = std::filesystem;
 		using namespace identity_detail;
 		std::error_code error;
-		const fs::path source = fs::weakly_canonical(fs::path(input.shadersourcefilename), error);
-		const fs::path root = fs::weakly_canonical(input.include_directories.empty() ? source.parent_path() : fs::path(input.include_directories.front()), error);
+		const SharedSources sources;
+		const auto canonical = [&](const fs::path& asked) {
+			const fs::path place = sources.Place(asked);
+			return place.empty() ? fs::weakly_canonical(asked, error) : place;
+		};
+		const fs::path source = canonical(fs::path(input.shadersourcefilename));
+		const fs::path root = canonical(input.include_directories.empty() ? source.parent_path() : fs::path(input.include_directories.front()));
 
 		std::string text = "dmo-shader-identity v1\n";
 		text += "format " + std::to_string((int)input.format) + "\n";
@@ -1381,46 +1489,27 @@ namespace wi::shadercompiler
 			text += "define " + define + "\n";
 		}
 
+		std::string scope = root.generic_string() + "\n";
+		for (const auto& directory : input.include_directories)
+		{
+			scope += directory + "\n";
+		}
+
 		// Depth-first include closure in include order; each file once.
 		wi::unordered_set<std::string> visited;
 		auto visit = [&](auto&& self, const fs::path& file) -> void {
-			const std::string key = file.generic_string();
-			if (!visited.insert(key).second)
+			if (!visited.insert(file.generic_string()).second)
 				return;
-			FileFacts fileFacts;
-			const std::string relative = file.lexically_relative(root).generic_string();
-			if (!Facts(file, fileFacts))
+			const std::shared_ptr<const SourceNode> node = sources.Node(file, root, input, scope);
+			text += node->line;
+			for (const auto& include : node->includes)
 			{
-				text += "missing " + relative + "\n";
-				return;
-			}
-			text += "file " + relative + " " + fileFacts.digest + "\n";
-			for (const auto& name : fileFacts.includes)
-			{
-				fs::path resolved;
-				const fs::path candidate = file.parent_path() / name;
-				if (fs::exists(candidate, error))
+				if (include.file.empty())
 				{
-					resolved = candidate;
-				}
-				else
-				{
-					for (const auto& directory : input.include_directories)
-					{
-						const fs::path option = fs::path(directory) / name;
-						if (fs::exists(option, error))
-						{
-							resolved = option;
-							break;
-						}
-					}
-				}
-				if (resolved.empty())
-				{
-					text += "unresolved " + name + "\n";
+					text += "unresolved " + include.name + "\n";
 					continue;
 				}
-				self(self, fs::weakly_canonical(resolved, error));
+				self(self, include.file);
 			}
 		};
 		visit(visit, source);
