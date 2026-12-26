@@ -1150,6 +1150,15 @@ namespace wi::scene
 	}
 	void Scene::MergeFastInternal(Scene& other)
 	{
+		// DMO fork: what comes from another scene starts as visible. Its occlusion history and query numbers belong to the
+		//	time and the query heap of that scene: a piece of ground that was put away while hidden behind a hill
+		//	would come back as a hole for the frames until its first new query is read.
+		for (size_t i = 0; i < other.objects.GetCount(); ++i) { other.objects[i].occlusion = {}; }
+		for (size_t i = 0; i < other.lights.GetCount(); ++i) { other.lights[i].occlusion = {}; }
+		for (size_t i = 0; i < other.decals.GetCount(); ++i) { other.decals[i].occlusion = {}; }
+		for (size_t i = 0; i < other.probes.GetCount(); ++i) { other.probes[i].occlusion = {}; }
+		for (size_t i = 0; i < other.hairs.GetCount(); ++i) { other.hairs[i].occlusion = {}; }
+
 		wi::jobsystem::context ctx;
 		for (auto& entry : componentLibrary.entries)
 		{
@@ -4345,6 +4354,12 @@ namespace wi::scene
 			}
 			REBASE /= std::max(1.0f, rebase_count);
 
+			// DMO fork: a zero rebase, so skinned positions stay in armature space. Upstream moves the bones' average offset
+			//	into the matrices of the objects, but not to strands that grow on a skinned mesh, and an application that skins
+			//	vertices itself (SkinVertex with the armature's world matrix: DMO's wounds, corpses and previews) misses it too.
+			//	Our armatures move with their characters, so the bones are never far from them.
+			REBASE = XMVectorZero();
+
 			// Rebase offset is removed from bones, putting them into local space averaged for all bones
 			XMStoreFloat3(&armature.skinningRebase, REBASE);
 			for (uint32_t boneIndex = 0; boneIndex < boneCount; ++boneIndex)
@@ -7180,7 +7195,8 @@ namespace wi::scene
 
 		if ((filterMask & FILTER_COLLIDER) && collider_bvh.IsValid())
 		{
-			collider_bvh.Intersects(ray, 0, [&](uint32_t collider_index) {
+			// DMO fork: called through a reference, because wi::BVH's callback only holds seven captured values
+			const auto test_collider = [&](uint32_t collider_index) {
 				if (colliders.GetCount() <= collider_index)
 					return;
 				if (acceptEntity && !acceptEntity(colliders.GetEntity(collider_index))) return;
@@ -7225,7 +7241,8 @@ namespace wi::scene
 						resultRank = -1;
 					}
 				}
-			});
+			};
+			collider_bvh.Intersects(ray, 0, [&test_collider](uint32_t collider_index) { test_collider(collider_index); });
 		}
 
 		if (filterMask & FILTER_OBJECT_ALL)

@@ -3912,7 +3912,7 @@ void UpdateVisibility(Visibility& vis)
 	{
 		// Note: decals must be appended in order for correct blending, must not use parallelization!
 		wi::jobsystem::Execute(ctx, [&](wi::jobsystem::JobArgs args) {
-			for (size_t i = 0; i < vis.scene->aabb_decals.size(); ++i)
+			for (size_t i = 0; i < std::min(vis.scene->decals.GetCount(), vis.scene->aabb_decals.size()); ++i)
 			{
 				const AABB& aabb = vis.scene->aabb_decals[i];
 
@@ -3951,7 +3951,7 @@ void UpdateVisibility(Visibility& vis)
 	{
 		// Note: probes must be appended in order for correct blending, must not use parallelization!
 		wi::jobsystem::Execute(ctx, [&](wi::jobsystem::JobArgs args) {
-			for (size_t i = 0; i < vis.scene->aabb_probes.size(); ++i)
+			for (size_t i = 0; i < std::min(vis.scene->probes.GetCount(), vis.scene->aabb_probes.size()); ++i)
 			{
 				const AABB& aabb = vis.scene->aabb_probes[i];
 
@@ -4026,7 +4026,9 @@ void UpdateVisibility(Visibility& vis)
 				}
 
 				bool occluded = false;
-				if (vis.flags & Visibility::ALLOW_OCCLUSION_CULLING)
+				// DMO fork: not for strands on a moving body: their bounds are the mesh's resting pose, so an arm that is
+				//	raised in plain view would lose its fur when the place where it hangs at rest is hidden
+				if ((vis.flags & Visibility::ALLOW_OCCLUSION_CULLING) && !hair.on_moving_body)
 				{
 					occluded = hair.occlusion.IsOccluded();
 
@@ -6145,11 +6147,13 @@ void OcclusionCulling_Render(const CameraComponent& camera, const Visibility& vi
 		}
 	};
 
+	// DMO fork: an application may add components between the scene update and the rendering (streamed scenery). They have
+	//	no bounds until the next update, so every loop ends where the bounds end.
 	if (vis.scene->objects.GetCount() > 0)
 	{
 		device->EventBegin("Occlusion Culling Objects", cmd);
 
-		for (size_t i = 0; i < vis.scene->objects.GetCount(); ++i)
+		for (size_t i = 0; i < std::min(vis.scene->objects.GetCount(), vis.scene->aabb_objects.size()); ++i)
 		{
 			const AABB& aabb = vis.scene->aabb_objects[i];
 			const ObjectComponent& object = vis.scene->objects[i];
@@ -6163,7 +6167,7 @@ void OcclusionCulling_Render(const CameraComponent& camera, const Visibility& vi
 	{
 		device->EventBegin("Occlusion Culling Lights", cmd);
 
-		for (size_t i = 0; i  < vis.scene->lights.GetCount(); ++i)
+		for (size_t i = 0; i < std::min(vis.scene->lights.GetCount(), vis.scene->aabb_lights.size()); ++i)
 		{
 			const AABB& aabb = vis.scene->aabb_lights[i];
 			const LightComponent& light = vis.scene->lights[i];
@@ -6177,7 +6181,7 @@ void OcclusionCulling_Render(const CameraComponent& camera, const Visibility& vi
 	{
 		device->EventBegin("Occlusion Culling Decals", cmd);
 
-		for (size_t i = 0; i < vis.scene->decals.GetCount(); ++i)
+		for (size_t i = 0; i < std::min(vis.scene->decals.GetCount(), vis.scene->aabb_decals.size()); ++i)
 		{
 			const AABB& aabb = vis.scene->aabb_decals[i];
 			const DecalComponent& decal = vis.scene->decals[i];
@@ -6191,7 +6195,7 @@ void OcclusionCulling_Render(const CameraComponent& camera, const Visibility& vi
 	{
 		device->EventBegin("Occlusion Culling Probes", cmd);
 
-		for (size_t i = 0; i < vis.scene->probes.GetCount(); ++i)
+		for (size_t i = 0; i < std::min(vis.scene->probes.GetCount(), vis.scene->aabb_probes.size()); ++i)
 		{
 			const AABB& aabb = vis.scene->aabb_probes[i];
 			const EnvironmentProbeComponent& probe = vis.scene->probes[i];
@@ -9957,7 +9961,7 @@ void RefreshEnvProbes(const Visibility& vis, CommandList cmd)
 	else
 	{
 		bool rendered_anything = false;
-		for (size_t i = 0; i < vis.scene->probes.GetCount(); ++i)
+		for (size_t i = 0; i < std::min(vis.scene->probes.GetCount(), vis.scene->aabb_probes.size()); ++i)
 		{
 			const EnvironmentProbeComponent& probe = vis.scene->probes[i];
 			const AABB& probe_aabb = vis.scene->aabb_probes[i];

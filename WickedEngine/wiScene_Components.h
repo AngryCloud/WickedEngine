@@ -1224,6 +1224,8 @@ namespace wi::scene
 		// occlusion result history bitfield (32 bit->32 frame history)
 		uint32_t occlusionHistory = ~0u;
 
+		constexpr OcclusionResult() : occlusionQueries{} { for (int& query : occlusionQueries) { query = -1; } } // DMO fork: none until visibility gives it one
+
 		constexpr bool IsOccluded() const
 		{
 			// Perform a conservative occlusion test:
@@ -1582,7 +1584,7 @@ namespace wi::scene
 		wi::primitive::Frustum frustum;
 		XMFLOAT4X4 InvView, InvProjection, InvVP;
 		XMFLOAT3X3 rotationMatrix;
-		XMFLOAT2 jitter;
+		XMFLOAT2 jitter = XMFLOAT2(0, 0); // DMO fork: UpdateCamera reads it, also for cameras no render path has set up
 		float padding = 0;
 		XMFLOAT4 clipPlane = XMFLOAT4(0, 0, 0, 0); // default: no clip plane
 		XMFLOAT4 clipPlaneOriginal = XMFLOAT4(0, 0, 0, 0); // not reversed clip plane

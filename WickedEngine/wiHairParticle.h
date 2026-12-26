@@ -121,6 +121,7 @@ namespace wi
 		float trodden = 0;
 		wi::graphics::Format position_format = wi::graphics::Format::R16G16B16A16_UNORM;
 		mutable bool must_rebuild_blas = true;
+		bool on_moving_body = false; // DMO fork: grows on a skinned or morphed mesh (worn fur), whose bounds are its resting pose. Set by CreateFromMesh
 		bool raytraced = true; // false: never in an acceleration structure, and no memory kept for one. Set before CreateFromMesh
 		mutable bool gpu_initialized = false;
 		// Cached constant buffer last uploaded to the GPU, used to skip

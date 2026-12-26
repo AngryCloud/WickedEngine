@@ -53,6 +53,7 @@ namespace wi
 
 	void HairParticleSystem::CreateFromMesh(const wi::scene::MeshComponent& mesh)
 	{
+		on_moving_body = mesh.so_pos.IsValid();
 		if (mesh.so_pos.IsValid())
 		{
 			position_format = MeshComponent::Vertex_POS32W::FORMAT;
