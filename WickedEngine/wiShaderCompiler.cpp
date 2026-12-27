@@ -634,7 +634,8 @@ namespace wi::shadercompiler
 #ifdef SHADERCOMPILER_APPLE_INCLUDED
 			if (input.format == ShaderFormat::METAL)
 			{
-				static HMODULE irconverter = wiLoadLibrary("libmetalirconverter.dylib");
+				// Beside the executable, like libdxcompiler above: by its bare name it was found only from that folder.
+				static HMODULE irconverter = wiLoadLibrary((wi::helper::GetDirectoryFromPath(wi::helper::GetExecutablePath()) + "libmetalirconverter.dylib").c_str());
 				assert(irconverter); // You must install the metal shader converter
 				if (irconverter != nullptr)
 				{
