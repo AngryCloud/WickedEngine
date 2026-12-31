@@ -38,6 +38,50 @@ namespace wi
 			float waterHeight = 0.0f;
 			uint32_t surfaceDetail = 4;
 			float surfaceDisplacementTolerance = 2;
+
+			// DMO additions. None is serialized or bound to Lua: a game sets them
+			// as it draws. With none set the ocean is drawn as it always was.
+
+			// How strongly the far sea ripples, where the waves have faded into it:
+			// the spread of its ripples' slope (0.08 is a light wind's sea). Below
+			// zero it goes with wave_amplitude as it did, whatever the waves' size.
+			float far_ripple = -1.0f;
+
+			// A foam picture that repeats (its red is read), and the metres one
+			// repeat spans. Without one the foam is drawn from noise.
+			wi::graphics::Texture foam;
+			float foam_tile = 4.0f;
+
+			// The shore: where the sea's bed rises to the land.
+			struct Shore
+			{
+				// The ground under and around the sea. R: its height above the still
+				// water in metres (below zero under it). G: metres to the waterline
+				// (above zero at sea, below on land). BA: the way to the nearest
+				// shore, a unit x and z. Read with linear filtering and clamped, so
+				// its rim's values hold beyond it.
+				wi::graphics::Texture map;
+				// World x and z at the map's uv (0, 0), and the metres it spans.
+				XMFLOAT2 origin = XMFLOAT2(0, 0);
+				XMFLOAT2 size = XMFLOAT2(0, 0);
+				// The depth of water, in metres, from which the waves stand whole.
+				// Shallower they sink, to a flat sea at the waterline. 0 = whole.
+				float wave_depth = 0.0f;
+
+				// Waves that break on the shore. `surf` is one wave: u across it,
+				// towards the shore, v through its life, from where it rises (0)
+				// to where it has run up the beach (1); the waterline lies at 0.8.
+				// B is its height as a share of surf_height, R its throw towards
+				// the shore as a share of surf_push, G its foam (0 to 1). Its rim
+				// is zero all round. It wants mips: far off it is read small.
+				wi::graphics::Texture surf;
+				float surf_height = 0.0f;   // metres where B is 1; 0 = none
+				float surf_push = 0.0f;     // metres of forward throw where R is 1
+				float surf_length = 8.0f;   // metres of one wave from back to front
+				float surf_spacing = 16.0f; // metres from one wave to the next
+				float surf_period = 6.0f;   // seconds from one wave to the next
+				float surf_reach = 24.0f;   // metres from the shore where a wave rises
+			} shore;
 		};
 		void Create(const OceanParameters& params);
 

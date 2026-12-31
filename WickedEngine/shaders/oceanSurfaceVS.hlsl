@@ -3,6 +3,8 @@
 
 Texture2D<float4> texture_displacementmap : register(t0);
 Texture2D<float4> texture_perlin : register(t2);
+Texture2D<float4> texture_shore : register(t3);
+Texture2D<float4> texture_surf : register(t4);
 
 struct OceanShadowPush
 {
@@ -50,6 +52,32 @@ PSIn main(uint vertexID : SV_VertexID, uint instanceID : SV_InstanceID, out uint
 		const float dist = length(worldPos - unprojNEAR.xyz);
 		const half gradient_fade = smoothstep(0.08, 0.8, saturate(dist * 0.005));
 		displacement = lerp(displacement, 0, gradient_fade);
+
+		// DMO: towards the shore the open sea's waves sink, and the breaking waves rise.
+		[branch]
+		if (ocean_has_shore())
+		{
+			const OceanShore shore = ocean_shore(texture_shore, worldPos.xz);
+			displacement *= shore.waves;
+			[branch]
+			if (xOceanSurfHeight > 0)
+			{
+				// This grid is drawn from the eye, so far off, and seen low over the water, its
+				// points stand metres apart along the view. A breaking wave is given its shape
+				// only where they are close enough to hold it; beyond, its shading and foam say it.
+				const float apart = dist * dist * 0.0035 / max(abs(camera.position.y - xOceanWaterHeight), 1.0);
+				const float held = saturate(1.5 - apart * xOceanSurfLengthRcp * 3);
+				[branch]
+				if (held > 0)
+				{
+					const OceanSurf surf = ocean_surf(texture_perlin, worldPos.xz, shore);
+					const float4 wave = texture_surf.SampleLevel(sampler_linear_clamp, surf.uv, max(0.0, log2(apart * xOceanSurfLengthRcp * 512.0)));
+					const float much = surf.strength * held;
+					displacement.y += wave.b * xOceanSurfHeight * much;
+					displacement.xz += shore.dir * (wave.r * xOceanSurfPush * much);
+				}
+			}
+		}
 
 		worldPos += displacement;
 	}

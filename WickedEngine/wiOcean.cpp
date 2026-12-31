@@ -353,7 +353,39 @@ namespace wi
 		cb.xOceanSurfaceDisplacementTolerance = std::max(1.0f, params.surfaceDisplacementTolerance);
 		cb.xOceanWaveAmplitude = params.wave_amplitude;
 
+		// DMO: the far ripple, the foam picture and the shore (wiOcean.h).
+		// The shader's three octaves of the ripple picture spread 0.486 about zero, and a
+		// slope is a gradient over two texels.
+		cb.xOceanFarRipple = params.far_ripple >= 0 ? params.far_ripple * cb.xOceanTexelLength * 2 / 0.486f : 0.000005f * params.wave_amplitude;
+		cb.xOceanFoamTileRcp = params.foam.IsValid() && params.foam_tile > 0 ? 1.0f / params.foam_tile : 0.0f;
+		const Ocean::OceanParameters::Shore& shore = params.shore;
+		if (shore.map.IsValid() && shore.size.x > 0 && shore.size.y > 0)
+		{
+			cb.xOceanShoreRect = XMFLOAT4(shore.origin.x, shore.origin.y, 1.0f / shore.size.x, 1.0f / shore.size.y);
+			cb.xOceanShoreWaveDepthRcp = shore.wave_depth > 0 ? 1.0f / shore.wave_depth : 0.0f;
+			if (shore.surf.IsValid() && shore.surf_height > 0 && shore.surf_length > 0 && shore.surf_spacing > 0 &&
+				shore.surf_period > 0 && shore.surf_reach > 0)
+			{
+				cb.xOceanSurfHeight = shore.surf_height;
+				cb.xOceanSurfPush = shore.surf_push;
+				cb.xOceanSurfLengthRcp = 1.0f / shore.surf_length;
+				cb.xOceanSurfSpacingRcp = 1.0f / shore.surf_spacing;
+				cb.xOceanSurfPace = 1.0f / shore.surf_period;
+				cb.xOceanSurfReachRcp = 1.0f / shore.surf_reach;
+			}
+		}
+
 		return cb;
+	}
+
+	// DMO: the pictures of the shore and of the foam, for every way the ocean is
+	// drawn. One that was not given is bound as none and is not read.
+	static void BindShore(const Ocean::OceanParameters& params, CommandList cmd)
+	{
+		GraphicsDevice* device = wi::graphics::GetDevice();
+		device->BindResource(&params.shore.map, 3, cmd);
+		device->BindResource(&params.shore.surf, 4, cmd);
+		device->BindResource(&params.foam, 5, cmd);
 	}
 
 	void Ocean::UpdateDisplacementMap(CommandList cmd) const
@@ -499,6 +531,7 @@ namespace wi
 
 		device->BindResource(&displacementMap, 0, cmd);
 		device->BindResource(&perlinTex, 2, cmd);
+		BindShore(params, cmd);
 
 		device->BindIndexBuffer(&indexBuffer_occlusionTest, IndexBufferFormat::UINT16, 0, cmd);
 
@@ -560,6 +593,7 @@ namespace wi
 		device->BindResource(&displacementMap, 0, cmd);
 		device->BindResource(&gradientMap, 1, cmd);
 		device->BindResource(&perlinTex, 2, cmd);
+		BindShore(params, cmd);
 
 		device->BindIndexBuffer(&indexBuffer_cubemap, IndexBufferFormat::UINT16, 0, cmd);
 
@@ -621,6 +655,7 @@ namespace wi
 		device->BindResource(&displacementMap, 0, cmd);
 		device->BindResource(&gradientMap, 1, cmd);
 		device->BindResource(&perlinTex, 2, cmd);
+		BindShore(params, cmd);
 
 		device->BindIndexBuffer(&indexBuffer_shadowmap, IndexBufferFormat::UINT16, 0, cmd);
 
@@ -695,6 +730,7 @@ namespace wi
 		device->BindResource(&displacementMap, 0, cmd);
 		device->BindResource(&gradientMap, 1, cmd);
 		device->BindResource(&perlinTex, 2, cmd);
+		BindShore(params, cmd);
 
 		device->BindIndexBuffer(&indexBuffer, IndexBufferFormat::UINT32, 0, cmd);
 

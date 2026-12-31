@@ -11,6 +11,9 @@
 Texture2D<float4> texture_ocean_displacementmap : register(t0);
 Texture2D<float4> texture_gradientmap : register(t1);
 Texture2D<float4> texture_perlin : register(t2);
+Texture2D<float4> texture_shore : register(t3);
+Texture2D<float4> texture_surf : register(t4);
+Texture2D<float4> texture_foam : register(t5);
 
 [earlydepthstencil]
 float4 main(PSIn input) : SV_TARGET
@@ -68,10 +71,53 @@ float4 main(PSIn input) : SV_TARGET
 	
 	float2 perlin = (perlin_0 * g_PerlinGradient.x + perlin_1 * g_PerlinGradient.y + perlin_2 * g_PerlinGradient.z);
 	//perlin = normalize(perlin);
-	perlin = perlin * 0.000005 * xOceanWaveAmplitude;
+	perlin = perlin * xOceanFarRipple;
+
+	// DMO: the shore. Its map is read where this water lay before the waves moved it.
+	const bool has_shore = ocean_has_shore();
+	const float2 still_xz = input.uv / xOceanPatchSizeRecip;
+	OceanShore shore;
+	shore.ground = -FLT_MAX;
+	shore.dist = FLT_MAX;
+	shore.dir = 0;
+	shore.waves = 1;
+	float surf_foam = 0;
+	float2 surf_rise = 0; // how the breaking wave's surface rises, metres a metre along x and z
+	[branch]
+	if (has_shore)
+	{
+		shore = ocean_shore(texture_shore, still_xz);
+		// The waves sink towards the shore, and with them their slopes and their crests'
+		// foam. Some ripple stays: quite flat water would mirror the sky like glass.
+		gradient.rg *= lerp(0.35, 1.0, shore.waves);
+		gradient.a *= shore.waves;
+		[branch]
+		if (xOceanSurfHeight > 0)
+		{
+			const OceanSurf surf = ocean_surf(texture_perlin, still_xz, shore);
+			// Read as small as it is drawn: a pixel's width of the sea in the picture's texels.
+			const float2 across = max(abs(ddx(still_xz)), abs(ddy(still_xz)));
+			const float level = max(0.0, log2(max(across.x, across.y) * xOceanSurfLengthRcp * 512.0) - 1.0);
+			const float texel_step = exp2(level) * (1.5 / 512.0);
+			const float4 here = texture_surf.SampleLevel(sampler_linear_clamp, surf.uv, level);
+			const float4 ahead = texture_surf.SampleLevel(sampler_linear_clamp, surf.uv + float2(texel_step, 0), level);
+			const float4 later = texture_surf.SampleLevel(sampler_linear_clamp, surf.uv + float2(0, texel_step), level);
+			// Towards the shore the picture's u passes in surf_length metres, and its v goes
+			// from where the wave rises to the waterline in surf_reach.
+			const float per_u = xOceanSurfLengthRcp / texel_step;
+			const float per_v = OCEAN_SURF_SHORELINE * xOceanSurfReachRcp / texel_step;
+			const float rise = ((ahead.b - here.b) * per_u + (later.b - here.b) * per_v) * xOceanSurfHeight * surf.strength;
+			const float thrown = ((ahead.r - here.r) * per_u + (later.r - here.r) * per_v) * xOceanSurfPush * surf.strength;
+			// Thrown water is steeper: where it overtakes itself the wave's face stands up.
+			surf_rise = shore.dir * clamp(rise / max(0.2, 1 + thrown), -4.0, 4.0);
+			surf_foam = saturate(here.g * 1.6) * surf.strength;
+		}
+	}
 
 	const half gradient_fade = smoothstep(0.08, 0.8, saturate(dist * 0.005));
 	gradient.rg = lerp(gradient.rg, perlin, gradient_fade);
+	// A gradient here is a height's change over two texels of the wave map, turned about.
+	gradient.rg -= surf_rise * xOceanTexelLength * 2;
 	//gradient.rg = perlin;
 	//return float4(gradient_fade.xxx,1);
 	//return float4(gradient.rg, 0, 1);
@@ -192,11 +238,35 @@ float4 main(PSIn input) : SV_TARGET
 		// FOAM:
 		float water_depth_diff = abs(compute_lineardepth(texture_depth[pixel]) - lineardepth); // Note: for the shore foam, this is more accurate than water plane distance
 		float foam_shore = saturate(exp(-water_depth_diff * 2));
+		[branch]
+		if (has_shore)
+		{
+			// DMO: with a shore map the water's own depth is known, whichever way the eye
+			// looks: a line of foam where the water thins out on the ground, and no white
+			// wash over a whole flat beach. What stands in the water keeps a rim of foam.
+			const float bed = xOceanWaterHeight + ocean_shore(texture_shore, surface.P.xz).ground;
+			foam_shore = saturate(max(exp(-max(surface.P.y - bed, 0) * 10), exp(-water_depth_diff * 6)) + surf_foam);
+		}
 		float foam_wave = pow(saturate(gradient.a * (1 - gradient_fade)), 4) * saturate(exp(-water_depth * 0.1));
 		float foam_combined = saturate(foam_shore + foam_wave);
 		float foam = smoothstep(0.5, 0.6, saturate(foam_combined + 0.1));
 		[branch]
-		if (foam_combined > 0.002)
+		if (xOceanFoamTileRcp > 0)
+		{
+			// DMO: a foam picture. Thin foam shows its brightest lace only; thick foam closes.
+			foam = 0;
+			[branch]
+			if (foam_combined > 0.002)
+			{
+				const float2 foam_uv = surface.P.xz * xOceanFoamTileRcp;
+				const float drift = GetTime() * 0.02;
+				const float lace = saturate(
+					texture_foam.Sample(sampler_aniso_wrap, foam_uv + float2(drift, drift * 0.6)).r * 0.75 +
+					texture_foam.Sample(sampler_aniso_wrap, foam_uv * 0.37 - float2(drift * 0.7, drift)).r * 0.55);
+				foam = smoothstep(0.0, 0.3, lace - (1 - foam_combined)) * 0.5;
+			}
+		}
+		else if (foam_combined > 0.002)
 		{
 			float foam_simplex = 0;
 			foam_simplex += smoothstep(0, 0.8, noise_simplex_2D(surface.P.xz * 1 + GetTime()));
