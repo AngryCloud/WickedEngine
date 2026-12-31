@@ -1070,7 +1070,10 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	if (camera.texture_reflection_index >= 0)
 	{
 		//REFLECTION
-		float4 reflectionUV = mul(camera.reflection_view_projection, float4(surface.P, 1));
+		// DMO: the world was mirrored in the nearest water's plane. Water that stands higher or lower looks along its own
+		// mirrored ray, which is towards its own mirror image in that plane. On the plane that is the point itself.
+		const float3 mirrored_P = surface.P - 2 * dot(float4(surface.P, 1), camera.reflection_plane) * camera.reflection_plane.xyz;
+		float4 reflectionUV = mul(camera.reflection_view_projection, float4(mirrored_P, 1));
 		reflectionUV.xy /= reflectionUV.w;
 		reflectionUV.xy = clipspace_to_uv(reflectionUV.xy) + surface.bumpColor.rg;
 		half3 reflectiveColor = bindless_textures_half4[descriptor_index(camera.texture_reflection_index)].SampleLevel(sampler_linear_mirror, reflectionUV.xy, 0).rgb;
@@ -1170,6 +1173,9 @@ float4 main(PixelInput input, in bool is_frontface : SV_IsFrontFace APPEND_COVER
 	{
 		// Water refraction:
 		float4 water_plane = camera.reflection_plane;
+		// DMO: the plane is the nearest water's, but the depth is counted from this water's own surface: a river
+		// falls, and two lakes stand at two heights. For the water the plane belongs to this changes nothing.
+		water_plane.w -= dot(float4(surface.P, 1), water_plane);
 		const float camera_above_water = dot(float4(camera.position, 1), water_plane) < 0; 
 		Texture2D<half4> texture_refraction = bindless_textures_half4[descriptor_index(camera.texture_refraction_index)];
 		// First sample using full perturbation:
