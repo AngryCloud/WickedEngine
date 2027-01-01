@@ -5,6 +5,8 @@
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Physics/Constraints/ConstraintManager.h>
+#include <Jolt/Physics/Constraints/TwoBodyConstraint.h>
+#include <Jolt/Physics/DMOPositionTrace.h>
 #include <Jolt/Physics/Constraints/CalculateSolverSteps.h>
 #include <Jolt/Physics/IslandBuilder.h>
 #include <Jolt/Physics/StateRecorder.h>
@@ -164,6 +166,22 @@ bool ConstraintManager::sSolvePositionConstraints(Constraint **inActiveConstrain
 	for (const uint32 *constraint_idx = inConstraintIdxBegin; constraint_idx < inConstraintIdxEnd; ++constraint_idx)
 	{
 		Constraint *c = inActiveConstraints[*constraint_idx];
+		if (gDMOPositionTrace && c->GetType() == EConstraintType::TwoBodyConstraint)
+		{
+			const auto *joint = static_cast<const TwoBodyConstraint *>(c);
+			const Body &a = *joint->GetBody1(), &b = *joint->GetBody2();
+			if (const Body *target = gDMOPositionTrace->Target(a, b))
+			{
+				auto sample = gDMOPositionTrace->Begin(DMOPositionPhase::Joint, gDMOPositionIteration, *target);
+				sample.mBody1 = a.GetID(); sample.mBody2 = b.GetID();
+				sample.mTargetIsBody1 = target == &a;
+				sample.mDetail = uint32(c->GetSubType());
+				sample.mApplied = c->SolvePositionConstraint(inDeltaTime, inBaumgarte);
+				any_impulse_applied |= sample.mApplied;
+				gDMOPositionTrace->End(sample, *target);
+				continue;
+			}
+		}
 		any_impulse_applied |= c->SolvePositionConstraint(inDeltaTime, inBaumgarte);
 	}
 

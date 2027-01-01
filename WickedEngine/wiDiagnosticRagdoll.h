@@ -1,5 +1,6 @@
 #pragma once
 #include "wiRagdollObservation.h"
+#include <vector>
 
 namespace wi::physics
 {
@@ -86,6 +87,37 @@ namespace wi::physics
 	RagdollObservationStatus CaptureRagdollTrialContacts(const wi::scene::Scene& scene,
 		wi::ecs::Entity humanoid, bool diagnostic, const RagdollObservationStamp& expected,
 		const wi::ecs::Entity* environment, size_t environment_count, RagdollTrialContacts& output);
+
+	// Bounded, synchronized one-update position-solver diagnostic for a
+	// single body in the diagnostic ragdoll. No native handles escape.
+	enum class RagdollPositionPhase : uint8_t { Integrate, IterationBegin, Joint, Contact, IterationEnd };
+	struct RagdollPositionSample
+	{
+		RagdollPositionPhase phase = RagdollPositionPhase::Integrate;
+		uint32_t iteration = 0, detail = 0;
+		// 0..12: observed body, 13: selected static collider, -1: other.
+		int body1 = -1, body2 = -1;
+		bool target_is_body1 = true, applied = false, deferred_ccd = false;
+		RagdollObservedTransform before, after; // world COM pose
+		XMFLOAT3 normal = {}, point1 = {}, point2 = {}, lever1 = {}, lever2 = {};
+		float raw_separation = 0, clamped_separation = 0, effective_mass = 0, position_lambda = 0;
+	};
+	struct RagdollPositionTrace
+	{
+		RagdollObservationStamp stamp;
+		uint64_t simulation_step = 0;
+		uint8_t target_body = 0;
+		wi::ecs::Entity environment = wi::ecs::INVALID_ENTITY;
+		std::vector<RagdollPositionSample> samples;
+	};
+	// Only one arm per world at a time; capture requires the immediately
+	// following completed world step, correct owner/generation and a
+	// complete unsplit island. No contact listener or solver tuning.
+	DiagnosticRagdollStatus ArmDiagnosticRagdollPositionTrace(wi::scene::Scene& scene,
+		wi::ecs::Entity humanoid, const RagdollObservationStamp& stamp, uint8_t body,
+		wi::ecs::Entity environment = wi::ecs::INVALID_ENTITY);
+	RagdollObservationStatus CaptureDiagnosticRagdollPositionTrace(const wi::scene::Scene& scene,
+		wi::ecs::Entity humanoid, const RagdollObservationStamp& stamp, RagdollPositionTrace& output);
 
 	RagdollObservationStatus CaptureDiagnosticRagdollObservation(const wi::scene::Scene& scene,
 		wi::ecs::Entity humanoid, RagdollObservation& output, const RagdollObservationStamp* expected = nullptr);

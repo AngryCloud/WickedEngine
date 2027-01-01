@@ -19,6 +19,8 @@
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/DMOPositionTrace.h>
+#include <memory>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
@@ -286,6 +288,14 @@ namespace wi::physics
 			uint32_t observation_last_step_errors = 0;
 			float observation_last_step_seconds = 0;
 			bool observation_measure_update = false;
+			std::unique_ptr<DMOPositionTrace> position_trace;
+			RagdollObservationStamp position_trace_stamp;
+			Entity position_trace_owner = INVALID_ENTITY, position_trace_environment = INVALID_ENTITY;
+			std::array<BodyID, ragdoll_observation_body_count> position_trace_ids;
+			BodyID position_trace_environment_id;
+			uint64_t position_trace_step = 0;
+			uint8_t position_trace_body = 0;
+			bool position_trace_pending = false;
 			double observation_last_jolt_update_us = -1;
 			float accumulator = 0;
 			float alpha = 0;
@@ -3197,7 +3207,15 @@ namespace wi::physics
 
 				std::chrono::steady_clock::time_point trial_start;
 				if (physics_scene.observation_measure_update) trial_start = std::chrono::steady_clock::now();
+				if (physics_scene.position_trace_pending)
+					physics_scene.physics_system.SetDMOPositionTrace(physics_scene.position_trace.get());
 				physics_scene.observation_last_step_errors = uint32_t(physics_scene.physics_system.Update(TIMESTEP, COLLISION_STEPS, &temp_allocator, &job_system));
+				if (physics_scene.position_trace_pending)
+				{
+					physics_scene.physics_system.SetDMOPositionTrace(nullptr);
+					physics_scene.position_trace_pending = false;
+					physics_scene.position_trace_step = physics_scene.observation_step + 1;
+				}
 				physics_scene.observation_last_step_seconds = TIMESTEP;
 				physics_scene.observation_last_jolt_update_us = physics_scene.observation_measure_update ?
 					std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - trial_start).count() : -1;
@@ -4125,6 +4143,10 @@ namespace wi::physics
 	{
 		PhysicsScene& physics_scene = *(PhysicsScene*)scene.physics_scene.get();
 		++physics_scene.observation_reset_revision;
+		physics_scene.position_trace_pending = false;
+		physics_scene.position_trace.reset();
+		physics_scene.position_trace_step = 0;
+
 		for (size_t i = 0; i < scene.humanoids.GetCount(); ++i) scene.humanoids[i].diagnostic_ragdoll.reset();
 		BodyInterface& body_interface = physics_scene.physics_system.GetBodyInterfaceNoLock();
 		BodyIDVector bodies;
@@ -4837,6 +4859,113 @@ namespace wi::physics
 		auto& world = *static_cast<PhysicsScene*>(scene.physics_scene.get());
 		world.physics_system.GetBodyInterface().AddImpulse(native->rigidbodies[body].bodyID, cast(impulse));
 		return DS::Ready;
+	}
+
+	DiagnosticRagdollStatus ArmDiagnosticRagdollPositionTrace(Scene& scene, Entity owner,
+		const RagdollObservationStamp& stamp, uint8_t body, Entity environment)
+	{
+		jolt::Ragdoll* native;
+		const auto status = FindDiagnostic(scene, owner, stamp, native);
+		if (status != DS::Ready) return status;
+		if (!DiagnosticControlsClear(*scene.humanoids.GetComponent(owner))) return DS::StockConflict;
+		auto& world = *static_cast<PhysicsScene*>(scene.physics_scene.get());
+		if (world.position_trace_pending) return DS::AlreadyAllocated;
+		if (!native->state_active || !native->ragdoll || native->ragdoll->GetBodyCount() != ragdoll_observation_body_count)
+			return DS::WorldNotReady;
+		if (body >= ragdoll_observation_body_count) return DS::InvalidRecipe;
+		BodyID environment_id;
+		if (environment != INVALID_ENTITY)
+		{
+			const auto* component = scene.rigidbodies.GetComponent(environment);
+			if (!component || !component->physicsobject) return DS::InvalidRecipe;
+			const auto& rb = GetRigidBody(*component);
+			if (rb.physics_scene.get() != scene.physics_scene.get() || rb.entity != environment || rb.bodyID.IsInvalid())
+				return DS::InvalidRecipe;
+			BodyLockRead lock(world.physics_system.GetBodyLockInterface(), rb.bodyID);
+			if (!lock.Succeeded() || !lock.GetBody().IsStatic() || !lock.GetBody().IsInBroadPhase())
+				return DS::InvalidRecipe;
+			environment_id = rb.bodyID;
+		}
+		auto trace = std::make_unique<DMOPositionTrace>();
+		for (size_t i = 0; i < ragdoll_observation_body_count; ++i)
+			world.position_trace_ids[i] = native->ragdoll->GetBodyID(int(i));
+		trace->mTarget = world.position_trace_ids[body];
+		world.position_trace = std::move(trace);
+		world.position_trace_stamp = stamp;
+		world.position_trace_owner = owner;
+		world.position_trace_body = body;
+		world.position_trace_environment = environment;
+		world.position_trace_environment_id = environment_id;
+		world.position_trace_step = 0;
+		world.position_trace_pending = true;
+		return DS::Ready;
+	}
+
+	RagdollObservationStatus CaptureDiagnosticRagdollPositionTrace(const Scene& scene, Entity owner,
+		const RagdollObservationStamp& stamp, RagdollPositionTrace& output)
+	{
+		using Status = RagdollObservationStatus;
+		const auto expected = stamp;
+		output = {};
+		const auto* h = scene.humanoids.GetComponent(owner);
+		if (!h) return Status::MissingHumanoid;
+		if (!DiagnosticControlsClear(*h)) return Status::Disabled;
+		if (!h->diagnostic_ragdoll) return Status::NotAllocated;
+		const auto& native = *static_cast<const jolt::Ragdoll*>(h->diagnostic_ragdoll.get());
+		if (!scene.physics_scene || native.physics_scene.get() != scene.physics_scene.get()) return Status::SceneMismatch;
+		const auto& world = *static_cast<PhysicsScene*>(scene.physics_scene.get());
+		if (native.observation_generation != expected.generation || world.observation_reset_revision != expected.reset_revision ||
+			world.position_trace_owner != owner || world.position_trace_stamp.generation != expected.generation ||
+			world.position_trace_stamp.reset_revision != expected.reset_revision)
+			return Status::StaleStamp;
+		if (world.position_trace_pending || !world.position_trace || !native.state_active ||
+			world.observation_last_step_errors || world.position_trace_step != world.observation_step)
+			return Status::Incomplete;
+		const auto& trace = *world.position_trace;
+		if (!trace.mCount || trace.mOverflow || trace.mUnsupportedLargeIsland) return Status::Incomplete;
+		auto index = [&](BodyID id) -> int {
+			if (id.IsInvalid()) return -1;
+			for (size_t i = 0; i < world.position_trace_ids.size(); ++i)
+				if (id == world.position_trace_ids[i]) return int(i);
+			return id == world.position_trace_environment_id ? int(ragdoll_observation_body_count) : -1;
+		};
+		RagdollPositionTrace result;
+		result.stamp = expected;
+		result.simulation_step = world.position_trace_step;
+		result.target_body = world.position_trace_body;
+		result.environment = world.position_trace_environment;
+		result.samples.reserve(trace.mCount);
+		for (uint32_t i = 0; i < trace.mCount; ++i)
+		{
+			const auto& src = trace.mSamples[i];
+			RagdollPositionSample dst;
+			switch (src.mPhase)
+			{
+			case DMOPositionPhase::Integrate: dst.phase = RagdollPositionPhase::Integrate; break;
+			case DMOPositionPhase::IterationBegin: dst.phase = RagdollPositionPhase::IterationBegin; break;
+			case DMOPositionPhase::Joint: dst.phase = RagdollPositionPhase::Joint; break;
+			case DMOPositionPhase::Contact: dst.phase = RagdollPositionPhase::Contact; break;
+			case DMOPositionPhase::IterationEnd: dst.phase = RagdollPositionPhase::IterationEnd; break;
+			}
+			dst.iteration = src.mIteration; dst.detail = src.mDetail;
+			dst.body1 = index(src.mBody1); dst.body2 = index(src.mBody2);
+			dst.target_is_body1 = src.mTargetIsBody1; dst.applied = src.mApplied; dst.deferred_ccd = src.mDeferredCCD;
+			dst.before = {cast(Vec3(src.mBefore)), cast(src.mRotationBefore)};
+			dst.after = {cast(Vec3(src.mAfter)), cast(src.mRotationAfter)};
+			dst.normal = cast(src.mNormal); dst.point1 = cast(Vec3(src.mPoint1)); dst.point2 = cast(Vec3(src.mPoint2));
+			dst.lever1 = cast(src.mLever1); dst.lever2 = cast(src.mLever2);
+			dst.raw_separation = src.mRawSeparation; dst.clamped_separation = src.mClampedSeparation;
+			dst.effective_mass = src.mEffectiveMass; dst.position_lambda = src.mPositionLambda;
+			if (!FiniteObservation(dst.before) || !FiniteObservation(dst.after) ||
+				!FiniteObservation(dst.normal) || !FiniteObservation(dst.point1) || !FiniteObservation(dst.point2) ||
+				!FiniteObservation(dst.lever1) || !FiniteObservation(dst.lever2) ||
+				!std::isfinite(dst.raw_separation) || !std::isfinite(dst.clamped_separation) ||
+				!std::isfinite(dst.effective_mass) || !std::isfinite(dst.position_lambda))
+				return Status::InvalidData;
+			result.samples.push_back(dst);
+		}
+		output = std::move(result);
+		return Status::Ready;
 	}
 
 	bool SetRagdollTrialTiming(Scene& scene, bool enabled)

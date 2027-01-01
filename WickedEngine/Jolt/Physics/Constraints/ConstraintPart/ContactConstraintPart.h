@@ -32,6 +32,9 @@ public:
 		mTotalLambda = inLambda;
 	}
 
+	/// DMO read-only position trace.
+	inline float GetDMOEffectiveMass() const { return mEffectiveMass; }
+
 	/// Return lagrange multiplier
 	inline float				GetTotalLambda() const
 	{
