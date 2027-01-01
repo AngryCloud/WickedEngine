@@ -2502,6 +2502,7 @@ namespace wi::scene
 		XMFLOAT4 lookAtDeltaRotationState_LeftEye = XMFLOAT4(0, 0, 0, 1);
 		XMFLOAT4 lookAtDeltaRotationState_RightEye = XMFLOAT4(0, 0, 0, 1);
 		wi::allocator::shared_ptr<void> ragdoll; // physics system implementation-specific object
+		wi::allocator::shared_ptr<void> diagnostic_ragdoll; // runtime only; never consumed by stock pose/activation paths
 		float default_facing = 0; // 0 = not yet computed, otherwise Z direction
 		float knee_bending = 0; // 0 = not yet computed, otherwise Z direction
 

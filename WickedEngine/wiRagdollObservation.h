@@ -77,6 +77,7 @@ namespace wi::physics
 		uint8_t parent_body = 0, child_body = 0; // indices in this snapshot only
 		RagdollObservedJoint kind = RagdollObservedJoint::Hinge;
 		bool enabled = false;
+		uint32_t velocity_steps_override = 0, position_steps_override = 0;
 		RagdollObservedConstraintFrame parent_com_from_joint, child_com_from_joint;
 		XMFLOAT3 world_anchor_parent = {}, world_anchor_child = {};
 		float anchor_gap_m = 0;
@@ -100,6 +101,7 @@ namespace wi::physics
 		uint32_t last_step_errors = 0;
 		float creation_scale = 0;
 		bool physics_enabled = false, simulation_enabled = false;
+		bool diagnostic_recipe = false;
 		bool full_active = false, partial_active = false, presentation_only = false, hierarchy_detached = false;
 		std::array<RagdollObservedBody, ragdoll_observation_body_count> bodies = {};
 		std::array<RagdollObservedConstraint, ragdoll_observation_joint_count> joints = {};
