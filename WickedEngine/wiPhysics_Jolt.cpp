@@ -1,4 +1,5 @@
 #include "wiPhysics.h"
+#include "wiRagdollObservation.h"
 
 #include "wiScene.h"
 #include "wiProfiler.h"
@@ -32,6 +33,7 @@
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyLockMulti.h>
 #include <Jolt/Physics/Body/BodyActivationListener.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/SoftBody/SoftBodySharedSettings.h>
@@ -172,6 +174,7 @@ namespace wi::physics
 			return ret;
 		}
 
+		static std::atomic<uint64_t> ragdollObservationGeneration{1};
 		static std::atomic<uint32_t> collisionGroupID{}; // generate unique collision group for each ragdoll to enable collision between them
 
 		enum Layers : ObjectLayer
@@ -275,6 +278,9 @@ namespace wi::physics
 			ObjectVsBroadPhaseLayerFilterImpl object_vs_broadphase_layer_filter;
 			ObjectLayerPairFilterImpl object_vs_object_layer_filter;
 			PhysicsShapeCache physics_shape_cache;
+			uint64_t observation_step = 0;
+			uint64_t observation_reset_revision = 0;
+			uint32_t observation_last_step_errors = 0;
 			float accumulator = 0;
 			float alpha = 0;
 			bool activate_all_rigid_bodies = false;
@@ -1359,6 +1365,7 @@ namespace wi::physics
 			bool partial_active = false;
 			bool presentation_only = false;
 			bool hierarchy_detached = false;
+			uint64_t observation_generation = ragdollObservationGeneration.fetch_add(1, std::memory_order_relaxed);
 			float scale = 1;
 			Vec3 prev_capsule_position[BODYPART_COUNT] = {};
 			Quat prev_capsule_rotation[BODYPART_COUNT] = {};
@@ -3158,7 +3165,8 @@ namespace wi::physics
 					wi::jobsystem::Wait(ctx);
 				}
 
-				physics_scene.physics_system.Update(TIMESTEP, COLLISION_STEPS, &temp_allocator, &job_system);
+				physics_scene.observation_last_step_errors = uint32_t(physics_scene.physics_system.Update(TIMESTEP, COLLISION_STEPS, &temp_allocator, &job_system));
+				++physics_scene.observation_step;
 				physics_scene.accumulator = next_accumulator;
 			}
 			physics_scene.alpha = physics_scene.accumulator / TIMESTEP;
@@ -4081,6 +4089,7 @@ namespace wi::physics
 	void ResetPhysicsObjects(Scene& scene)
 	{
 		PhysicsScene& physics_scene = *(PhysicsScene*)scene.physics_scene.get();
+		++physics_scene.observation_reset_revision;
 		BodyInterface& body_interface = physics_scene.physics_system.GetBodyInterfaceNoLock();
 		BodyIDVector bodies;
 		physics_scene.physics_system.GetBodies(bodies);
@@ -4193,6 +4202,329 @@ namespace wi::physics
 	void SetRagdollGhostMode(wi::scene::HumanoidComponent& humanoid, bool value)
 	{
 		SetGhostMode(humanoid, value);
+	}
+
+	// Observation helpers are kept inside the physics implementation. The
+	// public snapshot is plain copied data, not a way into the Jolt world.
+	namespace
+	{
+		RagdollObservedTransform ObserveTransform(const Mat44& m)
+		{
+			return {cast(m.GetTranslation()), cast(m.GetQuaternion().Normalized())};
+		}
+		bool FiniteObservation(const XMFLOAT3& v)
+		{
+			return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+		}
+		bool FiniteObservation(const XMFLOAT4& q)
+		{
+			const float n = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+			return std::isfinite(n) && std::abs(n - 1.0f) < 0.001f;
+		}
+		bool FiniteObservation(const RagdollObservedTransform& t)
+		{
+			return FiniteObservation(t.position) && FiniteObservation(t.rotation);
+		}
+		RagdollObservedConstraintFrame ObserveConstraintFrame(const Mat44& m)
+		{
+			RagdollObservedConstraintFrame result;
+			const Vec3 x = m.GetAxisX(), y = m.GetAxisY(), z = m.GetAxisZ();
+			result.position = cast(m.GetTranslation());
+			result.axis_x = cast(x); result.axis_y = cast(y); result.axis_z = cast(z);
+			constexpr float tolerance = 0.0002f;
+			result.rigid_basis =
+				std::abs(x.LengthSq() - 1) < tolerance && std::abs(y.LengthSq() - 1) < tolerance &&
+				std::abs(z.LengthSq() - 1) < tolerance && std::abs(x.Dot(y)) < tolerance &&
+				std::abs(x.Dot(z)) < tolerance && std::abs(y.Dot(z)) < tolerance &&
+				(x.Cross(y) - z).LengthSq() < tolerance * tolerance;
+			if (result.rigid_basis) result.rotation = cast(m.GetQuaternion().Normalized());
+			return result;
+		}
+		RagdollObservedConstraintFrame ObserveSwingFrame(QuatArg q, Vec3Arg point)
+		{
+			// The native SwingTwist getter constructs a rotation matrix via
+			// Mat44::sRotation(q), which asserts on a non-unit quaternion in
+			// debug. Legacy shoulder settings can produce exactly that. Copy
+			// the raw stored q and use the same column formula without
+			// normalizing it (or invoking an assertion from observation).
+			Mat44 m;
+			if (q.IsNormalized())
+				m = Mat44::sRotationTranslation(q, point);
+			else
+			{
+				const float x = q.GetX(), y = q.GetY(), z = q.GetZ(), w = q.GetW();
+				const float tx = x + x, ty = y + y, tz = z + z;
+				m = Mat44(
+					Vec4((1.0f-ty*y)-tz*z, tx*y+tz*w, tx*z-ty*w, 0),
+					Vec4(tx*y-tz*w, (1.0f-tz*z)-tx*x, ty*z+tx*w, 0),
+					Vec4(tx*z+ty*w, ty*z-tx*w, (1.0f-tx*x)-ty*y, 0),
+					Vec4(point, 1));
+			}
+			auto result = ObserveConstraintFrame(m);
+			result.has_native_quaternion = true;
+			result.native_quaternion = cast(q);
+			if (!q.IsNormalized())
+			{
+				result.rigid_basis = false;
+				result.rotation = { 0, 0, 0, 1 };
+			}
+			return result;
+		}
+		bool FiniteObservation(const RagdollObservedConstraintFrame& f)
+		{
+			return FiniteObservation(f.position) && FiniteObservation(f.axis_x) &&
+				FiniteObservation(f.axis_y) && FiniteObservation(f.axis_z) &&
+				(!f.rigid_basis || FiniteObservation(f.rotation)) &&
+				(!f.has_native_quaternion || (std::isfinite(f.native_quaternion.x) &&
+				std::isfinite(f.native_quaternion.y) && std::isfinite(f.native_quaternion.z) && std::isfinite(f.native_quaternion.w)));
+		}
+		bool ObserveShape(const Shape* shape, RagdollObservedBody& out)
+		{
+			Mat44 body_from_shape = Mat44::sIdentity();
+			// Stock uses RotatedTranslatedShape. OffsetCenterOfMass preserves
+			// the shape's origin; the outer shape COM is read independently.
+			for (int depth = 0; shape != nullptr && depth < 8; ++depth)
+			{
+				switch (shape->GetSubType())
+				{
+				case EShapeSubType::RotatedTranslated:
+				{
+					const auto* decorated = static_cast<const RotatedTranslatedShape*>(shape);
+					body_from_shape = body_from_shape * Mat44::sRotationTranslation(decorated->GetRotation(), decorated->GetPosition());
+					shape = decorated->GetInnerShape();
+					continue;
+				}
+				case EShapeSubType::OffsetCenterOfMass:
+					shape = static_cast<const OffsetCenterOfMassShape*>(shape)->GetInnerShape();
+					continue;
+				case EShapeSubType::Capsule:
+				{
+					const auto* capsule = static_cast<const CapsuleShape*>(shape);
+					out.shape = RagdollObservedShape::Capsule;
+					out.radius = capsule->GetRadius();
+					out.half_cylinder = capsule->GetHalfHeightOfCylinder();
+					break;
+				}
+				case EShapeSubType::Box:
+				{
+					const auto* box = static_cast<const BoxShape*>(shape);
+					out.shape = RagdollObservedShape::Box;
+					out.half_extents = cast(box->GetHalfExtent());
+					out.convex_radius = box->GetConvexRadius();
+					break;
+				}
+				case EShapeSubType::Sphere:
+					out.shape = RagdollObservedShape::Sphere;
+					out.radius = static_cast<const SphereShape*>(shape)->GetRadius();
+					break;
+				default:
+					return false; // never approximate compound/scaled/unknown shapes
+				}
+				out.body_from_shape = ObserveTransform(body_from_shape);
+				return true;
+			}
+			return false;
+		}
+		RagdollObservedMotor ObserveMotor(EMotorState state)
+		{
+			switch (state)
+			{
+			case EMotorState::Velocity: return RagdollObservedMotor::Velocity;
+			case EMotorState::Position: return RagdollObservedMotor::Position;
+			case EMotorState::PositionAndVelocity: return RagdollObservedMotor::PositionAndVelocity;
+			case EMotorState::Off: return RagdollObservedMotor::Off;
+			default: return RagdollObservedMotor::Unknown;
+			}
+		}
+	}
+	RagdollObservationStatus CaptureRagdollObservation(const Scene& scene, Entity humanoid_entity,
+		RagdollObservation& output, const RagdollObservationStamp* expected)
+	{
+		using Status = RagdollObservationStatus;
+		// Copy first so callers may reuse their previous snapshot as expected.
+		const auto expected_stamp = expected ? *expected : RagdollObservationStamp{};
+		output = {};
+		const auto* humanoid = scene.humanoids.GetComponent(humanoid_entity);
+		if (humanoid == nullptr) return Status::MissingHumanoid;
+		if (humanoid->IsRagdollDisabled()) return Status::Disabled;
+		if (humanoid->ragdoll == nullptr) return Status::NotAllocated;
+		const auto& native = *static_cast<const jolt::Ragdoll*>(humanoid->ragdoll.get());
+		if (!scene.physics_scene || native.physics_scene.get() != scene.physics_scene.get())
+			return Status::SceneMismatch;
+		auto& physics_scene = *static_cast<PhysicsScene*>(scene.physics_scene.get());
+		const RagdollObservationStamp stamp{native.observation_generation, physics_scene.observation_reset_revision};
+		if (expected && (expected_stamp.generation != stamp.generation || expected_stamp.reset_revision != stamp.reset_revision))
+			return Status::StaleStamp;
+		static_assert(jolt::Ragdoll::BODYPART_COUNT == ragdoll_observation_body_count);
+		constexpr int count = jolt::Ragdoll::BODYPART_COUNT;
+		if (!native.ragdoll || native.ragdoll->GetBodyCount() != count ||
+			native.ragdoll->GetConstraintCount() != ragdoll_observation_joint_count ||
+			native.skeleton.GetJointCount() != count || native.settings.mParts.size() != count)
+			return Status::Incomplete;
+
+		RagdollObservation result;
+		result.humanoid = humanoid_entity;
+		result.stamp = stamp;
+		result.simulation_step = physics_scene.observation_step;
+		result.last_step_errors = physics_scene.observation_last_step_errors;
+		result.creation_scale = native.scale;
+		result.physics_enabled = IsEnabled();
+		result.simulation_enabled = IsSimulationEnabled();
+		result.full_active = native.state_active;
+		result.partial_active = native.partial_active;
+		result.presentation_only = native.presentation_only;
+		result.hierarchy_detached = native.hierarchy_detached;
+		if (!std::isfinite(result.creation_scale) || result.creation_scale <= 0) return Status::InvalidData;
+
+		// Gather all body locks together. Constraint state is read only under
+		// the documented synchronized scene-owner call contract.
+		const auto& ids = native.ragdoll->GetBodyIDs();
+		BodyLockMultiRead locks(physics_scene.physics_system.GetBodyLockInterface(), ids.data(), count);
+		for (int i = 0; i < count; ++i)
+		{
+			const auto& rb = native.rigidbodies[i];
+			const Body* body = locks.GetBody(i);
+			const size_t semantic = size_t(rb.humanoid_bone);
+			if (body == nullptr || !body->IsInBroadPhase() || rb.bodyID != ids[i] ||
+				body->GetUserData() != (uint64_t)&rb || rb.humanoid_ragdoll_entity != humanoid_entity ||
+				semantic >= size_t(HumanoidComponent::HumanoidBone::Count) ||
+				humanoid->bones[semantic] != rb.entity || !scene.transforms.Contains(rb.entity))
+				return Status::Incomplete;
+			auto& b = result.bodies[i];
+			b.semantic_bone = rb.humanoid_bone;
+			b.driver_entity = rb.entity;
+			const Mat44 world_from_body = body->GetWorldTransform();
+			const Mat44 body_from_bone = rb.additionalTransformInverse * rb.restBasis;
+			b.world_from_body = ObserveTransform(world_from_body);
+			b.world_from_com = ObserveTransform(body->GetCenterOfMassTransform());
+			b.body_from_bone = ObserveTransform(body_from_bone);
+			b.world_from_bone = ObserveTransform(world_from_body * body_from_bone);
+			const Shape* shape = body->GetShape();
+			if (!shape || !ObserveShape(shape, b)) return Status::UnsupportedShape;
+			b.com_in_body = cast(shape->GetCenterOfMass());
+			switch (body->GetMotionType())
+			{
+			case EMotionType::Dynamic: b.motion = RagdollObservedMotion::Dynamic; break;
+			case EMotionType::Kinematic: b.motion = RagdollObservedMotion::Kinematic; break;
+			default: b.motion = RagdollObservedMotion::Static; break;
+			}
+			b.active = body->IsActive();
+			b.linear_velocity = cast(body->GetLinearVelocity());
+			b.angular_velocity = cast(body->GetAngularVelocity());
+			b.configured_mass_kg = native.settings.mParts[i].mMassPropertiesOverride.mMass;
+			if (!body->IsStatic())
+			{
+				const auto* mp = body->GetMotionProperties();
+				b.linear_damping = mp->GetLinearDamping();
+				b.angular_damping = mp->GetAngularDamping();
+				if (body->IsDynamic())
+				{
+					b.has_dynamic_mass = true;
+					b.inverse_mass = mp->GetInverseMass();
+					b.inverse_inertia_diagonal = cast(mp->GetInverseInertiaDiagonal());
+					b.inertia_rotation = cast(mp->GetInertiaRotation());
+				}
+			}
+			b.object_layer = body->GetObjectLayer();
+			b.collision_group = body->GetCollisionGroup().GetGroupID();
+			b.collision_subgroup = body->GetCollisionGroup().GetSubGroupID();
+			for (int j = 0; j < count; ++j)
+			{
+				const Body* other = locks.GetBody(j);
+				if (!other) return Status::Incomplete;
+				if (i != j && physics_scene.object_vs_object_layer_filter.ShouldCollide(body->GetObjectLayer(), other->GetObjectLayer()) &&
+					body->GetCollisionGroup().CanCollide(other->GetCollisionGroup()))
+					b.self_collision_allowed_mask |= uint16_t(1u << j);
+			}
+			if (!FiniteObservation(b.world_from_body) || !FiniteObservation(b.world_from_com) ||
+				!FiniteObservation(b.body_from_bone) || !FiniteObservation(b.world_from_bone) ||
+				!FiniteObservation(b.body_from_shape) || !FiniteObservation(b.com_in_body) ||
+				!FiniteObservation(b.linear_velocity) || !FiniteObservation(b.angular_velocity) ||
+				!std::isfinite(b.configured_mass_kg) || b.configured_mass_kg <= 0 ||
+				!std::isfinite(b.radius) || !std::isfinite(b.half_cylinder) || !FiniteObservation(b.half_extents) ||
+				!std::isfinite(b.convex_radius) || !std::isfinite(b.linear_damping) || !std::isfinite(b.angular_damping) ||
+				(b.has_dynamic_mass && (!std::isfinite(b.inverse_mass) || !FiniteObservation(b.inverse_inertia_diagonal) ||
+				!FiniteObservation(b.inertia_rotation)))) return Status::InvalidData;
+		}
+		for (int child = 1; child < count; ++child)
+		{
+			const int parent = native.skeleton.GetJoint(child).mParentJointIndex;
+			const int index = native.settings.GetConstraintIndexForBodyIndex(child);
+			if (parent < 0 || parent >= child || index < 0 || index >= int(native.ragdoll->GetConstraintCount()))
+				return Status::Incomplete;
+			const auto* c = native.ragdoll->GetConstraint(index);
+			if (!c || c->GetBody1() != locks.GetBody(parent) || c->GetBody2() != locks.GetBody(child))
+				return Status::Incomplete;
+			auto& j = result.joints[child-1];
+			j.parent_body = uint8_t(parent);
+			j.child_body = uint8_t(child);
+			j.enabled = c->GetEnabled();
+			// Jolt TwoBodyConstraint frames are COM-relative, even if the
+			// original settings constructed them in world space.
+			if (c->GetSubType() == EConstraintSubType::Hinge)
+			{
+				j.parent_com_from_joint = ObserveConstraintFrame(c->GetConstraintToBody1Matrix());
+				j.child_com_from_joint = ObserveConstraintFrame(c->GetConstraintToBody2Matrix());
+			}
+			else if (c->GetSubType() == EConstraintSubType::SwingTwist)
+			{
+				const auto* swing = static_cast<const SwingTwistConstraint*>(c);
+				j.parent_com_from_joint = ObserveSwingFrame(swing->GetConstraintToBody1(), swing->GetLocalSpacePosition1());
+				j.child_com_from_joint = ObserveSwingFrame(swing->GetConstraintToBody2(), swing->GetLocalSpacePosition2());
+			}
+			else return Status::UnsupportedConstraint;
+			const Vec3 a = c->GetBody1()->GetCenterOfMassTransform() * cast(j.parent_com_from_joint.position);
+			const Vec3 b = c->GetBody2()->GetCenterOfMassTransform() * cast(j.child_com_from_joint.position);
+			j.world_anchor_parent = cast(a);
+			j.world_anchor_child = cast(b);
+			j.anchor_gap_m = (a - b).Length();
+			j.has_relative_rotation = j.parent_com_from_joint.rigid_basis && j.child_com_from_joint.rigid_basis;
+			if (j.has_relative_rotation)
+			{
+				// Use the two verified rigid local rotations, not a quaternion
+				// extracted from a potentially non-rigid legacy matrix.
+				const Quat qa = c->GetBody1()->GetRotation() * cast(j.parent_com_from_joint.rotation);
+				const Quat qb = c->GetBody2()->GetRotation() * cast(j.child_com_from_joint.rotation);
+				j.relative_rotation = cast((qa.Conjugated() * qb).Normalized());
+			}
+			switch (c->GetSubType())
+			{
+			case EConstraintSubType::Hinge:
+			{
+				const auto* hinge = static_cast<const HingeConstraint*>(c);
+				j.kind = RagdollObservedJoint::Hinge;
+				j.hinge_has_limits = hinge->HasLimits();
+				j.hinge_angle = hinge->GetCurrentAngle();
+				j.hinge_min = hinge->GetLimitsMin(); j.hinge_max = hinge->GetLimitsMax();
+				j.max_friction_torque = hinge->GetMaxFrictionTorque();
+				j.hinge_motor = ObserveMotor(hinge->GetMotorState());
+				break;
+			}
+			case EConstraintSubType::SwingTwist:
+			{
+				const auto* swing = static_cast<const SwingTwistConstraint*>(c);
+				j.kind = RagdollObservedJoint::SwingTwist;
+				if (j.has_relative_rotation) j.relative_rotation = cast(swing->GetRotationInConstraintSpace().Normalized());
+				j.twist_min = swing->GetTwistMinAngle(); j.twist_max = swing->GetTwistMaxAngle();
+				j.normal_half_cone = swing->GetNormalHalfConeAngle(); j.plane_half_cone = swing->GetPlaneHalfConeAngle();
+				j.max_friction_torque = swing->GetMaxFrictionTorque();
+				j.twist_motor = ObserveMotor(swing->GetTwistMotorState());
+				j.swing_motor = ObserveMotor(swing->GetSwingMotorState());
+				break;
+			}
+			default:
+				return Status::UnsupportedConstraint;
+			}
+			if (!FiniteObservation(j.parent_com_from_joint) || !FiniteObservation(j.child_com_from_joint) ||
+				!FiniteObservation(j.world_anchor_parent) || !FiniteObservation(j.world_anchor_child) ||
+				(j.has_relative_rotation && !FiniteObservation(j.relative_rotation)) || !std::isfinite(j.anchor_gap_m) ||
+				!std::isfinite(j.hinge_angle) || !std::isfinite(j.hinge_min) || !std::isfinite(j.hinge_max) ||
+				!std::isfinite(j.twist_min) || !std::isfinite(j.twist_max) ||
+				!std::isfinite(j.normal_half_cone) || !std::isfinite(j.plane_half_cone) ||
+				!std::isfinite(j.max_friction_torque)) return Status::InvalidData;
+		}
+		output = result;
+		return Status::Ready;
 	}
 
 	template <class CollectorType>
