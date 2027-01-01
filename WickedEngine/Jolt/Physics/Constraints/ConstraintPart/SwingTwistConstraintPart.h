@@ -15,6 +15,7 @@ enum class ESwingType : uint8
 {
 	Cone,						///< Swing is limited by a cone shape, note that this cone starts to deform for larger swing angles. Cone limits only support limits that are symmetric around 0.
 	Pyramid,					///< Swing is limited by a pyramid shape, note that this pyramid starts to deform for larger swing angles.
+	DirectionalTangentCone,		///< DMO: quadrant-dependent ellipse in swing tangent-half-angle space.
 };
 
 /// Quaternion based constraint that decomposes the rotation in constraint space in swing and twist: q = q_swing * q_twist
@@ -70,6 +71,17 @@ public:
 		mSwingYHalfMaxAngle = half_swing.GetY();
 		mSwingZHalfMinAngle = half_swing.GetZ();
 		mSwingZHalfMaxAngle = half_swing.GetW();
+		// The opt-in DMO cone uses quadrant tangent magnitudes.
+		if (mSwingType == ESwingType::DirectionalTangentCone)
+		{
+			JPH_ASSERT(inSwingYMinAngle <= 0 && inSwingYMaxAngle >= 0 && inSwingZMinAngle <= 0 && inSwingZMaxAngle >= 0);
+			JPH_ASSERT(inSwingYMinAngle > -JPH_PI && inSwingYMaxAngle < JPH_PI && inSwingZMinAngle > -JPH_PI && inSwingZMaxAngle < JPH_PI);
+			mTanSwingYNegative = tan(-mSwingYHalfMinAngle);
+			mTanSwingYPositive = tan(mSwingYHalfMaxAngle);
+			mTanSwingZNegative = tan(-mSwingZHalfMinAngle);
+			mTanSwingZPositive = tan(mSwingZHalfMaxAngle);
+		}
+
 
 		// Store axis flags which are used at runtime to quickly decided which constraints to apply
 		mRotationFlags = 0;
@@ -204,7 +216,7 @@ public:
 			if (delta_min > 0.0f || delta_max > 0.0f)
 			{
 				// Pick the twist that corresponds to the smallest delta
-				if (sDistanceToMinShorter(delta_min, delta_max))
+				if (mSwingType == ESwingType::DirectionalTangentCone? delta_min > 0.0f : sDistanceToMinShorter(delta_min, delta_max))
 				{
 					ioTwist = Quat(mSinTwistHalfMinAngle, 0, 0, mCosTwistHalfMinAngle);
 					outClampedAxis |= cClampedTwistMin;
@@ -218,7 +230,31 @@ public:
 		}
 
 		// Clamp swing
-		if (mRotationFlags & SwingYLocked)
+		if (mSwingType == ESwingType::DirectionalTangentCone)
+		{
+			// DMO: in each quadrant (y/w / tan(Y/2))^2 +
+			// (z/w / tan(Z/2))^2 <= 1. Radial projection is the
+			// portable anatomy policy, not Jolt's sin-space cone or the
+			// rectangular tangent-space pyramid. Work before dividing by w
+			// so a 180-degree off-axis swing stays finite.
+			float y = ioSwing.GetY(), z = ioSwing.GetZ();
+			const float y_limit = y < 0? mTanSwingYNegative : mTanSwingYPositive;
+			const float z_limit = z < 0? mTanSwingZNegative : mTanSwingZPositive;
+			const bool locked_component = (y_limit <= 0 && y != 0) || (z_limit <= 0 && z != 0);
+			if (y_limit <= 0) y = 0;
+			if (z_limit <= 0) z = 0;
+			const double ny = y_limit > 0? double(y) / y_limit : 0;
+			const double nz = z_limit > 0? double(z) / z_limit : 0;
+			const double ellipse = sqrt(ny * ny + nz * nz);
+			const double w = ioSwing.GetW();
+			if (locked_component || ellipse > w)
+			{
+				const double divisor = ellipse > w? ellipse : w;
+				ioSwing = divisor > 1.0e-12? Quat(0, float(y / divisor), float(z / divisor), 1).Normalized() : Quat::sIdentity();
+				outClampedAxis |= cClampedSwingYMin | cClampedSwingYMax | cClampedSwingZMin | cClampedSwingZMax;
+			}
+		}
+		else if (mRotationFlags & SwingYLocked)
 		{
 			if (mRotationFlags & SwingZLocked)
 			{
@@ -329,6 +365,37 @@ public:
 		JPH_ASSERT(ioTwist.IsNormalized());
 	}
 
+	/// DMO's directional mode uses a canonical hemisphere and neutral twist
+	/// at the off-axis 180-degree singularity (no history-dependent target).
+	/// Keep the original decomposition for all stock constraint types.
+	void						Decompose(QuatArg inRotation, Quat &outSwing, Quat &outTwist) const
+	{
+		if (mSwingType != ESwingType::DirectionalTangentCone)
+		{
+			inRotation.GetSwingTwist(outSwing, outTwist);
+			return;
+		}
+		Quat q = inRotation;
+		if (q.GetW() < 0 || (q.GetW() == 0 && (q.GetX() < 0 || (q.GetX() == 0 && (q.GetY() < 0 || (q.GetY() == 0 && q.GetZ() < 0))))))
+			q = -q;
+		if (Square(q.GetW()) + Square(q.GetX()) <= 1.0e-12f)
+		{
+			outSwing = Quat(0, q.GetY(), q.GetZ(), q.GetW()).Normalized();
+			outTwist = Quat::sIdentity();
+		}
+		else
+			q.GetSwingTwist(outSwing, outTwist);
+	}
+
+	/// Sample the directional cone rim for diagnostic drawing only.
+	Quat						GetDirectionalSwingBoundary(float inAngle) const
+	{
+		float y = cos(inAngle), z = sin(inAngle);
+		y *= y < 0? mTanSwingYNegative : mTanSwingYPositive;
+		z *= z < 0? mTanSwingZNegative : mTanSwingZPositive;
+		return Quat(0, y, z, 1).Normalized();
+	}
+
 	/// Calculate properties used during the functions below
 	/// @param inBody1 The first body that this constraint is attached to
 	/// @param inBody2 The second body that this constraint is attached to
@@ -338,7 +405,7 @@ public:
 	{
 		// Decompose into swing and twist
 		Quat q_swing, q_twist;
-		inConstraintRotation.GetSwingTwist(q_swing, q_twist);
+		Decompose(inConstraintRotation, q_swing, q_twist);
 
 		// Clamp against joint limits
 		Quat q_clamped_swing = q_swing, q_clamped_twist = q_twist;
@@ -493,7 +560,7 @@ public:
 	inline bool					SolvePositionConstraint(Body &ioBody1, Body &ioBody2, QuatArg inConstraintRotation, QuatArg inConstraintToBody1, QuatArg inConstraintToBody2, float inBaumgarte) const
 	{
 		Quat q_swing, q_twist;
-		inConstraintRotation.GetSwingTwist(q_swing, q_twist);
+		Decompose(inConstraintRotation, q_swing, q_twist);
 
 		uint clamped_axis;
 		ClampSwingTwist(q_swing, q_twist, clamped_axis);
@@ -572,6 +639,10 @@ private:
 	float						mSwingYHalfMaxAngle;
 	float						mSwingZHalfMinAngle;
 	float						mSwingZHalfMaxAngle;
+	float						mTanSwingYNegative = 0;
+	float						mTanSwingYPositive = 0;
+	float						mTanSwingZNegative = 0;
+	float						mTanSwingZPositive = 0;
 	float						mSinSwingYHalfMinAngle;
 	float						mSinSwingYHalfMaxAngle;
 	float						mSinSwingZHalfMinAngle;

@@ -47,6 +47,11 @@ public:
 	///@name Swing rotation limits
 	float						mNormalHalfConeAngle = 0.0f;								///< See image at Detailed Description. Angle in radians.
 	float						mPlaneHalfConeAngle = 0.0f;									///< See image at Detailed Description. Angle in radians.
+	// DMO directional mode ONLY: positive values are the existing cone
+	// fields (+Y plane, +Z normal); these magnitudes encode the negative
+	// sides. Stock cone/pyramid ignores these and keeps the old behavior.
+	float						mNegativeNormalHalfConeAngle = 0.0f;
+	float						mNegativePlaneHalfConeAngle = 0.0f;
 
 	///@name Twist rotation limits
 	float						mTwistMinAngle = 0.0f;										///< See image at Detailed Description. Angle in radians. Should be \f$\in [-\pi, \pi]\f$.
@@ -102,6 +107,9 @@ public:
 	inline Quat					GetConstraintToBody2() const								{ return mConstraintToBody2; }
 
 	///@name Constraint limits
+	inline ESwingType			GetSwingType() const										{ return mSwingTwistConstraintPart.GetSwingType(); }
+	inline float				GetNegativeNormalHalfConeAngle() const						{ return GetSwingType() == ESwingType::DirectionalTangentCone? mNegativeNormalHalfConeAngle : mNormalHalfConeAngle; }
+	inline float				GetNegativePlaneHalfConeAngle() const						{ return GetSwingType() == ESwingType::DirectionalTangentCone? mNegativePlaneHalfConeAngle : mPlaneHalfConeAngle; }
 	inline float				GetNormalHalfConeAngle() const								{ return mNormalHalfConeAngle; }
 	inline void					SetNormalHalfConeAngle(float inAngle)						{ mNormalHalfConeAngle = inAngle; UpdateLimits(); }
 	inline float				GetPlaneHalfConeAngle() const								{ return mPlaneHalfConeAngle; }
@@ -172,6 +180,8 @@ private:
 	// Limits
 	float						mNormalHalfConeAngle;
 	float						mPlaneHalfConeAngle;
+	float						mNegativeNormalHalfConeAngle;
+	float						mNegativePlaneHalfConeAngle;
 	float						mTwistMinAngle;
 	float						mTwistMaxAngle;
 

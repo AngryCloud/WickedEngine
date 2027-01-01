@@ -337,7 +337,7 @@ void SixDOFConstraint::SetMotorState(EAxis inAxis, EMotorState inState)
 void SixDOFConstraint::SetTargetOrientationCS(QuatArg inOrientation)
 {
 	Quat q_swing, q_twist;
-	inOrientation.GetSwingTwist(q_swing, q_twist);
+	mSwingTwistConstraintPart.Decompose(inOrientation, q_swing, q_twist);
 
 	uint clamped_axis;
 	mSwingTwistConstraintPart.ClampSwingTwist(q_swing, q_twist, clamped_axis);
@@ -845,7 +845,21 @@ void SixDOFConstraint::DrawConstraintLimits(DebugRenderer *inRenderer) const
 	RMat44 constraint_body1_to_world = RMat44::sRotationTranslation(mBody1->GetRotation() * mConstraintToBody1, mBody1->GetCenterOfMassTransform() * mLocalSpacePosition1);
 
 	// Draw limits
-	if (mSwingTwistConstraintPart.GetSwingType() == ESwingType::Pyramid)
+	if (mSwingTwistConstraintPart.GetSwingType() == ESwingType::DirectionalTangentCone)
+	{
+		// Draw the actual quadrant-dependent rim, not symmetric cone bounds.
+		RVec3 center = constraint_body1_to_world.GetTranslation();
+		RVec3 prev = center + mDrawConstraintSize * constraint_body1_to_world.Multiply3x3(mSwingTwistConstraintPart.GetDirectionalSwingBoundary(0).RotateAxisX());
+		for (int i = 1; i <= 64; ++i)
+		{
+			RVec3 next = center + mDrawConstraintSize * constraint_body1_to_world.Multiply3x3(mSwingTwistConstraintPart.GetDirectionalSwingBoundary(2.0f * JPH_PI * i / 64).RotateAxisX());
+			inRenderer->DrawLine(prev, next, Color::sGreen);
+			if ((i % 16) == 0)
+				inRenderer->DrawLine(center, next, Color::sGreen);
+			prev = next;
+		}
+	}
+	else if (mSwingTwistConstraintPart.GetSwingType() == ESwingType::Pyramid)
 		inRenderer->DrawSwingPyramidLimits(constraint_body1_to_world, mLimitMin[EAxis::RotationY], mLimitMax[EAxis::RotationY], mLimitMin[EAxis::RotationZ], mLimitMax[EAxis::RotationZ], mDrawConstraintSize, Color::sGreen, DebugRenderer::ECastShadow::Off);
 	else
 		inRenderer->DrawSwingConeLimits(constraint_body1_to_world, mLimitMax[EAxis::RotationY], mLimitMax[EAxis::RotationZ], mDrawConstraintSize, Color::sGreen, DebugRenderer::ECastShadow::Off);

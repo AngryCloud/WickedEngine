@@ -29,6 +29,8 @@ JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(SwingTwistConstraintSettings)
 	JPH_ADD_ENUM_ATTRIBUTE(SwingTwistConstraintSettings, mSwingType)
 	JPH_ADD_ATTRIBUTE(SwingTwistConstraintSettings, mNormalHalfConeAngle)
 	JPH_ADD_ATTRIBUTE(SwingTwistConstraintSettings, mPlaneHalfConeAngle)
+	JPH_ADD_ATTRIBUTE(SwingTwistConstraintSettings, mNegativeNormalHalfConeAngle)
+	JPH_ADD_ATTRIBUTE(SwingTwistConstraintSettings, mNegativePlaneHalfConeAngle)
 	JPH_ADD_ATTRIBUTE(SwingTwistConstraintSettings, mTwistMinAngle)
 	JPH_ADD_ATTRIBUTE(SwingTwistConstraintSettings, mTwistMaxAngle)
 	JPH_ADD_ATTRIBUTE(SwingTwistConstraintSettings, mMaxFrictionTorque)
@@ -55,6 +57,12 @@ void SwingTwistConstraintSettings::SaveBinaryState(StreamOut &inStream) const
 	inStream.Write(mMaxFrictionTorque);
 	mSwingMotorSettings.SaveBinaryState(inStream);
 	mTwistMotorSettings.SaveBinaryState(inStream);
+	// Existing cone/pyramid streams must remain byte-compatible.
+	if (mSwingType == ESwingType::DirectionalTangentCone)
+	{
+		inStream.Write(mNegativeNormalHalfConeAngle);
+		inStream.Write(mNegativePlaneHalfConeAngle);
+	}
 }
 
 void SwingTwistConstraintSettings::RestoreBinaryState(StreamIn &inStream)
@@ -76,6 +84,11 @@ void SwingTwistConstraintSettings::RestoreBinaryState(StreamIn &inStream)
 	inStream.Read(mMaxFrictionTorque);
 	mSwingMotorSettings.RestoreBinaryState(inStream);
 	mTwistMotorSettings.RestoreBinaryState(inStream);
+	if (mSwingType == ESwingType::DirectionalTangentCone)
+	{
+		inStream.Read(mNegativeNormalHalfConeAngle);
+		inStream.Read(mNegativePlaneHalfConeAngle);
+	}
 }
 
 TwoBodyConstraint *SwingTwistConstraintSettings::Create(Body &inBody1, Body &inBody2) const
@@ -86,13 +99,15 @@ TwoBodyConstraint *SwingTwistConstraintSettings::Create(Body &inBody1, Body &inB
 void SwingTwistConstraint::UpdateLimits()
 {
 	// Pass limits on to swing twist constraint part
-	mSwingTwistConstraintPart.SetLimits(mTwistMinAngle, mTwistMaxAngle, -mPlaneHalfConeAngle, mPlaneHalfConeAngle, -mNormalHalfConeAngle, mNormalHalfConeAngle);
+	mSwingTwistConstraintPart.SetLimits(mTwistMinAngle, mTwistMaxAngle, -GetNegativePlaneHalfConeAngle(), mPlaneHalfConeAngle, -GetNegativeNormalHalfConeAngle(), mNormalHalfConeAngle);
 }
 
 SwingTwistConstraint::SwingTwistConstraint(Body &inBody1, Body &inBody2, const SwingTwistConstraintSettings &inSettings) :
 	TwoBodyConstraint(inBody1, inBody2, inSettings),
 	mNormalHalfConeAngle(inSettings.mNormalHalfConeAngle),
 	mPlaneHalfConeAngle(inSettings.mPlaneHalfConeAngle),
+	mNegativeNormalHalfConeAngle(inSettings.mNegativeNormalHalfConeAngle),
+	mNegativePlaneHalfConeAngle(inSettings.mNegativePlaneHalfConeAngle),
 	mTwistMinAngle(inSettings.mTwistMinAngle),
 	mTwistMaxAngle(inSettings.mTwistMaxAngle),
 	mMaxFrictionTorque(inSettings.mMaxFrictionTorque),
@@ -186,7 +201,7 @@ void SwingTwistConstraint::SetTwistMotorState(EMotorState inState)
 void SwingTwistConstraint::SetTargetOrientationCS(QuatArg inOrientation)
 {
 	Quat q_swing, q_twist;
-	inOrientation.GetSwingTwist(q_swing, q_twist);
+	mSwingTwistConstraintPart.Decompose(inOrientation, q_swing, q_twist);
 
 	uint clamped_axis;
 	mSwingTwistConstraintPart.ClampSwingTwist(q_swing, q_twist, clamped_axis);
@@ -483,7 +498,21 @@ void SwingTwistConstraint::DrawConstraintLimits(DebugRenderer *inRenderer) const
 	RMat44 constraint_to_world = RMat44::sRotationTranslation(mBody1->GetRotation() * mConstraintToBody1, mBody1->GetCenterOfMassTransform() * mLocalSpacePosition1);
 
 	// Draw limits
-	if (mSwingTwistConstraintPart.GetSwingType() == ESwingType::Pyramid)
+	if (GetSwingType() == ESwingType::DirectionalTangentCone)
+	{
+		// Draw the actual quadrant-dependent rim, not symmetric cone bounds.
+		RVec3 center = constraint_to_world.GetTranslation();
+		RVec3 prev = center + mDrawConstraintSize * constraint_to_world.Multiply3x3(mSwingTwistConstraintPart.GetDirectionalSwingBoundary(0).RotateAxisX());
+		for (int i = 1; i <= 64; ++i)
+		{
+			RVec3 next = center + mDrawConstraintSize * constraint_to_world.Multiply3x3(mSwingTwistConstraintPart.GetDirectionalSwingBoundary(2.0f * JPH_PI * i / 64).RotateAxisX());
+			inRenderer->DrawLine(prev, next, Color::sGreen);
+			if ((i % 16) == 0)
+				inRenderer->DrawLine(center, next, Color::sGreen);
+			prev = next;
+		}
+	}
+	else if (mSwingTwistConstraintPart.GetSwingType() == ESwingType::Pyramid)
 		inRenderer->DrawSwingPyramidLimits(constraint_to_world, -mPlaneHalfConeAngle, mPlaneHalfConeAngle, -mNormalHalfConeAngle, mNormalHalfConeAngle, mDrawConstraintSize, Color::sGreen, DebugRenderer::ECastShadow::Off);
 	else
 		inRenderer->DrawSwingConeLimits(constraint_to_world, mPlaneHalfConeAngle, mNormalHalfConeAngle, mDrawConstraintSize, Color::sGreen, DebugRenderer::ECastShadow::Off);
@@ -535,6 +564,8 @@ Ref<ConstraintSettings> SwingTwistConstraint::GetConstraintSettings() const
 	settings->mSwingType = mSwingTwistConstraintPart.GetSwingType();
 	settings->mNormalHalfConeAngle = mNormalHalfConeAngle;
 	settings->mPlaneHalfConeAngle = mPlaneHalfConeAngle;
+	settings->mNegativeNormalHalfConeAngle = mNegativeNormalHalfConeAngle;
+	settings->mNegativePlaneHalfConeAngle = mNegativePlaneHalfConeAngle;
 	settings->mTwistMinAngle = mTwistMinAngle;
 	settings->mTwistMaxAngle = mTwistMaxAngle;
 	settings->mMaxFrictionTorque = mMaxFrictionTorque;

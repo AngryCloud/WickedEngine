@@ -19,6 +19,7 @@ namespace wi::physics
 	enum class RagdollObservedShape : uint8_t { Capsule, Box, Sphere };
 	enum class RagdollObservedMotion : uint8_t { Static, Kinematic, Dynamic };
 	enum class RagdollObservedJoint : uint8_t { Hinge, SwingTwist };
+	enum class RagdollObservedSwing : uint8_t { Cone, Pyramid, DirectionalTangentCone };
 	enum class RagdollObservedMotor : uint8_t { Off, Velocity, Position, PositionAndVelocity, Unknown };
 
 	struct RagdollObservationStamp
@@ -83,7 +84,9 @@ namespace wi::physics
 		XMFLOAT4 relative_rotation = { 0, 0, 0, 1 }; // native constraint-space rotation
 		bool hinge_has_limits = false;
 		float hinge_angle = 0, hinge_min = 0, hinge_max = 0; // radians; only hinge
-		float twist_min = 0, twist_max = 0, normal_half_cone = 0, plane_half_cone = 0; // swing/twist
+		float twist_min = 0, twist_max = 0, normal_half_cone = 0, plane_half_cone = 0; // swing/twist (+Z/+Y)
+		RagdollObservedSwing swing_type = RagdollObservedSwing::Cone;
+		float negative_normal_half_cone = 0, negative_plane_half_cone = 0; // magnitudes (−Z/−Y)
 		float max_friction_torque = 0;
 		RagdollObservedMotor hinge_motor = RagdollObservedMotor::Off;
 		RagdollObservedMotor twist_motor = RagdollObservedMotor::Off;

@@ -4507,6 +4507,15 @@ namespace wi::physics
 				if (j.has_relative_rotation) j.relative_rotation = cast(swing->GetRotationInConstraintSpace().Normalized());
 				j.twist_min = swing->GetTwistMinAngle(); j.twist_max = swing->GetTwistMaxAngle();
 				j.normal_half_cone = swing->GetNormalHalfConeAngle(); j.plane_half_cone = swing->GetPlaneHalfConeAngle();
+				switch (swing->GetSwingType())
+				{
+				case ESwingType::Cone: j.swing_type = RagdollObservedSwing::Cone; break;
+				case ESwingType::Pyramid: j.swing_type = RagdollObservedSwing::Pyramid; break;
+				case ESwingType::DirectionalTangentCone: j.swing_type = RagdollObservedSwing::DirectionalTangentCone; break;
+				default: return Status::UnsupportedConstraint;
+				}
+				j.negative_normal_half_cone = swing->GetNegativeNormalHalfConeAngle();
+				j.negative_plane_half_cone = swing->GetNegativePlaneHalfConeAngle();
 				j.max_friction_torque = swing->GetMaxFrictionTorque();
 				j.twist_motor = ObserveMotor(swing->GetTwistMotorState());
 				j.swing_motor = ObserveMotor(swing->GetSwingMotorState());
@@ -4521,6 +4530,7 @@ namespace wi::physics
 				!std::isfinite(j.hinge_angle) || !std::isfinite(j.hinge_min) || !std::isfinite(j.hinge_max) ||
 				!std::isfinite(j.twist_min) || !std::isfinite(j.twist_max) ||
 				!std::isfinite(j.normal_half_cone) || !std::isfinite(j.plane_half_cone) ||
+				!std::isfinite(j.negative_normal_half_cone) || !std::isfinite(j.negative_plane_half_cone) ||
 				!std::isfinite(j.max_friction_torque)) return Status::InvalidData;
 		}
 		output = result;
