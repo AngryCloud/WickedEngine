@@ -32,6 +32,7 @@
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/GroupFilterTable.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -283,6 +284,9 @@ namespace wi::physics
 			uint64_t observation_step = 0;
 			uint64_t observation_reset_revision = 0;
 			uint32_t observation_last_step_errors = 0;
+			float observation_last_step_seconds = 0;
+			bool observation_measure_update = false;
+			double observation_last_jolt_update_us = -1;
 			float accumulator = 0;
 			float alpha = 0;
 			bool activate_all_rigid_bodies = false;
@@ -1368,6 +1372,7 @@ namespace wi::physics
 			bool presentation_only = false;
 			bool hierarchy_detached = false;
 			bool diagnostic_recipe = false;
+			bool diagnostic_stabilized_mass = false;
 			uint64_t observation_generation = ragdollObservationGeneration.fetch_add(1, std::memory_order_relaxed);
 			float scale = 1;
 			Vec3 prev_capsule_position[BODYPART_COUNT] = {};
@@ -3190,7 +3195,12 @@ namespace wi::physics
 					wi::jobsystem::Wait(ctx);
 				}
 
+				std::chrono::steady_clock::time_point trial_start;
+				if (physics_scene.observation_measure_update) trial_start = std::chrono::steady_clock::now();
 				physics_scene.observation_last_step_errors = uint32_t(physics_scene.physics_system.Update(TIMESTEP, COLLISION_STEPS, &temp_allocator, &job_system));
+				physics_scene.observation_last_step_seconds = TIMESTEP;
+				physics_scene.observation_last_jolt_update_us = physics_scene.observation_measure_update ?
+					std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - trial_start).count() : -1;
 				++physics_scene.observation_step;
 				physics_scene.accumulator = next_accumulator;
 			}
@@ -4395,6 +4405,11 @@ namespace wi::physics
 		result.stamp = stamp;
 		result.simulation_step = physics_scene.observation_step;
 		result.last_step_errors = physics_scene.observation_last_step_errors;
+		result.last_step_seconds = physics_scene.observation_last_step_seconds;
+		result.last_jolt_update_us = physics_scene.observation_last_jolt_update_us;
+		result.world_velocity_steps = physics_scene.physics_system.GetPhysicsSettings().mNumVelocitySteps;
+		result.world_position_steps = physics_scene.physics_system.GetPhysicsSettings().mNumPositionSteps;
+		result.diagnostic_stabilized_mass = native.diagnostic_stabilized_mass;
 		result.creation_scale = native.scale;
 		result.physics_enabled = IsEnabled();
 		result.simulation_enabled = IsSimulationEnabled();
@@ -4444,6 +4459,7 @@ namespace wi::physics
 			if (!body->IsStatic())
 			{
 				const auto* mp = body->GetMotionProperties();
+				b.continuous_collision = mp->GetMotionQuality() == EMotionQuality::LinearCast;
 				b.linear_damping = mp->GetLinearDamping();
 				b.angular_damping = mp->GetAngularDamping();
 				if (body->IsDynamic())
@@ -4651,7 +4667,12 @@ namespace wi::physics
 		if (!DiagnosticControlsClear(*h)) return DS::StockConflict;
 		if (h->diagnostic_ragdoll) return DS::AlreadyAllocated;
 		if (!scene.physics_scene || !IsEnabled() || !IsSimulationEnabled()) return DS::WorldNotReady;
-		if (recipe.version != 1 || !DiagnosticRange(recipe.uniform_scale, 0.25f, 3.0f)) return DS::InvalidRecipe;
+		if (recipe.version != 1 || !DiagnosticRange(recipe.uniform_scale, 0.25f, 3.0f) ||
+			recipe.trial.velocity_steps > 128 || recipe.trial.position_steps > 128 ||
+			(recipe.trial.mass_policy != DiagnosticMassPolicy::Authored &&
+			 recipe.trial.mass_policy != DiagnosticMassPolicy::JoltStabilized) ||
+			(recipe.trial.collision_quality != DiagnosticCollisionQuality::Continuous &&
+			 recipe.trial.collision_quality != DiagnosticCollisionQuality::Discrete)) return DS::InvalidRecipe;
 		auto& world = *static_cast<PhysicsScene*>(scene.physics_scene.get());
 		if (world.observation_step == 0 || world.observation_last_step_errors != 0) return DS::WorldNotReady;
 		constexpr int count = jolt::Ragdoll::BODYPART_COUNT;
@@ -4711,7 +4732,8 @@ namespace wi::physics
 			part.mPosition = placement[i].GetTranslation();
 			part.mRotation = placement[i].GetQuaternion();
 			part.mMotionType = EMotionType::Dynamic;
-			part.mMotionQuality = cMotionQuality;
+			part.mMotionQuality = recipe.trial.collision_quality == DiagnosticCollisionQuality::Discrete ?
+				EMotionQuality::Discrete : cMotionQuality;
 			part.mObjectLayer = Layers::PRESENTATION;
 			part.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
 			part.mMassPropertiesOverride.mMass = b.mass_kg;
@@ -4765,11 +4787,18 @@ namespace wi::physics
 				c->mMaxFrictionTorque = j.friction_torque;
 				part.mToParent = c;
 			}
-			part.mToParent->mNumVelocityStepsOverride = 24;
-			part.mToParent->mNumPositionStepsOverride = 24;
+			part.mToParent->mNumVelocityStepsOverride = recipe.trial.velocity_steps;
+			part.mToParent->mNumPositionStepsOverride = recipe.trial.position_steps;
 		}
-		// Preserve authored density-scaled masses/inertia. Use Jolt's
-		// shape-pair query to detect additional initial overlap, but never
+		// Baseline preserves authored density-scaled masses/inertia. Explicit
+		// trial alternative uses native redistribution, with actual effective
+		// masses/inertia reported separately; never changes anatomical limits.
+		if (recipe.trial.mass_policy == DiagnosticMassPolicy::JoltStabilized)
+		{
+			if (!r->settings.Stabilize()) return DS::InvalidRecipe;
+			r->diagnostic_stabilized_mass = true;
+		}
+		// Use Jolt's shape-pair query to detect additional overlap, but never
 		// permanently mask an arbitrary intersection in a posed seed.
 		r->settings.DisableParentChildCollisions(placement, 0);
 		const auto* filter = static_cast<const GroupFilterTable*>(r->settings.mParts[0].mCollisionGroup.GetGroupFilter());
@@ -4808,6 +4837,104 @@ namespace wi::physics
 		auto& world = *static_cast<PhysicsScene*>(scene.physics_scene.get());
 		world.physics_system.GetBodyInterface().AddImpulse(native->rigidbodies[body].bodyID, cast(impulse));
 		return DS::Ready;
+	}
+
+	bool SetRagdollTrialTiming(Scene& scene, bool enabled)
+	{
+		if (!scene.physics_scene) return false;
+		auto& world = *static_cast<PhysicsScene*>(scene.physics_scene.get());
+		world.observation_measure_update = enabled;
+		world.observation_last_jolt_update_us = -1;
+		return true;
+	}
+
+	RagdollObservationStatus CaptureRagdollTrialContacts(const Scene& scene, Entity owner,
+		bool diagnostic, const RagdollObservationStamp& expected, const Entity* environment,
+		size_t environment_count, RagdollTrialContacts& output)
+	{
+		using Status = RagdollObservationStatus;
+		const auto stamp_in = expected;
+		output = {};
+		const auto* h = scene.humanoids.GetComponent(owner);
+		if (!h) return Status::MissingHumanoid;
+		if (h->IsRagdollDisabled() != diagnostic || (diagnostic && !DiagnosticControlsClear(*h))) return Status::Disabled;
+		const auto& handle = diagnostic ? h->diagnostic_ragdoll : h->ragdoll;
+		if (!handle) return Status::NotAllocated;
+		const auto& native = *static_cast<const jolt::Ragdoll*>(handle.get());
+		if (!scene.physics_scene || native.physics_scene.get() != scene.physics_scene.get()) return Status::SceneMismatch;
+		auto& world = *static_cast<PhysicsScene*>(scene.physics_scene.get());
+		if (stamp_in.generation != native.observation_generation || stamp_in.reset_revision != world.observation_reset_revision)
+			return Status::StaleStamp;
+		constexpr size_t count = ragdoll_observation_body_count;
+		if (!native.ragdoll || native.ragdoll->GetBodyCount() != count || native.diagnostic_recipe != diagnostic ||
+			!native.state_active || native.rigidbodies[0].humanoid_ragdoll_entity != owner || !world.observation_step)
+			return Status::Incomplete;
+		if (environment_count > ragdoll_trial_max_environment || (environment_count && !environment))
+			return Status::InvalidData;
+		std::array<BodyID, count + ragdoll_trial_max_environment> ids;
+		for (size_t i = 0; i < count; ++i) ids[i] = native.ragdoll->GetBodyID(int(i));
+		for (size_t j = 0; j < environment_count; ++j)
+		{
+			const auto* component = scene.rigidbodies.GetComponent(environment[j]);
+			if (!component || !component->physicsobject) return Status::InvalidData;
+			const auto& rb = GetRigidBody(*component);
+			if (rb.physics_scene.get() != scene.physics_scene.get() || rb.entity != environment[j] || rb.bodyID.IsInvalid())
+				return Status::InvalidData;
+			for (size_t k = 0; k < count+j; ++k) if (ids[k] == rb.bodyID) return Status::InvalidData;
+			ids[count+j] = rb.bodyID;
+		}
+		BodyLockMultiRead locks(world.physics_system.GetBodyLockInterface(), ids.data(), int(count+environment_count));
+		for (size_t i = 0; i < count+environment_count; ++i)
+		{
+			const Body* b = locks.GetBody(int(i));
+			if (!b || !b->IsInBroadPhase() || (i >= count && !b->IsStatic()) ||
+				(i < count && (b->GetUserData() != (diagnostic ? 0 : (uint64_t)&native.rigidbodies[i]) || !b->IsDynamic())))
+				return Status::Incomplete;
+		}
+		auto& system = world.physics_system;
+		RagdollTrialContacts result;
+		result.stamp = stamp_in;
+		result.simulation_step = world.observation_step;
+		result.environment_count = environment_count;
+		for (size_t j = 0; j < environment_count; ++j) result.environment[j] = environment[j];
+
+		const auto penetration = [&](const Body& a, const Body& b) {
+			if (!a.GetWorldSpaceBounds().Overlaps(b.GetWorldSpaceBounds())) return 0.f;
+			CollideShapeSettings settings;
+			settings.mActiveEdgeMode = EActiveEdgeMode::CollideWithAll;
+			settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
+			ClosestHitCollisionCollector<CollideShapeCollector> hit;
+			CollisionDispatch::sCollideShapeVsShape(a.GetShape(), b.GetShape(), Vec3::sOne(), Vec3::sOne(),
+				a.GetCenterOfMassTransform(), b.GetCenterOfMassTransform(), SubShapeIDCreator(), SubShapeIDCreator(), settings, hit);
+			if (!hit.HadHit()) return 0.f;
+			const float depth = hit.mHit.mPenetrationDepth;
+			return std::isfinite(depth) ? std::max(0.f, depth) : depth;
+		};
+		for (size_t i = 0; i < count; ++i)
+		{
+			const auto& a = *locks.GetBody(int(i));
+			for (size_t j = i+1; j < count+environment_count; ++j)
+			{
+				const auto& b = *locks.GetBody(int(j));
+				const bool allowed = world.object_vs_object_layer_filter.ShouldCollide(a.GetObjectLayer(), b.GetObjectLayer()) &&
+					a.GetCollisionGroup().CanCollide(b.GetCollisionGroup());
+				const bool touched = system.WereBodiesInContact(ids[i], ids[j]);
+				const float depth = allowed ? penetration(a,b) : 0.f;
+				if (!std::isfinite(depth)) return Status::InvalidData;
+				if (j < count)
+				{
+					if (touched) { result.bodies[i].self_contact_mask |= uint16_t(1u<<j); result.bodies[j].self_contact_mask |= uint16_t(1u<<i); }
+					result.bodies[i].self_penetration_m[j] = result.bodies[j].self_penetration_m[i] = depth;
+				}
+				else
+				{
+					if (touched) result.bodies[i].environment_contact_mask |= uint8_t(1u<<(j-count));
+					result.bodies[i].environment_penetration_m[j-count] = depth;
+				}
+			}
+		}
+		output = result;
+		return Status::Ready;
 	}
 
 	RagdollObservationStatus CaptureRagdollObservation(const Scene& scene, Entity humanoid_entity,

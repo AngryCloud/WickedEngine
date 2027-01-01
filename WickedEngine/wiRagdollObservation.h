@@ -48,6 +48,7 @@ namespace wi::physics
 		float convex_radius = 0; // box convex radius
 		RagdollObservedMotion motion = RagdollObservedMotion::Static;
 		bool active = false;
+		bool continuous_collision = false; // actual native motion quality
 		XMFLOAT3 linear_velocity = {}, angular_velocity = {};
 		float configured_mass_kg = 0; // stabilized recipe, not effective kinematic mass
 		bool has_dynamic_mass = false;
@@ -99,6 +100,10 @@ namespace wi::physics
 		RagdollObservationStamp stamp;
 		uint64_t simulation_step = 0; // completed Jolt Update calls, not render frames
 		uint32_t last_step_errors = 0;
+		float last_step_seconds = 0;
+		double last_jolt_update_us = -1; // opt-in scene trial timing, otherwise unavailable
+		uint32_t world_velocity_steps = 0, world_position_steps = 0; // native defaults, not island overrides
+		bool diagnostic_stabilized_mass = false;
 		float creation_scale = 0;
 		bool physics_enabled = false, simulation_enabled = false;
 		bool diagnostic_recipe = false;
