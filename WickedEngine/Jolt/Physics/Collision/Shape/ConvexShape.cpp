@@ -5,6 +5,7 @@
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Physics/Collision/Shape/ConvexShape.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
@@ -41,6 +42,68 @@ const StaticArray<Vec3, 384> ConvexShape::sUnitSphereTriangles = []() {
 	GetTrianglesContextVertexList::sCreateHalfUnitSphereBottom(verts, level);
 	return verts;
 }();
+
+// DMO: A near-flat EPA result can point at the opposite box face from its
+// own witness (e.g. a small rotated foot overlapping a broad floor).
+// Only recover when the witness is on that opposite face, the small box
+// lies wholly on that side of the mid-plane, and its entire projection is
+// contained well inside the face. Then the support point projected onto
+// that face is a valid contact and the face normal is the minimum escape
+// direction; edge, corner and deeply embedded cases retain the EPA result.
+static bool sTryRecoverFlatBoxFace(const BoxShape &inSmall, const BoxShape &inLarge, Vec3Arg inSmallScale, Vec3Arg inLargeScale, Mat44Arg inSmallToLarge, Vec3Arg inFaceDirection, Vec3Arg inLargeWitness, float inMaxSeparation, float inCollisionTolerance, Vec3 &outSmallPoint, Vec3 &outLargePoint, Vec3 &outNormal, float &outDepth)
+{
+	const float direction_length = inFaceDirection.Length();
+	if (!(direction_length > 0.0f))
+		return false;
+
+	const int axis = inFaceDirection.Abs().GetHighestComponentIndex();
+	if (abs(inFaceDirection[axis]) < 0.99f * direction_length)
+		return false;
+
+	// BoxShape::GetSupportingFace selects the face opposite its direction.
+	const float sign = inFaceDirection[axis] > 0.0f ? 1.0f : -1.0f;
+	const Vec3 large_half = inLarge.GetHalfExtent() * inLargeScale.Abs();
+	const Vec3 small_half = inSmall.GetHalfExtent() * inSmallScale.Abs();
+	const float tolerance = max(1.0e-4f, inCollisionTolerance);
+	const float large_radius = ScaleHelpers::ScaleConvexRadius(inLarge.GetConvexRadius(), inLargeScale);
+	const float witness_tolerance = max(4.0f * tolerance, 2.0f * large_radius + inMaxSeparation);
+	if (!(large_half[axis] > witness_tolerance
+		&& abs(sign * inLargeWitness[axis] - large_half[axis]) <= witness_tolerance))
+		return false;
+
+	const Vec3 center = inSmallToLarge.GetTranslation();
+	const Vec3 extent = inSmallToLarge.GetAxisX().Abs() * small_half.GetX()
+		+ inSmallToLarge.GetAxisY().Abs() * small_half.GetY()
+		+ inSmallToLarge.GetAxisZ().Abs() * small_half.GetZ();
+	const float nearest = sign * center[axis] - extent[axis];
+	const float separation = nearest - large_half[axis];
+	if (!(nearest > tolerance && separation <= inMaxSeparation))
+		return false;
+
+	// Require enough clearance to the rounded edges even over the entire
+	// proposed correction. Never substitute a face normal at a box rim.
+	const float margin = max(0.0f, -separation) + inMaxSeparation + tolerance + large_radius;
+	for (int i = 0; i < 3; ++i)
+		if (i != axis && !(abs(center[i]) + extent[i] + margin < large_half[i]))
+			return false;
+
+	Vec3 normal = Vec3::sZero();
+	normal.SetComponent(axis, sign);
+	ConvexShape::SupportBuffer buffer;
+	const ConvexShape::Support *support = inSmall.GetSupportFunction(ConvexShape::ESupportMode::IncludeConvexRadius, buffer, inSmallScale);
+	const Vec3 small_point = inSmallToLarge * support->GetSupport(inSmallToLarge.Multiply3x3Transposed(-normal));
+	Vec3 large_point = small_point;
+	large_point.SetComponent(axis, sign * large_half[axis]);
+	const float depth = -(small_point - large_point).Dot(normal);
+	if (!(depth >= -inMaxSeparation))
+		return false;
+
+	outSmallPoint = small_point;
+	outLargePoint = large_point;
+	outNormal = normal;
+	outDepth = depth;
+	return true;
+}
 
 void ConvexShape::sCollideConvexVsConvex(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, [[maybe_unused]] const ShapeFilter &inShapeFilter)
 {
@@ -130,15 +193,47 @@ void ConvexShape::sCollideConvexVsConvex(const Shape *inShape1, const Shape *inS
 		}
 	}
 
-	// Check if the penetration is bigger than the early out fraction
 	float penetration_depth = (point2 - point1).Length() - max_separation_distance;
-	if (-penetration_depth >= ioCollector.GetEarlyOutFraction())
-		return;
 
 	// Correct point1 for the added separation distance
 	float penetration_axis_len = penetration_axis.Length();
 	if (penetration_axis_len > 0.0f)
 		point1 -= penetration_axis * (max_separation_distance / penetration_axis_len);
+
+	// Qualify EPA's witness against the exact box geometry before asking
+	// GetSupportingFace for the manifold. Keep ordinary GJK/EPA contacts
+	// unchanged and handle both operand orders in the larger box's frame.
+	if (status == EPAPenetrationDepth::EStatus::Indeterminate
+		&& shape1->GetSubType() == EShapeSubType::Box && shape2->GetSubType() == EShapeSubType::Box)
+	{
+		const BoxShape &box1 = *static_cast<const BoxShape *>(shape1);
+		const BoxShape &box2 = *static_cast<const BoxShape *>(shape2);
+		Vec3 small_point, large_point, normal;
+		float depth;
+		const Mat44 transform_1_to_2 = transform_2_to_1.InversedRotationTranslation();
+		if (sTryRecoverFlatBoxFace(box1, box2, inScale1, inScale2, transform_1_to_2,
+			transform_2_to_1.Multiply3x3Transposed(penetration_axis), transform_1_to_2 * point2,
+			max_separation_distance, inCollideShapeSettings.mCollisionTolerance, small_point, large_point, normal, depth))
+		{
+			point1 = transform_2_to_1 * small_point;
+			point2 = transform_2_to_1 * large_point;
+			penetration_axis = transform_2_to_1.Multiply3x3(-normal);
+			penetration_depth = depth;
+		}
+		else if (sTryRecoverFlatBoxFace(box2, box1, inScale2, inScale1, transform_2_to_1,
+			-penetration_axis, point1, max_separation_distance, inCollideShapeSettings.mCollisionTolerance,
+			small_point, large_point, normal, depth))
+		{
+			point1 = large_point;
+			point2 = small_point;
+			penetration_axis = normal;
+			penetration_depth = depth;
+		}
+	}
+
+	// Check if the penetration is bigger than the early out fraction
+	if (-penetration_depth >= ioCollector.GetEarlyOutFraction())
+		return;
 
 	// Convert to world space
 	point1 = inCenterOfMassTransform1 * point1;
