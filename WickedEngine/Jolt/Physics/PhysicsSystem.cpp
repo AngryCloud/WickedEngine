@@ -5,6 +5,7 @@
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/DMOPositionTrace.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/Physics/PhysicsUpdateContext.h>
 #include <Jolt/Physics/PhysicsStepListener.h>
@@ -1617,6 +1618,9 @@ void PhysicsSystem::JobIntegrateVelocity(const PhysicsUpdateContext *ioContext, 
 			BodyID body_id = active_bodies[active_body_idx];
 			Body &body = mBodyManager.GetBody(body_id);
 			MotionProperties *mp = body.GetMotionProperties();
+			DMOPositionTrace *dmo_trace = mDMOPositionTrace && mDMOPositionTrace->mTarget == body_id ? mDMOPositionTrace : nullptr;
+			DMOPositionSample dmo_sample;
+			if (dmo_trace) dmo_sample = dmo_trace->Begin(DMOPositionPhase::Integrate, 0, body);
 
 			JPH_DET_LOG("JobIntegrateVelocity: id: " << body_id << " v: " << body.GetLinearVelocity() << " w: " << body.GetAngularVelocity());
 
@@ -1701,6 +1705,12 @@ void PhysicsSystem::JobIntegrateVelocity(const PhysicsUpdateContext *ioContext, 
 				ioStep->mActiveBodyToCCDBody[active_body_idx] = -1;
 			}
 
+			if (dmo_trace)
+			{
+				dmo_sample.mDeferredCCD = !update_position;
+				dmo_sample.mApplied = update_position;
+				dmo_trace->End(dmo_sample, body);
+			}
 			active_body_idx++;
 		}
 	}
@@ -2648,9 +2658,20 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 
 			// If this island is a large island, it will be picked up as a batch and we don't need to do anything here
 			uint num_items = uint(constraints_end - constraints_begin) + uint(contacts_end - contacts_begin);
+			DMOPositionTrace *dmo_trace = nullptr;
+			if (mDMOPositionTrace)
+			{
+				BodyID *begin, *end;
+				mIslandBuilder.GetBodiesInIsland(island_idx, begin, end);
+				for (const BodyID *id = begin; id != end; ++id)
+					if (*id == mDMOPositionTrace->mTarget) { dmo_trace = mDMOPositionTrace; break; }
+			}
 			if (mPhysicsSettings.mUseLargeIslandSplitter
 				&& num_items >= LargeIslandSplitter::cLargeIslandTreshold)
+			{
+				if (dmo_trace) dmo_trace->mUnsupportedLargeIsland = true;
 				continue;
+			}
 
 		#ifdef JPH_TRACK_SIMULATION_STATS
 			uint64 start_tick = GetProcessorTickCount();
@@ -2663,8 +2684,22 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 				uint num_position_steps = mIslandBuilder.GetNumPositionSteps(island_idx);
 				for (uint position_step = 0; position_step < num_position_steps; ++position_step)
 				{
+					if (dmo_trace)
+					{
+						gDMOPositionTrace = dmo_trace; gDMOPositionIteration = position_step;
+						const Body &target = mBodyManager.GetBody(dmo_trace->mTarget);
+						auto sample = dmo_trace->Begin(DMOPositionPhase::IterationBegin, position_step, target);
+						dmo_trace->End(sample, target);
+					}
 					bool applied_impulse = ConstraintManager::sSolvePositionConstraints(active_constraints, constraints_begin, constraints_end, delta_time, baumgarte);
 					applied_impulse |= mContactManager.SolvePositionConstraints(contacts_begin, contacts_end);
+					if (dmo_trace)
+					{
+						const Body &target = mBodyManager.GetBody(dmo_trace->mTarget);
+						auto sample = dmo_trace->Begin(DMOPositionPhase::IterationEnd, position_step, target);
+						dmo_trace->End(sample, target);
+						gDMOPositionTrace = nullptr;
+					}
 					if (!applied_impulse)
 						break;
 				}

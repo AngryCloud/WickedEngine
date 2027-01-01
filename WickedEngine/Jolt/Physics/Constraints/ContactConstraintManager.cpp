@@ -5,6 +5,7 @@
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Physics/Constraints/ContactConstraintManager.h>
+#include <Jolt/Physics/DMOPositionTrace.h>
 #include <Jolt/Physics/Constraints/CalculateSolverSteps.h>
 #include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/PhysicsUpdateContext.h>
@@ -1903,7 +1904,8 @@ bool ContactConstraintManager::sSolvePositionConstraint(ContactConstraintBase &i
 		// Calculate separation along the normal (negative if interpenetrating)
 		// Allow a little penetration by default (PhysicsSettings::mPenetrationSlop) to avoid jittering between contact/no-contact which wipes out the contact cache and warm start impulses
 		// Clamp penetration to a max PhysicsSettings::mMaxPenetrationDistance so that we don't apply a huge impulse if we're penetrating a lot
-		float separation = max(Vec3(p2 - p1).Dot(ws_normal) + inSettings.mPenetrationSlop, -inSettings.mMaxPenetrationDistance);
+		const float raw_separation = Vec3(p2 - p1).Dot(ws_normal);
+		float separation = max(raw_separation + inSettings.mPenetrationSlop, -inSettings.mMaxPenetrationDistance);
 
 		// Only enforce constraint when separation < 0 (otherwise we're apart)
 		if (separation < 0.0f)
@@ -1929,8 +1931,24 @@ bool ContactConstraintManager::sSolvePositionConstraint(ContactConstraintBase &i
 			// Update constraint properties (bodies may have moved)
 			wcp.mNonPenetrationConstraint.CalculateConstraintProperties(constraint.mInvMass1, inv_i1, r1, constraint.mInvMass2, inv_i2, r2, ws_normal);
 
-			// Solve position errors
-			if (wcp.mNonPenetrationConstraint.SolvePositionConstraint(ioBody1, constraint.mInvMass1, ioBody2, constraint.mInvMass2, ws_normal, separation, inSettings.mBaumgarte))
+			// Solve position errors. Record actual cached contact geometry,
+			// clamped separation and the exact positional lambda if requested.
+			const Body *target = gDMOPositionTrace ? gDMOPositionTrace->Target(ioBody1, ioBody2) : nullptr;
+			if (target)
+			{
+				auto sample = gDMOPositionTrace->Begin(DMOPositionPhase::Contact, gDMOPositionIteration, *target);
+				sample.mBody1 = ioBody1.GetID(); sample.mBody2 = ioBody2.GetID();
+				sample.mTargetIsBody1 = target == &ioBody1; sample.mDetail = i;
+				sample.mNormal = ws_normal; sample.mPoint1 = p1; sample.mPoint2 = p2;
+				sample.mLever1 = r1; sample.mLever2 = r2;
+				sample.mRawSeparation = raw_separation; sample.mClampedSeparation = separation;
+				sample.mEffectiveMass = wcp.mNonPenetrationConstraint.GetDMOEffectiveMass();
+				sample.mPositionLambda = -sample.mEffectiveMass * inSettings.mBaumgarte * separation;
+				sample.mApplied = wcp.mNonPenetrationConstraint.SolvePositionConstraint(ioBody1, constraint.mInvMass1, ioBody2, constraint.mInvMass2, ws_normal, separation, inSettings.mBaumgarte);
+				any_impulse_applied |= sample.mApplied;
+				gDMOPositionTrace->End(sample, *target);
+			}
+			else if (wcp.mNonPenetrationConstraint.SolvePositionConstraint(ioBody1, constraint.mInvMass1, ioBody2, constraint.mInvMass2, ws_normal, separation, inSettings.mBaumgarte))
 				any_impulse_applied = true;
 		}
 	}
