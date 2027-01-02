@@ -45,7 +45,7 @@ const StaticArray<Vec3, 384> ConvexShape::sUnitSphereTriangles = []() {
 
 // DMO: A near-flat EPA result can point at the opposite box face from its
 // own witness (e.g. a small rotated foot overlapping a broad floor).
-// Only recover when the witness is on that opposite face, the small box
+// Only recover when the witness is in the opposite face contact slab, the small box
 // lies wholly on that side of the mid-plane, and its entire projection is
 // contained well inside the face. Then the support point projected onto
 // that face is a valid contact and the face normal is the minimum escape
@@ -67,8 +67,7 @@ static bool sTryRecoverFlatBoxFace(const BoxShape &inSmall, const BoxShape &inLa
 	const float tolerance = max(1.0e-4f, inCollisionTolerance);
 	const float large_radius = ScaleHelpers::ScaleConvexRadius(inLarge.GetConvexRadius(), inLargeScale);
 	const float witness_tolerance = max(4.0f * tolerance, 2.0f * large_radius + inMaxSeparation);
-	if (!(large_half[axis] > witness_tolerance
-		&& abs(sign * inLargeWitness[axis] - large_half[axis]) <= witness_tolerance))
+	if (!(large_half[axis] > witness_tolerance))
 		return false;
 
 	const Vec3 center = inSmallToLarge.GetTranslation();
@@ -78,6 +77,20 @@ static bool sTryRecoverFlatBoxFace(const BoxShape &inSmall, const BoxShape &inLa
 	const float nearest = sign * center[axis] - extent[axis];
 	const float separation = nearest - large_half[axis];
 	if (!(nearest > tolerance && separation <= inMaxSeparation))
+		return false;
+
+	// EPA's barycentric witness can be inside the large box by the actual
+	// projected overlap as well as the speculative expansion (creator w000
+	// step 293). Qualify against that measured contact slab, rather than
+	// increasing the global tolerance. Require the witness to remain on
+	// the same half as the whole small box; outside-face allowance remains
+	// unchanged. A witness at the selected (wrong) face or near the mid-plane
+	// cannot qualify. This is independent of world orientation and body order.
+	const float witness = sign * inLargeWitness[axis];
+	const float inward_tolerance = witness_tolerance + max(0.0f, -separation);
+	if (!(witness > tolerance
+		&& witness >= large_half[axis] - inward_tolerance
+		&& witness <= large_half[axis] + witness_tolerance))
 		return false;
 
 	// Require enough clearance to the rounded edges even over the entire
