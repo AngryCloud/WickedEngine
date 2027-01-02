@@ -4373,6 +4373,25 @@ namespace wi::physics
 					out.convex_radius = box->GetConvexRadius();
 					break;
 				}
+				case EShapeSubType::ConvexHull:
+				{
+					const auto* hull = static_cast<const ConvexHullShape*>(shape);
+					const auto count = hull->GetNumPoints();
+					if (count < 4 || count > ragdoll_diagnostic_max_hull_points ||
+						hull->GetNumFaces() < 4 || !std::isfinite(hull->GetVolume()) || hull->GetVolume() <= 0)
+						return false;
+					out.shape = RagdollObservedShape::ConvexHull;
+					out.hull_point_count = count;
+					out.hull_face_count = hull->GetNumFaces();
+					out.hull_volume_m3 = hull->GetVolume();
+					out.convex_radius = hull->GetConvexRadius();
+					for (uint i = 0; i < count; ++i)
+					{
+						out.hull_points[i] = cast(hull->GetPoint(i) + hull->GetCenterOfMass());
+						if (!FiniteObservation(out.hull_points[i])) return false;
+					}
+					break;
+				}
 				case EShapeSubType::Sphere:
 					out.shape = RagdollObservedShape::Sphere;
 					out.radius = static_cast<const SphereShape*>(shape)->GetRadius();
@@ -4648,6 +4667,78 @@ namespace wi::physics
 		}
 		bool DiagnosticRange(float v, float low, float high) { return std::isfinite(v) && v >= low && v <= high; }
 
+		// Strict bounded V2 descriptor. Validate before native hull build:
+		// no unbounded points, NaNs, zero-dimensional input, or implicit shrink.
+		// Tolerances are the scaled values qualified by d3c2b2a, not caller knobs.
+		RefConst<Shape> DiagnosticLegHull(const DiagnosticRagdollBody& b, float scale)
+		{
+			if (b.hull_point_count < 4 || b.hull_point_count > ragdoll_diagnostic_max_hull_points ||
+				!DiagnosticRange(b.hull_max_convex_radius, 0, .025f * scale) ||
+				b.radius != 0 || b.half_cylinder != 0 || b.half_extents.x != 0 ||
+				b.half_extents.y != 0 || b.half_extents.z != 0)
+				return {};
+			Array<Vec3> points;
+			AABox bounds;
+			for (uint i = 0; i < b.hull_point_count; ++i)
+			{
+				const auto& p = b.hull_points[i];
+				if (!DiagnosticRange(p.x, -1.5f*scale, 1.5f*scale) ||
+					!DiagnosticRange(p.y, -1.5f*scale, 1.5f*scale) ||
+					!DiagnosticRange(p.z, -1.5f*scale, 1.5f*scale)) return {};
+				points.push_back(cast(p));
+				bounds.Encapsulate(points.back());
+			}
+			const float min_span = (bounds.mMax - bounds.mMin).ReduceMin();
+			if (min_span < .005f * scale || b.hull_max_convex_radius > .25f * min_span) return {};
+			// Establish a nondegenerate tetrahedron before invoking native code;
+			// AABB alone cannot distinguish an oblique plane from a 3-D cloud.
+			const Vec3 origin = points.front();
+			Vec3 axis = Vec3::sZero(), normal = Vec3::sZero();
+			for (Vec3 p : points)
+				if ((p-origin).LengthSq() > axis.LengthSq()) axis = p-origin;
+			for (Vec3 p : points)
+				if (axis.Cross(p-origin).LengthSq() > normal.LengthSq()) normal = axis.Cross(p-origin);
+			if (normal.LengthSq() < 1.e-12f * scale*scale*scale*scale) return {};
+			float thickness = 0;
+			normal = normal.Normalized();
+			for (Vec3 p : points) thickness = std::max(thickness, std::abs(normal.Dot(p-origin)));
+			if (thickness < .001f * scale) return {};
+			ConvexHullShapeSettings settings(points, b.hull_max_convex_radius);
+			settings.mHullTolerance = .0001f * scale;
+			settings.mMaxErrorConvexRadius = .0005f * scale;
+			const auto result = settings.Create();
+			if (result.HasError() || !result.Get() || result.Get()->GetSubType() != EShapeSubType::ConvexHull) return {};
+			const auto* hull = static_cast<const ConvexHullShape*>(result.Get().GetPtr());
+			const auto com = hull->GetCenterOfMass();
+			if (hull->GetNumPoints() < 4 || hull->GetNumPoints() > b.hull_point_count ||
+				hull->GetNumFaces() < 4 || !FiniteObservation(cast(com)) ||
+				!std::isfinite(hull->GetVolume()) || hull->GetVolume() < 1.e-9f*scale*scale*scale ||
+				!DiagnosticRange(hull->GetConvexRadius(), 0, b.hull_max_convex_radius)) return {};
+			// Full-support check against the supplied origin-local points.
+			// Test actual hull faces as well as the compass directions.
+			ConvexShape::SupportBuffer buffer;
+			const auto* support = hull->GetSupportFunction(ConvexShape::ESupportMode::IncludeConvexRadius, buffer, Vec3::sOne());
+			const auto matches = [&](Vec3 n) {
+				n = n.Normalized();
+				float expected = -FLT_MAX;
+				for (Vec3 p : points) expected = std::max(expected, p.Dot(n));
+				const float actual = (support->GetSupport(n) + com).Dot(n);
+				return std::isfinite(actual) && std::abs(actual-expected) <= .0005f * scale;
+			};
+			for (int x=-1; x<=1; ++x) for (int y=-1; y<=1; ++y) for (int z=-1; z<=1; ++z)
+				if ((x || y || z) && !matches(Vec3(float(x),float(y),float(z)))) return {};
+			for (const auto& plane : hull->GetPlanes()) if (!matches(plane.GetNormal())) return {};
+			auto mass = hull->GetMassProperties();
+			if (!std::isfinite(mass.mMass) || mass.mMass <= 0) return {};
+			mass.ScaleToMass(b.mass_kg);
+			Mat44 axes; Vec3 diagonal;
+			if (!mass.DecomposePrincipalMomentsOfInertia(axes, diagonal) ||
+				!FiniteObservation(cast(diagonal)) || diagonal.ReduceMin() <= 0) return {};
+			const float largest = diagonal.ReduceMax();
+			if (2*largest > diagonal.GetX()+diagonal.GetY()+diagonal.GetZ()+1.e-5f*largest) return {};
+			return result.Get().GetPtr();
+		}
+
 		// Diagnostic-only inertia conditioning inspired by the inertia portion
 		// of Jolt's RagdollSettings::Stabilize. Unlike Stabilize, preserve
 		// every authored mass, the shape, COM, principal axes and limits.
@@ -4746,7 +4837,7 @@ namespace wi::physics
 		if (!DiagnosticControlsClear(*h)) return DS::StockConflict;
 		if (h->diagnostic_ragdoll) return DS::AlreadyAllocated;
 		if (!scene.physics_scene || !IsEnabled() || !IsSimulationEnabled()) return DS::WorldNotReady;
-		if (recipe.version != 1 || !DiagnosticRange(recipe.uniform_scale, 0.25f, 3.0f) ||
+		if ((recipe.version != 1 && recipe.version != 2) || !DiagnosticRange(recipe.uniform_scale, 0.25f, 3.0f) ||
 			recipe.trial.velocity_steps > 128 || recipe.trial.position_steps > 128 ||
 			(recipe.trial.mass_policy != DiagnosticMassPolicy::Authored &&
 			 recipe.trial.mass_policy != DiagnosticMassPolicy::JoltStabilized) ||
@@ -4795,7 +4886,14 @@ namespace wi::physics
 			rb.additionalTransform = DiagnosticFrame(b.bone_from_body);
 			rb.additionalTransformInverse = rb.additionalTransform.Inversed();
 			placement[i] = driver * rb.additionalTransform;
-			if (b.shape == RagdollObservedShape::Capsule && DiagnosticRange(b.radius, 0.001f, 10) &&
+			if (b.shape == RagdollObservedShape::ConvexHull)
+			{
+				if (recipe.version != 2 || i < 3 || i > 6) return DS::InvalidRecipe;
+				rb.shape = DiagnosticLegHull(b, recipe.uniform_scale);
+				if (!rb.shape) return DS::InvalidRecipe;
+			}
+			else if (b.hull_point_count != 0 || b.hull_max_convex_radius != 0) return DS::InvalidRecipe;
+			else if (b.shape == RagdollObservedShape::Capsule && DiagnosticRange(b.radius, 0.001f, 10) &&
 				DiagnosticRange(b.half_cylinder, 0.001f, 10))
 				rb.shape = new CapsuleShape(b.half_cylinder, b.radius);
 			else if (b.shape == RagdollObservedShape::Box && DiagnosticRange(b.half_extents.x, 0.001f, 10) &&

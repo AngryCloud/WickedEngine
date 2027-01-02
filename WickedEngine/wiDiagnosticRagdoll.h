@@ -14,6 +14,11 @@ namespace wi::physics
 		RagdollObservedShape shape = RagdollObservedShape::Capsule;
 		float radius = 0, half_cylinder = 0;
 		XMFLOAT3 half_extents = {};
+		// Version 2 only: raw body-origin local points in physical metres.
+		// No native handle/decorator, and no additional scaling by backend.
+		uint32_t hull_point_count = 0;
+		std::array<XMFLOAT3, ragdoll_diagnostic_max_hull_points> hull_points = {};
+		float hull_max_convex_radius = 0;
 		float mass_kg = 0, linear_damping = 0, angular_damping = 0;
 	};
 	struct DiagnosticRagdollJoint
@@ -40,6 +45,8 @@ namespace wi::physics
 	};
 	struct DiagnosticRagdollRecipe
 	{
+		// Version 1 retains capsule/box semantics. Version 2 explicitly
+		// enables bounded leg-part hulls for diagnostics only.
 		uint32_t version = 1;
 		float uniform_scale = 0;
 		DiagnosticRagdollTrialPolicy trial;

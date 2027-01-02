@@ -10,13 +10,16 @@ namespace wi::physics
 	// Positions are physical metres.
 	inline constexpr size_t ragdoll_observation_body_count = 13;
 	inline constexpr size_t ragdoll_observation_joint_count = 12;
+	// Bounded diagnostic hull only. Actual registered native vertices, not
+	// the original point cloud or a promise that the shape is admitted.
+	inline constexpr size_t ragdoll_diagnostic_max_hull_points = 62;
 
 	enum class RagdollObservationStatus : uint8_t
 	{
 		Ready, MissingHumanoid, Disabled, NotAllocated, SceneMismatch,
 		StaleStamp, Incomplete, UnsupportedShape, UnsupportedConstraint, InvalidData
 	};
-	enum class RagdollObservedShape : uint8_t { Capsule, Box, Sphere };
+	enum class RagdollObservedShape : uint8_t { Capsule, Box, Sphere, ConvexHull };
 	enum class RagdollObservedMotion : uint8_t { Static, Kinematic, Dynamic };
 	enum class RagdollObservedJoint : uint8_t { Hinge, SwingTwist };
 	enum class RagdollObservedSwing : uint8_t { Cone, Pyramid, DirectionalTangentCone };
@@ -48,7 +51,11 @@ namespace wi::physics
 		RagdollObservedShape shape = RagdollObservedShape::Capsule;
 		float radius = 0, half_cylinder = 0; // capsule +Y (or radius for sphere)
 		XMFLOAT3 half_extents = {}; // box
-		float convex_radius = 0; // box convex radius
+		float convex_radius = 0; // box or actual hull convex radius
+		uint32_t hull_point_count = 0, hull_face_count = 0;
+		// Actual convexified vertices in shape-origin coordinates (not COM).
+		std::array<XMFLOAT3, ragdoll_diagnostic_max_hull_points> hull_points = {};
+		float hull_volume_m3 = 0;
 		RagdollObservedMotion motion = RagdollObservedMotion::Static;
 		bool active = false;
 		bool continuous_collision = false; // actual native motion quality
