@@ -21,6 +21,9 @@ namespace wi::physics
 	enum class RagdollObservedJoint : uint8_t { Hinge, SwingTwist };
 	enum class RagdollObservedSwing : uint8_t { Cone, Pyramid, DirectionalTangentCone };
 	enum class RagdollObservedMotor : uint8_t { Off, Velocity, Position, PositionAndVelocity, Unknown };
+	// Explicit diagnostic controls; stock never selects these alternatives.
+	enum class DiagnosticConstraintOrder : uint8_t { Allocation, LeavesFirst };
+	enum class DiagnosticInertiaPolicy : uint8_t { Authored, ParentFloor2x, Uniform2x };
 
 	struct RagdollObservationStamp
 	{
@@ -79,6 +82,7 @@ namespace wi::physics
 		RagdollObservedJoint kind = RagdollObservedJoint::Hinge;
 		bool enabled = false;
 		uint32_t velocity_steps_override = 0, position_steps_override = 0;
+		uint32_t constraint_priority = 0; // actual native constraint, lower sorted first
 		RagdollObservedConstraintFrame parent_com_from_joint, child_com_from_joint;
 		XMFLOAT3 world_anchor_parent = {}, world_anchor_child = {};
 		float anchor_gap_m = 0;
@@ -104,6 +108,8 @@ namespace wi::physics
 		double last_jolt_update_us = -1; // opt-in scene trial timing, otherwise unavailable
 		uint32_t world_velocity_steps = 0, world_position_steps = 0; // native defaults, not island overrides
 		bool diagnostic_stabilized_mass = false;
+		DiagnosticConstraintOrder diagnostic_constraint_order = DiagnosticConstraintOrder::Allocation;
+		DiagnosticInertiaPolicy diagnostic_inertia_policy = DiagnosticInertiaPolicy::Authored;
 		float creation_scale = 0;
 		bool physics_enabled = false, simulation_enabled = false;
 		bool diagnostic_recipe = false;

@@ -1383,6 +1383,8 @@ namespace wi::physics
 			bool hierarchy_detached = false;
 			bool diagnostic_recipe = false;
 			bool diagnostic_stabilized_mass = false;
+			DiagnosticConstraintOrder diagnostic_constraint_order = DiagnosticConstraintOrder::Allocation;
+			DiagnosticInertiaPolicy diagnostic_inertia_policy = DiagnosticInertiaPolicy::Authored;
 			uint64_t observation_generation = ragdollObservationGeneration.fetch_add(1, std::memory_order_relaxed);
 			float scale = 1;
 			Vec3 prev_capsule_position[BODYPART_COUNT] = {};
@@ -4432,6 +4434,8 @@ namespace wi::physics
 		result.world_velocity_steps = physics_scene.physics_system.GetPhysicsSettings().mNumVelocitySteps;
 		result.world_position_steps = physics_scene.physics_system.GetPhysicsSettings().mNumPositionSteps;
 		result.diagnostic_stabilized_mass = native.diagnostic_stabilized_mass;
+		result.diagnostic_constraint_order = native.diagnostic_constraint_order;
+		result.diagnostic_inertia_policy = native.diagnostic_inertia_policy;
 		result.creation_scale = native.scale;
 		result.physics_enabled = IsEnabled();
 		result.simulation_enabled = IsSimulationEnabled();
@@ -4528,6 +4532,7 @@ namespace wi::physics
 			j.enabled = c->GetEnabled();
 			j.velocity_steps_override = c->GetNumVelocityStepsOverride();
 			j.position_steps_override = c->GetNumPositionStepsOverride();
+			j.constraint_priority = c->GetConstraintPriority();
 			// Jolt TwoBodyConstraint frames are COM-relative, even if the
 			// original settings constructed them in world space.
 			if (c->GetSubType() == EConstraintSubType::Hinge)
@@ -4642,6 +4647,58 @@ namespace wi::physics
 			return Mat44::sRotationTranslation(cast(frame.rotation).Normalized(), cast(frame.position));
 		}
 		bool DiagnosticRange(float v, float low, float high) { return std::isfinite(v) && v >= low && v <= high; }
+
+		// Diagnostic-only inertia conditioning inspired by the inertia portion
+		// of Jolt's RagdollSettings::Stabilize. Unlike Stabilize, preserve
+		// every authored mass, the shape, COM, principal axes and limits.
+		// Jolt decomposes moments in DESCENDING order. Sum descendant largest
+		// moments in the validated hierarchy; floor each parent's moments by
+		// that sum, capped independently at twice each original moment.
+		bool ConditionDiagnosticParentInertia(RagdollSettings& settings)
+		{
+			constexpr size_t count = std::size(diagnostic_parents);
+			struct Principal
+			{
+				MassProperties mass;
+				Mat44 rotation;
+				Vec3 diagonal;
+				float subtree = 0.0f;
+			};
+			std::array<Principal, count> principals;
+			if (settings.mParts.size() != count) return false;
+			for (size_t i = 0; i < count; ++i)
+			{
+				auto& p = principals[i];
+				p.mass = settings.mParts[i].GetMassProperties();
+				if (!(p.mass.mMass > 0.0f) || !std::isfinite(p.mass.mMass) ||
+					!p.mass.DecomposePrincipalMomentsOfInertia(p.rotation, p.diagonal) ||
+					!FiniteObservation(cast(p.diagonal)) || !(p.diagonal.ReduceMin() > 0.0f))
+					return false;
+			}
+			for (size_t i = count - 1; i > 0; --i)
+				principals[diagnostic_parents[i]].subtree += principals[i].diagonal.ReduceMax() + principals[i].subtree;
+
+			for (size_t i = 0; i < count; ++i)
+			{
+				auto& p = principals[i];
+				if (!std::isfinite(p.subtree)) return false;
+				const Vec3 bounded = Vec3::sMin(2.0f * p.diagonal,
+					Vec3::sMax(p.diagonal, Vec3::sReplicate(p.subtree)));
+				// A valid physical inertia tensor must have positive moments
+				// and obey the triangle inequalities. Never register invalid
+				// derived values; leave an unchanged body on the original path.
+				const float largest = bounded.ReduceMax();
+				if (!FiniteObservation(cast(bounded)) || !(bounded.ReduceMin() > 0.0f) ||
+					2.0f * largest > (bounded.GetX() + bounded.GetY() + bounded.GetZ()) + 1.0e-5f * largest)
+					return false;
+				if (bounded == p.diagonal) continue;
+				p.mass.mInertia = p.rotation * Mat44::sScale(bounded) * p.rotation.Inversed3x3();
+				auto& part = settings.mParts[i];
+				part.mMassPropertiesOverride = p.mass;
+				part.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+			}
+			return true;
+		}
 		bool DiagnosticSeedLegal(const DiagnosticRagdollJoint& j, const Mat44& a, const Mat44& b)
 		{
 			if ((a.GetTranslation() - b.GetTranslation()).Length() > 0.0005f) return false;
@@ -4694,7 +4751,14 @@ namespace wi::physics
 			(recipe.trial.mass_policy != DiagnosticMassPolicy::Authored &&
 			 recipe.trial.mass_policy != DiagnosticMassPolicy::JoltStabilized) ||
 			(recipe.trial.collision_quality != DiagnosticCollisionQuality::Continuous &&
-			 recipe.trial.collision_quality != DiagnosticCollisionQuality::Discrete)) return DS::InvalidRecipe;
+			 recipe.trial.collision_quality != DiagnosticCollisionQuality::Discrete) ||
+			(recipe.trial.constraint_order != DiagnosticConstraintOrder::Allocation &&
+			 recipe.trial.constraint_order != DiagnosticConstraintOrder::LeavesFirst) ||
+			(recipe.trial.inertia_policy != DiagnosticInertiaPolicy::Authored &&
+			 recipe.trial.inertia_policy != DiagnosticInertiaPolicy::ParentFloor2x &&
+			 recipe.trial.inertia_policy != DiagnosticInertiaPolicy::Uniform2x) ||
+			(recipe.trial.mass_policy == DiagnosticMassPolicy::JoltStabilized &&
+			 recipe.trial.inertia_policy != DiagnosticInertiaPolicy::Authored)) return DS::InvalidRecipe;
 		auto& world = *static_cast<PhysicsScene*>(scene.physics_scene.get());
 		if (world.observation_step == 0 || world.observation_last_step_errors != 0) return DS::WorldNotReady;
 		constexpr int count = jolt::Ragdoll::BODYPART_COUNT;
@@ -4820,6 +4884,20 @@ namespace wi::physics
 			if (!r->settings.Stabilize()) return DS::InvalidRecipe;
 			r->diagnostic_stabilized_mass = true;
 		}
+		else if (recipe.trial.inertia_policy == DiagnosticInertiaPolicy::ParentFloor2x)
+		{
+			if (!ConditionDiagnosticParentInertia(r->settings)) return DS::InvalidRecipe;
+		}
+		else if (recipe.trial.inertia_policy == DiagnosticInertiaPolicy::Uniform2x)
+		{
+			// Separate scalar control: native inertia calculation applies
+			// this to the full tensor without changing its authored mass.
+			for (auto& part : r->settings.mParts) part.mInertiaMultiplier = 2.0f;
+		}
+		if (recipe.trial.constraint_order == DiagnosticConstraintOrder::LeavesFirst)
+			r->settings.CalculateConstraintPriorities();
+		r->diagnostic_constraint_order = recipe.trial.constraint_order;
+		r->diagnostic_inertia_policy = recipe.trial.inertia_policy;
 		// Use Jolt's shape-pair query to detect additional overlap, but never
 		// permanently mask an arbitrary intersection in a posed seed.
 		r->settings.DisableParentChildCollisions(placement, 0);

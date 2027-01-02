@@ -33,6 +33,10 @@ namespace wi::physics
 		uint32_t velocity_steps = 24, position_steps = 24;
 		DiagnosticMassPolicy mass_policy = DiagnosticMassPolicy::Authored;
 		DiagnosticCollisionQuality collision_quality = DiagnosticCollisionQuality::Continuous;
+		// Opt-in native priority order and bounded inertia-only trial.
+		// Inertia policies other than Authored require authored body masses.
+		DiagnosticConstraintOrder constraint_order = DiagnosticConstraintOrder::Allocation;
+		DiagnosticInertiaPolicy inertia_policy = DiagnosticInertiaPolicy::Authored;
 	};
 	struct DiagnosticRagdollRecipe
 	{
